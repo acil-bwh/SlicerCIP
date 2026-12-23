@@ -124,10 +124,10 @@ void qSlicerRegionTypeModuleWidget::setup()
   connect( d->OutputVolumeComboBox, SIGNAL( currentNodeChanged(vtkMRMLNode*) ),
 	  this, SLOT( onOutputVolumeChanged(vtkMRMLNode*) ) );
 
-  connect( d->RegionLabelsComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->RegionLabelsComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onRegionChanged(const QString &) ) );
 
-  connect( d->TypeLabelsComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->TypeLabelsComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onTypeChanged(const QString &) ) );
 
   connect( d->RegionTypeSlider, SIGNAL( valueChanged(int) ),

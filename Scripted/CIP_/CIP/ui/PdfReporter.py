@@ -59,13 +59,13 @@ class PdfReporter(object):
         else:
             printer = qt.QPrinter(qt.QPrinter.PrinterResolution)
             printer.setOutputFormat(qt.QPrinter.PdfFormat)
-            printer.setPaperSize(qt.QPrinter.A4)
+            printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
             printer.setOutputFileName(self.__pdfOutputPath__)
 
             doc = qt.QTextDocument()
             doc.setHtml(html)
             doc.baseUrl = qt.QUrl.fromLocalFile(tempHtmlFolder+"/")
-            doc.setPageSize(qt.QSizeF(printer.pageRect().size()))  # hide the page number
+            doc.setPageSize(printer.pageRect(qt.QPrinter.DevicePixel).size())  # hide the page number
             doc.print(printer)
 
             # Call the callback
