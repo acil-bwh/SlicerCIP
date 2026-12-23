@@ -630,7 +630,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.distanceLevelSlider.connect('sliderReleased()', self.__onThresholdSegmentationChanged__)
         self.removeNoduleButton.connect('clicked()', self.__onRemoveNoduleButtonClicked__)
         self.lesionTypeRadioButtonGroup.connect("buttonClicked (QAbstractButton*)", self.__onLesionTypeChanged__)
-        self.showSpheresButtonGroup.connect("buttonClicked(int)", self.__onShowSphereCheckboxClicked__)
+        self.showSpheresButtonGroup.connect("idClicked(int)", self.__onShowSphereCheckboxClicked__)
         self.runAnalysisButton.connect('clicked()', self.__onRunAnalysisButtonClicked__)
 
         # self.reportsWidget.addObservable(self.reportsWidget.EVENT_SAVE_BUTTON_CLICKED, self.forceSaveReport)

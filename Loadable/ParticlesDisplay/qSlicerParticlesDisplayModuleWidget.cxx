@@ -107,16 +107,16 @@ void qSlicerParticlesDisplayModuleWidget::setup()
   connect( d->InputModelComboBox, SIGNAL( currentNodeChanged(vtkMRMLNode*) ),
 	  this, SLOT( onInputChanged(vtkMRMLNode*) ) );
 
-  connect( d->RegionComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->RegionComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onRegionChanged(const QString &) ) );
 
-  connect( d->TypeComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->TypeComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onTypeChanged(const QString &) ) );
 
-  connect( d->GlyphTypeComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->GlyphTypeComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onGlyphTypeChanged(const QString &) ) );
 
-  connect( d->ColorComboBox, SIGNAL( currentIndexChanged(const QString &) ),
+  connect( d->ColorComboBox, SIGNAL( currentTextChanged(const QString &) ),
 	  this, SLOT( onColorByChanged(const QString &) ) );
 
   connect( d->ParticlesScaleSlider, SIGNAL(valueChanged(double)),
