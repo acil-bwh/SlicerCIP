@@ -34,7 +34,9 @@ public:
 
   vtkImageData* CreateAirwaySlice(vtkMRMLAirwayNode *node);
 
-  void ComputeAirwayWall(vtkImageData* slice, vtkMRMLAirwayNode *node, int method);
+  /// Measure the wall of the airway in the slice and store the results of the method in the node.
+  /// Return false, and leave the node without results of the method, if they can not be computed.
+  bool ComputeAirwayWall(vtkImageData* slice, vtkMRMLAirwayNode *node, int method);
 
   void  AddEllipsesToImage(vtkImageData *sliceRGBImage,
                            vtkMRMLAirwayNode *node,

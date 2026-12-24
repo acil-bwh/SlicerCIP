@@ -11,6 +11,7 @@
 #include <vtkImageData.h>
 #include <vtkNew.h>
 #include <vtkObjectFactory.h>
+#include <vtkPolyData.h>
 #include <vtkImageEllipsoidSource.h>
 #include <vtkImageCast.h>
 #include <vtkImageMapToColors.h>
@@ -54,6 +55,22 @@ std::string GetResultName(int method, const char* statistic)
   std::stringstream name;
   name << "airwaymetrics-" << method << "-" << statistic;
   return name.str();
+}
+
+/// Ellipse of a contour of the wall, NULL if the wall was not found.
+/// The contour is copied because the solver writes there the one of the next analysis.
+vtkSmartPointer<vtkEllipseFitting> FitEllipse(vtkPolyData* contour)
+{
+  if (contour->GetNumberOfPoints() < 3)
+    {
+    return 0;
+    }
+  vtkNew<vtkPolyData> contourCopy;
+  contourCopy->DeepCopy(contour);
+  vtkSmartPointer<vtkEllipseFitting> ellipse = vtkSmartPointer<vtkEllipseFitting>::New();
+  ellipse->SetInputData(contourCopy);
+  ellipse->Update();
+  return ellipse;
 }
 }
 
@@ -182,73 +199,31 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
 }
 
 ////////////////////////////
-void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceImage, vtkMRMLAirwayNode *node, int method)
+bool vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceImage, vtkMRMLAirwayNode *node, int method)
 {
-  vtkMRMLScalarVolumeNode *volumeNode = GetInputVolume(this->GetMRMLScene(), node);
-  if (volumeNode == 0 || sliceImage == 0)
+  if (node == 0)
     {
-    return;
+    return false;
+    }
+
+  // Do not keep the results of a previous analysis if this one fails
+  node->RemoveResults(method);
+
+  vtkMRMLScalarVolumeNode *volumeNode = GetInputVolume(this->GetMRMLScene(), node);
+  if (volumeNode == 0 || sliceImage == 0 || sliceImage->GetScalarPointer() == 0)
+    {
+    return false;
+    }
+  if (method == vtkMRMLAirwayNode::PhaseCongruencyMultipleKernels && sliceImage->GetNumberOfScalarComponents() <= 1)
+    {
+    // The solver would keep the results of its last analysis, that is of other method
+    vtkErrorMacro("ComputeAirwayWall: phase congruency with multiple kernels requires an image with one component per kernel");
+    return false;
     }
 
   this->WallSolver->SetMethod(method);
   this->WallSolver->SetDelta(0.5);
   this->WallSolver->SetWallThreshold(node->GetThreshold());
-
-  if (!node->GetEllipseInside(method))
-    {
-    node->SetEllipseInside(method, vtkNew<vtkEllipseFitting>());
-    }
-  vtkEllipseFitting* ellipseInside = node->GetEllipseInside(method);
-
-  if (!node->GetEllipseOutside(method))
-    {
-    node->SetEllipseOutside(method, vtkNew<vtkEllipseFitting>());
-    }
-  vtkEllipseFitting* ellipseOutside = node->GetEllipseOutside(method);
-
-  if (!node->GetMean(method))
-    {
-    node->SetMean(method, vtkNew<vtkDoubleArray>());
-    }
-  vtkDoubleArray *mean = node->GetMean(method);
-
-  if (!node->GetStd(method))
-    {
-    node->SetStd(method, vtkNew<vtkDoubleArray>());
-    }
-  vtkDoubleArray *std = node->GetStd(method);
-
-  if (!node->GetMin(method))
-    {
-    node->SetMin(method, vtkNew<vtkDoubleArray>());
-    }
-  vtkDoubleArray *min = node->GetMin(method);
-
-  if (!node->GetMax(method))
-    {
-    node->SetMax(method, vtkNew<vtkDoubleArray>());
-    }
-  vtkDoubleArray *max = node->GetMax(method);
-
-  mean->SetName(GetResultName(method, "mean").c_str());
-  std->SetName(GetResultName(method, "std").c_str());
-  min->SetName(GetResultName(method, "min").c_str());
-  max->SetName(GetResultName(method, "max").c_str());
-  node->GetEllipse()->SetName(GetResultName(method, "ellips").c_str());
-
-  int nc = this->WallSolver->GetNumberOfQuantities();
-  int np = 1;
-
-  mean->SetNumberOfComponents(nc);
-  mean->SetNumberOfTuples(np);
-  std->SetNumberOfComponents(nc);
-  std->SetNumberOfTuples(np);
-  min->SetNumberOfComponents(nc);
-  min->SetNumberOfTuples(np);
-  max->SetNumberOfComponents(nc);
-  max->SetNumberOfTuples(np);
-  node->GetEllipse()->SetNumberOfComponents(6);
-  node->GetEllipse()->SetNumberOfTuples(np);
 
   this->WallSolver->SetInputData(sliceImage);
 
@@ -276,9 +251,15 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
      }
      tmp->SetWeights(weights);
      tmp->Update();
-     double wt = tmp->GetStatsMean()->GetComponent(2,0);
+     bool tuned = tmp->GetStatsMean()->GetNumberOfTuples() > 2;
+     double wt = tuned ? tmp->GetStatsMean()->GetComponent(2,0) : 0;
      tmp->Delete();
      weights->Delete();
+     if (!tuned)
+     {
+       vtkErrorMacro("ComputeAirwayWall: the phase congruency could not be tuned, create first the slice of the airway");
+       return false;
+     }
      double ml;
      double *factors = this->SelfTuneModelSmooth;
      if (node->GetReconstruction() == vtkMRMLAirwayNode::SHARP)
@@ -291,19 +272,31 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
 
    this->WallSolver->Update();
 
-   if (this->WallSolver->GetInnerContour()->GetNumberOfPoints() >= 3)
+   int nc = this->WallSolver->GetNumberOfQuantities();
+   if (this->WallSolver->GetStatsMean()->GetNumberOfTuples() < nc)
    {
-     ellipseInside->SetInputData(this->WallSolver->GetInnerContour());
-     ellipseInside->Update();
+     vtkErrorMacro("ComputeAirwayWall: the wall of the airway could not be computed");
+     return false;
    }
-    if (this->WallSolver->GetOuterContour()->GetNumberOfPoints() >= 3)
-    {
-      ellipseOutside->SetInputData(this->WallSolver->GetOuterContour());
-      ellipseOutside->Update();
-    }
 
    // Collect results and assign them to the node
-   for (int c = 0; c < this->WallSolver->GetNumberOfQuantities();c++)
+   vtkNew<vtkDoubleArray> mean;
+   vtkNew<vtkDoubleArray> std;
+   vtkNew<vtkDoubleArray> min;
+   vtkNew<vtkDoubleArray> max;
+   mean->SetName(GetResultName(method, "mean").c_str());
+   std->SetName(GetResultName(method, "std").c_str());
+   min->SetName(GetResultName(method, "min").c_str());
+   max->SetName(GetResultName(method, "max").c_str());
+   mean->SetNumberOfComponents(nc);
+   mean->SetNumberOfTuples(1);
+   std->SetNumberOfComponents(nc);
+   std->SetNumberOfTuples(1);
+   min->SetNumberOfComponents(nc);
+   min->SetNumberOfTuples(1);
+   max->SetNumberOfComponents(nc);
+   max->SetNumberOfTuples(1);
+   for (int c = 0; c < nc; c++)
    {
      mean->SetComponent(0,c,this->WallSolver->GetStatsMean()->GetComponent(c,0));
      std->SetComponent(0,c,this->WallSolver->GetStatsStd()->GetComponent(c,0));
@@ -311,16 +304,31 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
      max->SetComponent(0,c,this->WallSolver->GetStatsMax()->GetComponent(c,0));
    }
 
+   node->SetMean(method, mean);
+   node->SetStd(method, std);
+   node->SetMin(method, min);
+   node->SetMax(method, max);
+
+   vtkSmartPointer<vtkEllipseFitting> ellipses[2];
+   ellipses[0] = FitEllipse(this->WallSolver->GetInnerContour());
+   ellipses[1] = FitEllipse(this->WallSolver->GetOuterContour());
+   node->SetEllipseInside(method, ellipses[0]);
+   node->SetEllipseOutside(method, ellipses[1]);
+
    double resolution = node->GetResolution();
 
-   node->GetEllipse()->SetComponent(0,0,ellipseInside->GetMinorAxisLength()*resolution);
-   node->GetEllipse()->SetComponent(0,1,ellipseInside->GetMajorAxisLength()*resolution);
-   node->GetEllipse()->SetComponent(0,2,ellipseInside->GetAngle());
-   node->GetEllipse()->SetComponent(0,3,ellipseOutside->GetMinorAxisLength()*resolution);
-   node->GetEllipse()->SetComponent(0,4,ellipseOutside->GetMajorAxisLength()*resolution);
-   node->GetEllipse()->SetComponent(0,5,ellipseOutside->GetAngle());
+   node->GetEllipse()->SetName(GetResultName(method, "ellips").c_str());
+   node->GetEllipse()->SetNumberOfComponents(6);
+   node->GetEllipse()->SetNumberOfTuples(1);
+   for (int i = 0; i < 2; i++)
+   {
+     vtkEllipseFitting *ellipse = ellipses[i];
+     node->GetEllipse()->SetComponent(0,3*i,ellipse ? ellipse->GetMinorAxisLength()*resolution : 0);
+     node->GetEllipse()->SetComponent(0,3*i+1,ellipse ? ellipse->GetMajorAxisLength()*resolution : 0);
+     node->GetEllipse()->SetComponent(0,3*i+2,ellipse ? ellipse->GetAngle() : 0);
+   }
 
-  return;
+  return true;
 }
 
 void vtkSlicerAirwayInspectorModuleLogic::CreateColorImage(vtkImageData *resliceCT,
