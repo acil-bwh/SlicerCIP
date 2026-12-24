@@ -11,33 +11,46 @@ Date:      $Date: 2006/03/03 22:26:39 $
 Version:   $Revision: 1.3 $
 
 =========================================================================auto=*/
-// MRML includes
+// RegionType includes
+#include "vtkMRMLRegionTypeDisplayNode.h"
 #include "vtkMRMLRegionTypeNode.h"
 
-#include "vtkMRMLRegionTypeDisplayNode.h"
 // MRML includes
-#include <vtkMRMLNRRDStorageNode.h>
-#include "vtkMRMLColorTableNode.h"
-#include "vtkMRMLScene.h"
+#include <vtkMRMLColorTableNode.h>
+#include <vtkMRMLScene.h>
 
-// VTK includes
-#include <vtkObjectFactory.h>
-#include <vtkImageIterator.h>
-#include <vtkImageAccumulate.h>
-#include <vtkImageData.h>
-#include <vtkPointData.h>
-#include <vtkUnsignedShortArray.h>
-#include <vtkCallbackCommand.h>
-#include <vtkAlgorithmOutput.h>
-
+// CIP includes
 #include <cipChestConventions.h>
 
-// STD includes
-#include <cassert>
-#include <list>
+// VTK includes
+#include <vtkAlgorithm.h>
+#include <vtkAlgorithmOutput.h>
+#include <vtkDataArray.h>
+#include <vtkImageData.h>
+#include <vtkLookupTable.h>
+#include <vtkNew.h>
+#include <vtkObjectFactory.h>
+#include <vtkPointData.h>
 
-#include <math.h>
-#include <vnl/vnl_math.h>
+namespace
+{
+//-----------------------------------------------------------------------------
+/// Find the regions and the types of the values. The values that do not fit in two bytes are ignored.
+template <class T>
+void FindRegionsAndTypes(const T* values, vtkIdType numberOfValues, bool* regions, bool* types)
+{
+  for (vtkIdType i = 0; i < numberOfValues; i++)
+    {
+    const double value = static_cast<double>(values[i]);
+    if (value > 0 && value <= VTK_UNSIGNED_SHORT_MAX)
+      {
+      const unsigned short label = static_cast<unsigned short>(value);
+      regions[label & 0xff] = true;
+      types[label >> 8] = true;
+      }
+    }
+}
+}
 
 //------------------------------------------------------------------------------
 vtkMRMLNodeNewMacro(vtkMRMLRegionTypeNode);
@@ -67,18 +80,17 @@ void vtkMRMLRegionTypeNode::ProcessMRMLEvents ( vtkObject *caller,
   Superclass::ProcessMRMLEvents(caller, event, callData);
 
   // did the image data change?
-#if (VTK_MAJOR_VERSION <= 5)
-  if (this->GetImageData() == vtkImageData::SafeDownCast(caller) &&
-#else
   if (this->ImageDataConnection != 0 &&
       this->ImageDataConnection->GetProducer() == vtkAlgorithm::SafeDownCast(caller) &&
-#endif
-      (event ==  vtkCommand::ModifiedEvent || event == vtkMRMLVolumeNode::ImageDataModifiedEvent) )
+      event == vtkCommand::ModifiedEvent)
     {
     this->UpdateAvailableRegionsAndTypes();
+    vtkMRMLRegionTypeDisplayNode *dnode = this->GetRegionTypeDisplayNode();
+    if (dnode)
+      {
+      dnode->InitializeLookupTable(this, 0.0);
+      }
     }
-
-  return;
 }
 
 //----------------------------------------------------------------------------
@@ -86,34 +98,51 @@ void vtkMRMLRegionTypeNode::SetAndObserveImageData(vtkImageData *ImageData)
 {
   Superclass::SetAndObserveImageData(ImageData);
 
-  if (ImageData)
+  // Always: a range check does not detect that some of the regions or types are not in the new image
+  this->UpdateAvailableRegionsAndTypes();
+  vtkMRMLRegionTypeDisplayNode *dnode = this->GetRegionTypeDisplayNode();
+  // The scenes have the colors
+  if (ImageData && dnode && !(this->GetScene() && this->GetScene()->IsImporting()))
     {
-    double range[2];
-    unsigned char minRegion, maxRegion, minType, maxType;
-
-    ImageData->GetScalarRange(range);
-
-    this->GetAvailableRegionsRange(minRegion, maxRegion);
-    this->GetAvailableTypesRange(minType, maxType);
-
-    if (this->AvailableRegions.size() == 0 || this->AvailableTypes.size() == 0 ||
-        this->GetChestRegionFromValue(range[0]) < minRegion ||
-        this->GetChestRegionFromValue(range[1]) > maxRegion ||
-        this->GetChestTypeFromValue(range[0]) < minType ||
-        this->GetChestTypeFromValue(range[1]) > maxType )
-      {
-      this->UpdateAvailableRegionsAndTypes();
-      vtkMRMLRegionTypeDisplayNode *dnode = this->GetRegionTypeDisplayNode();
-      if (dnode)
-        {
-        dnode->ShowAllRegionTypes(this, 0.0);
-        }
-      }
+    dnode->ShowAllRegionTypes(this, 0.0);
     }
-  else
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLRegionTypeNode::CreateDefaultDisplayNodes()
+{
+  if (this->GetRegionTypeDisplayNode())
     {
-    this->UpdateAvailableRegionsAndTypes();
+    return;
     }
+  vtkMRMLScene* scene = this->GetScene();
+  if (!scene)
+    {
+    vtkErrorMacro("CreateDefaultDisplayNodes failed: the node is not in a scene");
+    return;
+    }
+
+  // The table belongs to this node because the display node changes the colors and the visibility of the labels
+  vtkNew<vtkMRMLColorTableNode> colorNode;
+  colorNode->SetTypeToUser();
+  colorNode->SetName(scene->GenerateUniqueName("ChestRTColorTable").c_str());
+  colorNode->SetDescription("Colors of the chest regions and types of a labelmap");
+  colorNode->SetNumberOfColors(256);
+  colorNode->GetLookupTable()->SetTableRange(0, 255);
+  scene->AddNode(colorNode.GetPointer());
+
+  vtkMRMLRegionTypeDisplayNode* displayNode = vtkMRMLRegionTypeDisplayNode::SafeDownCast(
+    scene->AddNewNodeByClass("vtkMRMLRegionTypeDisplayNode"));
+  if (!displayNode)
+    {
+    vtkErrorMacro("CreateDefaultDisplayNodes failed: vtkMRMLRegionTypeDisplayNode is not registered");
+    return;
+    }
+  displayNode->SetAndObserveColorNodeID(colorNode->GetID());
+  this->SetAndObserveDisplayNodeID(displayNode->GetID());
+
+  this->UpdateAvailableRegionsAndTypes();
+  displayNode->ShowAllRegionTypes(this, 0.0);
 }
 
 //----------------------------------------------------------------------------
@@ -154,68 +183,52 @@ void vtkMRMLRegionTypeNode::UpdateAvailableRegionsAndTypes()
     return;
   }
 
-  int extent[6];
-  image->GetExtent(extent);
-
-  cip::ChestConventions cc;
-
-  vtkImageIterator<unsigned short> iIter(image,extent);
-
   if (image->GetNumberOfScalarComponents() != 1)
     {
     vtkErrorMacro("Only one component data is supported by this module");
     return;
     }
-  if (image->GetScalarType() != VTK_UNSIGNED_SHORT)
+  if (image->GetScalarType() == VTK_FLOAT || image->GetScalarType() == VTK_DOUBLE)
     {
-    vtkErrorMacro("Only VTK_UNSIGNED_SHORT data is supported by this module");
+    vtkErrorMacro("Only integer data is supported by this module");
     return;
     }
 
-  vtkUnsignedShortArray* a =
-    vtkUnsignedShortArray::SafeDownCast(image->GetPointData()->GetScalars());
-
-  unsigned char regionMap[256];
-  unsigned char typeMap[256];
-
-  for (int i=0; i< 256; i++)
+  vtkDataArray* a = image->GetPointData()->GetScalars();
+  if (!a)
     {
-    regionMap[i] = 0;
-    typeMap[i] = 0;
-    }
-  regionMap[0] = 1;
-  typeMap[0] = 1;
-
-  int nvals = a->GetNumberOfTuples();
-
-  for (int i=0; i<nvals; i++)
-    {
-    unsigned short v = a->GetValue(i);
-    if (v)
-      {
-      unsigned char region = this->GetChestRegionFromValue(v);
-      regionMap[region] = 1;
-
-      unsigned char type = this->GetChestTypeFromValue(v);
-      typeMap[type] = 1;
-      }
+    return;
     }
 
+  // The undefined region and type (0) are always available
+  bool regions[256] = {true};
+  bool types[256] = {true};
+  switch (a->GetDataType())
+    {
+    vtkTemplateMacro(FindRegionsAndTypes(static_cast<const VTK_TT*>(a->GetVoidPointer(0)), a->GetNumberOfTuples(),
+                                         regions, types));
+    }
+
+  // CIP does not check the range of the values
+  cip::ChestConventions cc;
   for (int i=0; i< 256; i++)
     {
-    if (regionMap[i])
+    if (regions[i])
       {
       AvailableRegions.push_back( i );
-      AvailableRegionNames.push_back(cc.GetChestRegionName( i) );
+      AvailableRegionNames.push_back( i < cc.GetNumberOfEnumeratedChestRegions() ?
+                                      cc.GetChestRegionName( i ) : "Region " + std::to_string( i ) );
       }
-    if (typeMap[i])
+    if (types[i])
       {
       AvailableTypes.push_back( i );
-      AvailableTypeNames.push_back(cc.GetChestTypeName( i ) );
+      AvailableTypeNames.push_back( i < cc.GetNumberOfEnumeratedChestTypes() ?
+                                    cc.GetChestTypeName( i ) : "Type " + std::to_string( i ) );
       }
     }
 }
 
+//----------------------------------------------------------------------------
 vtkMRMLRegionTypeDisplayNode* vtkMRMLRegionTypeNode::GetRegionTypeDisplayNode()
 {
   return vtkMRMLRegionTypeDisplayNode::SafeDownCast(this->GetDisplayNode());

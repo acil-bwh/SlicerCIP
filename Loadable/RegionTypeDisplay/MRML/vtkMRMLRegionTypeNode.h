@@ -11,12 +11,10 @@
   Version:   $Revision: 1.6 $
 
 =========================================================================auto=*/
-///  vtkMRMLAirwayNode - MRML node to represent a fiber bundle from tractography in DTI data.
+/// vtkMRMLRegionTypeNode - MRML node to represent a labelmap whose values encode a chest region and a chest type.
 ///
-/// RegionType nodes contain general convetions for the extraction of specified regions types from a LabelMap.
-/// A Airway node contains many fibers and forms the smallest logical unit of tractography
-/// that MRML will manage/read/write. Each fiber has accompanying tensor data.
-/// Visualization parameters for these nodes are controlled by the vtkMRMLRegionTypeNode class.
+/// The region is in the lower byte of the value and the type is in the upper byte (see cip::ChestConventions).
+/// Visualization parameters for these nodes are controlled by the vtkMRMLRegionTypeDisplayNode class.
 //
 
 #ifndef __vtkMRMLRegionTypeNode_h
@@ -27,11 +25,8 @@
 
 // STD includes
 #include <vector>
-#include <list>
 #include <string>
 
-class vtkMRMLStorageNode;
-class vtkMRMLColorNode;
 class vtkMRMLRegionTypeDisplayNode;
 
 class VTK_SLICER_REGIONTYPE_MODULE_MRML_EXPORT vtkMRMLRegionTypeNode : public vtkMRMLLabelMapVolumeNode
@@ -47,6 +42,9 @@ public:
 
   virtual vtkMRMLNode* CreateNodeInstance() override;
 
+  /// The superclass copies all the content
+  vtkMRMLCopyContentDefaultMacro(vtkMRMLRegionTypeNode);
+
   ///
   /// Get node XML tag name (like Volume, Model)
   virtual const char* GetNodeTagName() override {return "RegionType";};
@@ -56,7 +54,11 @@ public:
   vtkMRMLRegionTypeDisplayNode* GetRegionTypeDisplayNode();
 
   ///
-  /// In addition to Supercalss SetAndObserveImageData also
+  /// Create a vtkMRMLRegionTypeDisplayNode with its own color table, where all the regions and types are visible
+  virtual void CreateDefaultDisplayNodes() override;
+
+  ///
+  /// In addition to Superclass SetAndObserveImageData also
   /// call UpdateAvailableRegionsAndTypes
   virtual void SetAndObserveImageData(vtkImageData *ImageData) override;
 

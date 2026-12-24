@@ -12,22 +12,24 @@ Version:   $Revision: 1.2 $
 
 =========================================================================auto=*/
 #include "vtkMRMLRegionTypeDisplayNode.h"
-//#include "vtkMRMLProceduralColorNode.h"
-#include "vtkMRMLScene.h"
 
+// RegionType includes
 #include "vtkMRMLRegionTypeNode.h"
-#include "vtkMRMLColorNode.h"
+
+// MRML includes
+#include <vtkMRMLColorTableNode.h>
+#include <vtkMRMLScene.h>
+
+// CIP includes
+#include <cipChestConventions.h>
 
 // VTK includes
-#include <vtkImageData.h>
-#include <vtkImageMapToColors.h>
 #include <vtkLookupTable.h>
 #include <vtkObjectFactory.h>
 
 // STD includes
-#include <cassert>
-#include <math.h>
-#include <vnl/vnl_math.h>
+#include <string>
+#include <vector>
 
 //----------------------------------------------------------------------------
 vtkMRMLNodeNewMacro(vtkMRMLRegionTypeDisplayNode);
@@ -49,42 +51,93 @@ void vtkMRMLRegionTypeDisplayNode::PrintSelf(ostream& os, vtkIndent indent)
 }
 
 //-------------------------------------------
+vtkMRMLColorTableNode* vtkMRMLRegionTypeDisplayNode::GetEditableColorTableNode()
+{
+  vtkMRMLColorTableNode* colorNode = vtkMRMLColorTableNode::SafeDownCast( this->GetColorNode() );
+  if (colorNode && colorNode->GetLookupTable() &&
+      (colorNode->GetType() == vtkMRMLColorTableNode::User || colorNode->GetType() == vtkMRMLColorTableNode::File))
+  {
+    return colorNode;
+  }
+  return NULL;
+}
+
+//-------------------------------------------
 void vtkMRMLRegionTypeDisplayNode::SetRegionTypeVisibility(unsigned char region, unsigned char type,
                                                              int visibility, double regionTypeColorBlend)
 {
-  vtkMRMLColorNode* colorNode = vtkMRMLColorNode::SafeDownCast( this->GetColorNode() );
-  if (colorNode == 0)
+  vtkMRMLColorTableNode* colorNode = this->GetEditableColorTableNode();
+  int index = this->GetLUTIndex(region, type);
+  if (colorNode == 0 || index >= colorNode->GetNumberOfColors())
   {
     return;
   }
 
-  vtkLookupTable *lut = colorNode->GetLookupTable();
-  if (lut == 0)
-  {
-    return;
-  }
-
-  double color[4];
-  double typeColor[4];
-  double regionColor[4];
+  // Gray for the values that are not in the conventions
+  double typeColor[3] = {0.5, 0.5, 0.5};
+  double regionColor[3] = {0.5, 0.5, 0.5};
   cip::ChestConventions cc;
-  cc.GetChestTypeColor(type, typeColor);
-  cc.GetChestRegionColor(region, regionColor);
-  for (int i=0; i<4; i++)
+  if (type < cc.GetNumberOfEnumeratedChestTypes())
+  {
+    cc.GetChestTypeColor(type, typeColor);
+  }
+  if (region < cc.GetNumberOfEnumeratedChestRegions())
+  {
+    cc.GetChestRegionColor(region, regionColor);
+  }
+  double color[3];
+  for (int i=0; i<3; i++)
   {
     color[i] = (1.0 - regionTypeColorBlend) * regionColor[i] +
                       regionTypeColorBlend * typeColor[i];
   }
-  color[3] = visibility;
-  int index = this->GetLUTIndex(region, type);
-  lut->SetTableValue(index, color);
+  // The background (no region and no type) is always transparent
+  colorNode->SetColor(index, color[0], color[1], color[2], visibility && index > 0 ? 1.0 : 0.0);
+}
+
+//-------------------------------------------
+void vtkMRMLRegionTypeDisplayNode::ShowRegionTypes(vtkMRMLRegionTypeNode* node, int region, int type,
+                                                   double regionTypeColorBlend)
+{
+  if (!node)
+  {
+    return;
+  }
+  this->InitializeLookupTable(node, regionTypeColorBlend);
+  vtkMRMLColorTableNode* colorNode = this->GetEditableColorTableNode();
+  if (!colorNode)
+  {
+    return;
+  }
+  // Notify all the changes of the table at once
+  MRMLNodeModifyBlocker blocker(colorNode);
+  const std::vector<unsigned char>& regions = node->GetAvailableRegions();
+  const std::vector<unsigned char>& types = node->GetAvailableTypes();
+  for (size_t t=0; t<types.size(); t++)
+  {
+    for (size_t r=0; r<regions.size(); r++)
+    {
+      const bool visible = (region < 0 || region == regions[r]) && (type < 0 || type == types[t]);
+      this->SetRegionTypeVisibility(regions[r], types[t], visible, regionTypeColorBlend);
+    }
+  }
 }
 
 //-------------------------------------------
 void vtkMRMLRegionTypeDisplayNode::HideAllRegionTypes(vtkMRMLRegionTypeNode* node)
 {
-  std::vector<unsigned char> regions = node->GetAvailableRegions();
-  std::vector<unsigned char> types = node->GetAvailableTypes();
+  if (!node)
+  {
+    return;
+  }
+  vtkMRMLColorTableNode* colorNode = this->GetEditableColorTableNode();
+  if (!colorNode)
+  {
+    return;
+  }
+  MRMLNodeModifyBlocker blocker(colorNode);
+  const std::vector<unsigned char>& regions = node->GetAvailableRegions();
+  const std::vector<unsigned char>& types = node->GetAvailableTypes();
   for (size_t t=0; t<types.size(); t++)
   {
     for (size_t r=0; r<regions.size(); r++)
@@ -92,22 +145,12 @@ void vtkMRMLRegionTypeDisplayNode::HideAllRegionTypes(vtkMRMLRegionTypeNode* nod
       this->SetRegionTypeVisibility(regions[r], types[t], 0, 0);
     }
   }
-  this->Modified();
 }
 
 //-------------------------------------------
 void vtkMRMLRegionTypeDisplayNode::ShowAllRegionTypes(vtkMRMLRegionTypeNode* node, double regionTypeColorBlend)
 {
-  std::vector<unsigned char> regions = node->GetAvailableRegions();
-  std::vector<unsigned char> types = node->GetAvailableTypes();
-  for (size_t t=0; t<types.size(); t++)
-  {
-    for (size_t r=0; r<regions.size(); r++)
-    {
-      this->SetRegionTypeVisibility(regions[r], types[t], 1, regionTypeColorBlend);
-    }
-  }
-  this->Modified();
+  this->ShowRegionTypes(node, -1, -1, regionTypeColorBlend);
 }
 
 //-------------------------------------------
@@ -115,9 +158,7 @@ void vtkMRMLRegionTypeDisplayNode::ShowSelectedRegionType(vtkMRMLRegionTypeNode*
                                                             unsigned char region, unsigned char type,
                                                             double regionTypeColorBlend)
 {
-  this->HideAllRegionTypes(node);
-  this->SetRegionTypeVisibility(region, type, 1, regionTypeColorBlend);
-  this->Modified();
+  this->ShowRegionTypes(node, region, type, regionTypeColorBlend);
 }
 
 //-------------------------------------------
@@ -125,13 +166,7 @@ void vtkMRMLRegionTypeDisplayNode::ShowAllRegions(vtkMRMLRegionTypeNode* node,
                                                     unsigned char type,
                                                     double regionTypeColorBlend)
 {
-  this->HideAllRegionTypes(node);
-  std::vector<unsigned char> regions = node->GetAvailableRegions();
-  for (size_t r=0; r<regions.size(); r++)
-  {
-    this->SetRegionTypeVisibility(regions[r], type, 1, regionTypeColorBlend);
-  }
-  this->Modified();
+  this->ShowRegionTypes(node, -1, type, regionTypeColorBlend);
 }
 
 //-------------------------------------------
@@ -139,45 +174,43 @@ void vtkMRMLRegionTypeDisplayNode::ShowAllTypes(vtkMRMLRegionTypeNode* node,
                                                   unsigned char region,
                                                   double regionTypeColorBlend)
 {
-  this->HideAllRegionTypes(node);
-  std::vector<unsigned char> types = node->GetAvailableTypes();
-  for (size_t t=0; t<types.size(); t++)
-  {
-    this->SetRegionTypeVisibility(region, types[t], 1, regionTypeColorBlend);
-  }
-  this->Modified();
+  this->ShowRegionTypes(node, region, -1, regionTypeColorBlend);
 }
 
 //-------------------------------------------
 void vtkMRMLRegionTypeDisplayNode::InitializeLookupTable(
   vtkMRMLRegionTypeNode* node, double vtkNotUsed(regionTypeColorBlend))
 {
-  vtkMRMLColorNode* colorNode = vtkMRMLColorNode::SafeDownCast( this->GetColorNode() );
-  if (colorNode == 0)
+  vtkMRMLColorTableNode* colorNode = this->GetEditableColorTableNode();
+  if (colorNode == 0 || node == 0)
   {
     return;
   }
 
-  vtkLookupTable *lut = colorNode->GetLookupTable();
-  if (lut == 0)
+  const std::vector<unsigned char>& regions = node->GetAvailableRegions();
+  const std::vector<unsigned char>& types = node->GetAvailableTypes();
+  if (regions.empty() || types.empty())
   {
     return;
   }
 
-  std::vector<unsigned char> regions = node->GetAvailableRegions();
-  std::vector<unsigned char> types = node->GetAvailableTypes();
+  MRMLNodeModifyBlocker blocker(colorNode);
+  // The values are in increasing order. The index of the last color is the largest value.
+  const int size = this->GetLUTIndex(regions.back(), types.back()) + 1;
+  if (colorNode->GetNumberOfColors() < size)
+  {
+    colorNode->SetNumberOfColors(size);
+  }
+  colorNode->GetLookupTable()->SetTableRange(0, colorNode->GetNumberOfColors() - 1);
 
-  int index;
-  int maxIndex = 0;
+  const std::vector<std::string>& regionNames = node->GetAvailableRegionNames();
+  const std::vector<std::string>& typeNames = node->GetAvailableTypeNames();
   for (size_t t=0; t<types.size(); t++)
   {
     for (size_t r=0; r<regions.size(); r++)
     {
-      index = this->GetLUTIndex(regions[r], types[t]);
-      maxIndex = index > maxIndex? index : maxIndex;
+      const std::string name = regionNames[r] + " - " + typeNames[t];
+      colorNode->SetColorName(this->GetLUTIndex(regions[r], types[t]), name.c_str());
     }
   }
-  lut = colorNode->GetLookupTable();
-  lut->SetNumberOfTableValues(maxIndex);
-  lut->SetTableRange(0,maxIndex);
 }

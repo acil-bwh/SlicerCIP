@@ -18,24 +18,25 @@
 #include "vtkMRMLLabelMapVolumeDisplayNode.h"
 #include "vtkSlicerRegionTypeModuleMRMLExport.h"
 
-// ITK includes
-
-#include "cipChestConventions.h"
-
-//class cip::Conventions;
+class vtkMRMLColorTableNode;
 class vtkMRMLRegionTypeNode;
 
-/// \brief MRML node for representing a volume display attributes.
+/// \brief MRML node that displays a labelmap whose values encode a chest region and a chest type.
 ///
-/// vtkMRMLRegionTypeDisplayNode nodes describe how volume is displayed.
+/// The colors and the visibility of the labels are stored in the color node. It must be a table that can be edited
+/// (see vtkMRMLRegionTypeNode::CreateDefaultDisplayNodes()): the tables of Slicer are never modified.
+/// regionTypeColorBlend is the weight of the color of the type: 0 use region color, 1 use type color.
 class VTK_SLICER_REGIONTYPE_MODULE_MRML_EXPORT vtkMRMLRegionTypeDisplayNode   : public vtkMRMLLabelMapVolumeDisplayNode
 {
   public:
   static vtkMRMLRegionTypeDisplayNode *New();
-  vtkTypeMacro(vtkMRMLRegionTypeDisplayNode,vtkMRMLVolumeDisplayNode);
+  vtkTypeMacro(vtkMRMLRegionTypeDisplayNode,vtkMRMLLabelMapVolumeDisplayNode);
   void PrintSelf(ostream& os, vtkIndent indent) override;
 
   virtual vtkMRMLNode* CreateNodeInstance() override;
+
+  /// The superclass copies all the content
+  vtkMRMLCopyContentDefaultMacro(vtkMRMLRegionTypeDisplayNode);
 
   ///
   /// Get node XML tag name (like Volume, Model)
@@ -43,38 +44,34 @@ class VTK_SLICER_REGIONTYPE_MODULE_MRML_EXPORT vtkMRMLRegionTypeDisplayNode   : 
 
   ///
   /// Sets visibility for specific region/type combination.
-  /// specifies color blend: 1 use region color, 0 use type color
   virtual void SetRegionTypeVisibility(unsigned char region, unsigned char type,
                                       int visibility, double regionTypeColorBlend);
   ///
-  /// Sets  all regions/types visible.
+  /// Hides all regions/types.
   virtual void HideAllRegionTypes(vtkMRMLRegionTypeNode* node);
 
   ///
-  /// Sets  all regions/types visible.
-  /// specifies color blend: 1 use region color, 0 use type color
+  /// Sets all regions/types visible.
   virtual void ShowAllRegionTypes(vtkMRMLRegionTypeNode* node, double regionTypeColorBlend);
 
   ///
-  /// Sets  all types visible for a specified region
-  /// specifies color blend: 1 use region color, 0 use type color
+  /// Sets all types visible for a specified region
   virtual void ShowAllRegions(vtkMRMLRegionTypeNode* node,
                               unsigned char type, double regionTypeColorBlend);
 
   ///
-  /// Sets  all regions visible for a specified type
-  /// specifies color blend: 1 use region color, 0 use type color
+  /// Sets all regions visible for a specified type
   virtual void ShowAllTypes(vtkMRMLRegionTypeNode* node,
                             unsigned char region, double regionTypeColorBlend);
 
   ///
-  /// Sets  specified region/type visible
-  /// specifies color blend: 1 use region color, 0 use type color
+  /// Sets specified region/type visible
   virtual void ShowSelectedRegionType(vtkMRMLRegionTypeNode* node,
                                       unsigned char region, unsigned char type,
                                       double regionTypeColorBlend);
   ///
-  /// Initialize lookup table from region/type values in ImageData
+  /// Make the color table large enough for all the region/type values in ImageData, and name the colors.
+  /// The colors and the visibility of the existing values are not changed.
   virtual void InitializeLookupTable(vtkMRMLRegionTypeNode* node, double regionTypeColorBlend);
 
 protected:
@@ -91,7 +88,13 @@ protected:
     return  type*256 + region;
   };
 
-  int DisplayContours;
+  ///
+  /// returns the color node if its colors can be edited, NULL otherwise
+  vtkMRMLColorTableNode* GetEditableColorTableNode();
+
+  ///
+  /// shows the combinations of the available regions and types. Use -1 to select all the regions or all the types
+  void ShowRegionTypes(vtkMRMLRegionTypeNode* node, int region, int type, double regionTypeColorBlend);
 };
 
 #endif
