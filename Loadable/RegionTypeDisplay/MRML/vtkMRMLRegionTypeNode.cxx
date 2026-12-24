@@ -58,7 +58,7 @@ vtkMRMLNodeNewMacro(vtkMRMLRegionTypeNode);
 //-----------------------------------------------------------------------------
 vtkMRMLRegionTypeNode::vtkMRMLRegionTypeNode()
 {
-  this->SetAttribute("LabelMap", "1");
+  // Do not set the obsolete attribute "LabelMap": the nodes with it are loaded as vtkMRMLLabelMapVolumeNode
 }
 
 //-----------------------------------------------------------------------------

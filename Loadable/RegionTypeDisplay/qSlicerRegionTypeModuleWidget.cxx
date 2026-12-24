@@ -31,11 +31,16 @@
 #include <vtkMRMLLabelMapVolumeNode.h>
 #include <vtkMRMLScene.h>
 #include <vtkMRMLSelectionNode.h>
-#include <vtkMRMLStorageNode.h>
 
 // VTK includes
 #include <vtkImageData.h>
 #include <vtkNew.h>
+
+namespace
+{
+/// Role of the reference from the output to the labelmap that it comes from
+const char* const InputReferenceRole = "inputLabelMap";
+}
 
 //-----------------------------------------------------------------------------
 /// \ingroup Slicer_QtModules_ExtensionTemplate
@@ -137,50 +142,56 @@ void qSlicerRegionTypeModuleWidget::updateRegionAndTypeLists()
 //-----------------------------------------------------------------------------
 void qSlicerRegionTypeModuleWidget::onInputVolumeChanged(vtkMRMLNode* node)
 {
-  Q_D(qSlicerRegionTypeModuleWidget);
-  Q_ASSERT(d->InputVolumeComboBox);
-
-  if( node == 0)
+  vtkMRMLLabelMapVolumeNode* labelMap = vtkMRMLLabelMapVolumeNode::SafeDownCast(node);
+  this->qvtkReconnect(labelMap, vtkMRMLVolumeNode::ImageDataModifiedEvent, this, SLOT(onInputImageChanged()));
+  if (!labelMap || !labelMap->GetScene() || !labelMap->GetImageData())
     {
     return;
     }
 
-  vtkMRMLLabelMapVolumeNode* scalarNode = vtkMRMLLabelMapVolumeNode::SafeDownCast( node );
-
-  if (this->regionTypeNode == 0)
+  // Each labelmap has its own output: the output of another labelmap is not overwritten
+  vtkMRMLRegionTypeNode* outputNode = this->findRegionTypeNode(labelMap);
+  if (!outputNode && this->regionTypeNode && !this->regionTypeNode->GetImageData())
     {
-    this->createRegionTypeNode(scalarNode);
-    //d->OutputVolumeComboBox->setCurrentNode(this->regionTypeNode);
+    outputNode = this->regionTypeNode;
     }
-  else
+  if (!outputNode)
     {
-    this->updateRegionTypeNode(scalarNode);
+    const std::string name = std::string(labelMap->GetName() ? labelMap->GetName() : "") + "_RegionType";
+    vtkNew<vtkMRMLRegionTypeNode> newNode;
+    newNode->SetName(name.c_str());
+    // The node is linked before the selectors know about it
+    newNode->SetNodeReferenceID(InputReferenceRole, labelMap->GetID());
+    outputNode = vtkMRMLRegionTypeNode::SafeDownCast(labelMap->GetScene()->AddNode(newNode.GetPointer()));
     }
+  this->regionTypeNode = outputNode;
+  this->copyInputToRegionTypeNode(labelMap);
+  this->setRegionTypeNode(outputNode);
+}
 
-  this->updateRegionAndTypeLists();
+//-----------------------------------------------------------------------------
+void qSlicerRegionTypeModuleWidget::onInputImageChanged()
+{
+  Q_D(qSlicerRegionTypeModuleWidget);
+  vtkMRMLLabelMapVolumeNode* labelMap = vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode());
+  if (labelMap && !this->findRegionTypeNode(labelMap))
+    {
+    this->onInputVolumeChanged(labelMap);
+    }
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerRegionTypeModuleWidget::onOutputVolumeChanged(vtkMRMLNode* node)
 {
   Q_D(qSlicerRegionTypeModuleWidget);
-  Q_ASSERT(d->OutputVolumeComboBox);
-
-  if( node == 0)
+  vtkMRMLRegionTypeNode* outputNode = vtkMRMLRegionTypeNode::SafeDownCast(node);
+  this->regionTypeNode = outputNode;
+  if (outputNode && !outputNode->GetImageData())
     {
-    return;
+    // New node
+    this->copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()));
     }
-
-  vtkMRMLRegionTypeNode* regionTypeNode = vtkMRMLRegionTypeNode::SafeDownCast( node );
-
-  this->regionTypeNode = regionTypeNode;
-
-  if (this->regionTypeNode && vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()))
-    {
-    this->regionTypeNode->CopyOrientation(vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()));
-    }
-
-  this->updateRegionTypeNode(vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()));
+  this->setRegionTypeNode(outputNode);
 }
 
 //-----------------------------------------------------------------------------
@@ -216,67 +227,63 @@ void qSlicerRegionTypeModuleWidget::updateDisplay()
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerRegionTypeModuleWidget::createRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume)
+vtkMRMLRegionTypeNode* qSlicerRegionTypeModuleWidget::findRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap)
 {
-  if (scalarVolume == 0)
+  // The current output has priority over other outputs of the same labelmap
+  if (this->regionTypeNode && this->regionTypeNode->GetNodeReference(InputReferenceRole) == labelMap)
     {
-    this->regionTypeNode  = 0;
-    return;
+    return this->regionTypeNode;
     }
-
-  vtkMRMLScene *scene = scalarVolume->GetScene();
-
-  this->regionTypeNode = vtkMRMLRegionTypeNode::New();
-	this->regionTypeNode->CopyWithScene(scalarVolume);
-
-  std::string name;
-  if (scalarVolume->GetName())
+  std::vector<vtkMRMLNode*> nodes;
+  labelMap->GetScene()->GetNodesByClass("vtkMRMLRegionTypeNode", nodes);
+  for (size_t i = 0; i < nodes.size(); i++)
     {
-    name = std::string(scalarVolume->GetName());
+    if (nodes[i]->GetNodeReference(InputReferenceRole) == labelMap)
+      {
+      return vtkMRMLRegionTypeNode::SafeDownCast(nodes[i]);
+      }
     }
-  name += "_RegionType";
-	this->regionTypeNode->SetName( name.c_str() );
-  scene->AddNode(this->regionTypeNode);
-  this->regionTypeNode->Delete();
-
-  this->updateRegionTypeNode(scalarVolume);
+  return 0;
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerRegionTypeModuleWidget::updateRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume)
+void qSlicerRegionTypeModuleWidget::copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap)
 {
-  if (scalarVolume == 0 || this->regionTypeNode == 0)
+  if (!labelMap || !labelMap->GetImageData() || !this->regionTypeNode || this->regionTypeNode == labelMap)
+    {
+    return;
+    }
+  vtkNew<vtkImageData> imageData;
+  imageData->DeepCopy( labelMap->GetImageData() );
+  this->regionTypeNode->SetNodeReferenceID(InputReferenceRole, labelMap->GetID());
+  this->regionTypeNode->CopyOrientation(labelMap);
+  this->regionTypeNode->SetAndObserveTransformNodeID(labelMap->GetTransformNodeID());
+  this->regionTypeNode->SetAndObserveImageData( imageData.GetPointer() );
+  // It must not have the display and storage nodes of the input: saving it would replace the file of the input
+  this->regionTypeNode->CreateDefaultDisplayNodes();
+}
+
+//-----------------------------------------------------------------------------
+void qSlicerRegionTypeModuleWidget::setRegionTypeNode(vtkMRMLRegionTypeNode* node)
+{
+  Q_D(qSlicerRegionTypeModuleWidget);
+  this->regionTypeNode = node;
+  {
+  QSignalBlocker blockOutput(d->OutputVolumeComboBox);
+  d->OutputVolumeComboBox->setCurrentNode(node);
+  }
+  this->updateRegionAndTypeLists();
+  if (!node || !node->GetScene())
     {
     return;
     }
 
-  vtkMRMLScene *scene = scalarVolume->GetScene();
-
-  if (scalarVolume->GetImageData())
-    {
-    vtkNew<vtkImageData> imageData;
-    imageData->DeepCopy( scalarVolume->GetImageData() );
-    this->regionTypeNode->SetAndObserveImageData( imageData.GetPointer() );
-    }
-
-  if (this->regionTypeNode->GetStorageNode() == 0 )
-    {
-    vtkMRMLStorageNode *storageNode = this->regionTypeNode->CreateDefaultStorageNode();
-    scene->AddNode(storageNode);
-	  this->regionTypeNode->SetAndObserveStorageNodeID( storageNode->GetID() );
-    storageNode->Delete();
-    }
-
-  this->regionTypeNode->CreateDefaultDisplayNodes();
-
   // make output node active label map node
-  std::vector<vtkMRMLNode *> nodes;
-  this->regionTypeNode->GetScene()->GetNodesByClass("vtkMRMLSelectionNode", nodes);
-  if (nodes.size() > 0)
+  vtkMRMLSelectionNode* selectionNode = vtkMRMLSelectionNode::SafeDownCast(
+    node->GetScene()->GetFirstNodeByClass("vtkMRMLSelectionNode"));
+  if (selectionNode)
     {
-    vtkMRMLSelectionNode *selectionNode = vtkMRMLSelectionNode::SafeDownCast(nodes[0]);
-    selectionNode->SetReferenceActiveLabelVolumeID(this->regionTypeNode->GetID());
+    selectionNode->SetReferenceActiveLabelVolumeID(node->GetID());
     selectionNode->Modified();
     }
 }
-

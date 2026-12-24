@@ -36,6 +36,7 @@ class Q_SLICER_QTMODULES_REGIONTYPE_EXPORT qSlicerRegionTypeModuleWidget :
   public qSlicerAbstractModuleWidget
 {
   Q_OBJECT
+  QVTK_OBJECT
 
 public:
 
@@ -51,6 +52,8 @@ protected:
 protected slots:
   void onInputVolumeChanged(vtkMRMLNode*);
   void onOutputVolumeChanged(vtkMRMLNode*);
+  /// Create the output when a labelmap that was selected while it was empty gets its image
+  void onInputImageChanged();
   /// Show the labels of the selected region and type
   void updateDisplay();
 
@@ -60,8 +63,12 @@ private:
 
   /// Fill the lists of regions and types of the output
   void updateRegionAndTypeLists();
-  void createRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume);
-  void updateRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume);
+  /// Get the output that belongs to a labelmap, or NULL if there is not any
+  vtkMRMLRegionTypeNode* findRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
+  /// Copy the image and the geometry of the labelmap to the output, and link them
+  void copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
+  /// Set the output, show it in the widgets and make it the active labelmap
+  void setRegionTypeNode(vtkMRMLRegionTypeNode* node);
 
   vtkWeakPointer<vtkMRMLRegionTypeNode> regionTypeNode;
 };

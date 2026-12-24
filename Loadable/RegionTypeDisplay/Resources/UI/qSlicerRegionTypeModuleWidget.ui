@@ -49,6 +49,9 @@
                     <string>vtkMRMLLabelMapVolumeNode</string>
                   </stringlist>
                 </property>
+                <property name="showChildNodeTypes" stdset="0">
+                  <bool>false</bool>
+                </property>
                 <property name="addEnabled" stdset="0">
                   <bool>false</bool>
                 </property>
