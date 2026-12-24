@@ -1,11 +1,16 @@
-import os, time, pprint, logging
+import contextlib, csv, logging, os, pathlib, sqlite3, time
 from collections import OrderedDict
 
-import qt, ctk, slicer
+import qt, ctk, slicer, vtk
 
 from CIP.logic import EventsTrigger
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.ui.CollapsibleMultilineText import CollapsibleMultilineText
+
+class CaseReportsStorageError(RuntimeError):
+    """ The results could not be read from or written to the database. The message can be shown to the user """
+    pass
+
 
 class CaseReportsWidget(EventsTrigger):
     # Events triggered by the widget
@@ -100,6 +105,14 @@ class CaseReportsWidget(EventsTrigger):
         self.additionalComentsTextEdit = CollapsibleMultilineText()
         frameLayout.addWidget(self.additionalComentsTextEdit, 1, 1, 1, 3)
 
+        # Only visible when it is not possible to save the results
+        self.storageWarningLabel = qt.QLabel()
+        self.storageWarningLabel.objectName = "reportStorageWarningLabel"
+        self.storageWarningLabel.setWordWrap(True)
+        self.storageWarningLabel.setStyleSheet("color: red")
+        frameLayout.addWidget(self.storageWarningLabel, 2, 0, 1, 5)
+        self.__refreshStorageWarning__()
+
         self.openButton.connect('clicked()', self.onShowStoredData)
         self.saveButton.connect('clicked()', self.onSave)
         self.exportButton.connect('clicked()', self.onExport)
@@ -108,6 +121,13 @@ class CaseReportsWidget(EventsTrigger):
 
     def cleanup(self):
         self.reportWindow.cleanup()
+        self.logic.cleanup()
+
+    def __refreshStorageWarning__(self):
+        """ Tell the user in the panel if the results cannot be saved """
+        error = self.logic.storageError
+        self.storageWarningLabel.setText("The results cannot be saved. {}".format(error) if error else "")
+        self.storageWarningLabel.setVisible(bool(error))
 
     def __initEvents__(self):
         """Init all the structures required for events mechanism"""
@@ -115,12 +135,6 @@ class CaseReportsWidget(EventsTrigger):
         for i in range(len(events)):
             events[i] = eval('self.{}'.format(events[i]))
         self.setEvents(events)
-
-    # def setColumnNames(self, columnNames):
-    #     """ Set the column names that will saved every time the user clicks "Save" button
-    #     :param columnNames:
-    #     """
-    #     self.logic.columnNames = columnNames
 
     def insertRow(self, **kwargs):
         """ Save a record.
@@ -130,12 +144,22 @@ class CaseReportsWidget(EventsTrigger):
                 regionType = stat.LabelCode,
                 label = stat.LabelDescription)
         :param kwargs:
-        :return: 0 = OK; 1 = Warning
+        :return: 0 = OK; 1 = Warning (some values do not belong to any column, and they were not saved)
+        If the record cannot be saved, a CaseReportsStorageError is raised and nothing is stored
+        """
+        return self.insertRows([kwargs])
+
+    def insertRows(self, rows):
+        """ Save several records at once: either all of them are saved or none of them is
+        :param rows: list of dictionaries with the same contents as the parameters of insertRow
+        :return: see insertRow
         """
         s = self.additionalComentsTextEdit.toPlainText()
         s = s.replace("\r\n", "  ").replace("\n", "  ")
-        kwargs[self.logic.ADDITIONAL_COMMENTS_COLUMN_KEY] = s
-        return self.logic.insertRow(**kwargs)
+        rows = [dict(row) for row in rows]
+        for row in rows:
+            row[self.logic.ADDITIONAL_COMMENTS_COLUMN_KEY] = s
+        return self.logic.insertRows(rows)
 
     def enableSaveButton(self, enabled):
         """ Enable/Disable the "Save" button
@@ -148,12 +172,6 @@ class CaseReportsWidget(EventsTrigger):
         :param enabled: True/False
         """
         self.printButton.setVisible(visible)
-
-    # def showSaveButton(self, show):
-    #     """ Show/hide the save button (it can be hidden when the data are saved obligatory)
-    #     :param show: show == True
-    #     """
-    #     self.saveButton.setVisible(show)
 
     def showWarnigMessages(self, showMessages):
         """ Show/Hide warning messages when the columns passed when saving some values are not exactly the ones expected
@@ -183,9 +201,13 @@ class CaseReportsWidget(EventsTrigger):
     def onSave(self):
         """ Trigger the event of saving some stored data.
         The widget just triggers the signal, it is the responsibility of the parent to save the desired data
+        If the parent does not handle a storage error, it is shown here
         :return:
         """
-        self.triggerEvent(self.EVENT_SAVE_BUTTON_CLICKED)
+        try:
+            self.triggerEvent(self.EVENT_SAVE_BUTTON_CLICKED)
+        except CaseReportsStorageError as ex:
+            slicer.util.errorDisplay("The results were NOT saved. {}".format(ex), windowTitle="Save results")
 
     def onExpandRows(self):
         self.reportWindow.tableView.resizeRowsToContents()
@@ -194,8 +216,12 @@ class CaseReportsWidget(EventsTrigger):
         """ Show the dialog window with all the information stored so far
         :return:
         """
-        # self.reportWindow.load(self.logic.columnNamesExtended, self.logic.loadValues())
-
+        try:
+            self.logic.refresh()
+        except CaseReportsStorageError as ex:
+            slicer.util.errorDisplay(str(ex), windowTitle="Open results")
+        # The table could have been removed from the view when the scene was closed
+        self.reportWindow.tableView.setMRMLTableNode(self.logic.tableNode)
         self.reportWindow.show()
         self.triggerEvent(self.EVENT_SHOW_REPORT)
 
@@ -203,32 +229,53 @@ class CaseReportsWidget(EventsTrigger):
         """ Export the current csv file to a customized and formatted file
         :return:
         """
-        fileName = qt.QFileDialog.getSaveFileName(slicer.util.mainWindow(), "Export to CSV file")
+        fileName = qt.QFileDialog.getSaveFileName(slicer.util.mainWindow(), "Export to CSV file", "",
+                                                  "Comma-separated values (*.csv);;Tab-separated values (*.tsv)")
         if fileName:
-            self.logic.exportCSV(fileName)
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data exported', 'The data were exported successfully')
+            if not os.path.splitext(fileName)[1]:
+                fileName += ".csv"
+            try:
+                self.logic.exportCSV(fileName)
+            except (CaseReportsStorageError, OSError) as ex:
+                slicer.util.errorDisplay("The data could not be exported. {}".format(ex), windowTitle="Export results")
+                return
+            slicer.util.infoDisplay("The data were exported successfully", windowTitle="Data exported")
 
     def onPrintReport(self):
         self.triggerEvent(self.EVENT_PRINT_BUTTON_CLICKED)
 
     def onRemoveStoredData(self):
-        """ Remove the current csv file
+        """ Remove all the results of this module that are stored in the database
         :return:
         """
-        if (qt.QMessageBox.question(slicer.util.mainWindow(), 'Remove stored data',
-                'Are you sure you want to clear the stored data? (This operation cannot be undone)',
-                qt.QMessageBox.Yes|qt.QMessageBox.No)) == qt.QMessageBox.Yes:
-            self.logic.clear()
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data removed', 'The data were removed successfully')
+        if slicer.util.confirmYesNoDisplay(
+                "Are you sure you want to clear the stored data? (This operation cannot be undone)",
+                windowTitle="Remove stored data"):
+            try:
+                self.logic.clear()
+            except CaseReportsStorageError as ex:
+                slicer.util.errorDisplay("The data were NOT removed. {}".format(ex), windowTitle="Remove stored data")
+                return
+            message = "The data were removed successfully"
+            copies = self.logic.getOtherDatabaseCopies()
+            if copies:
+                message += ".\n\nThese copies of the database, made by the program or by previous versions, were not modified " \
+                           "and they may still contain results:\n" + "\n".join(copies)
+            slicer.util.infoDisplay(message, windowTitle="Data removed")
             self.triggerEvent(self.EVENT_CLEAN_CACHE)
 
 
 #############################
 ##
 class CaseReportsLogic(object):
+    """ Storage of the results of a module in a table of a SQLite database.
+    The rows are appended (the existing ones are never rewritten) and the columns are always matched by name. The columns of the
+    database that the module does not use (saved by another version of the module) are kept.
+    A copy of the database is made the first time that the columns of an existing table have to be modified.
+    """
     def __init__(self, dbTableName, columnsDict, dbFilePath=None):
         """
-        Constructor
+        Constructor. It does not fail if the database cannot be used: see storageError
         :param dbTableName: name of the table in the database
         :param columnsDict: dictionary of column key-column value
         :param dbFilePath: path to the file that will store the data. By default it will be
@@ -236,17 +283,23 @@ class CaseReportsLogic(object):
         """
         self._dbFilePath_ = SlicerUtil.modulesDbPath() if dbFilePath is None else dbFilePath
         self._dbTableName_ = dbTableName
-        logging.debug("Module storage in {}-{}".format(dbFilePath, dbTableName))
+        logging.debug("Module storage in {}-{}".format(self._dbFilePath_, dbTableName))
         # We need the dictionary to be ordered for the table node
-        self._initTableNode_()
-        if isinstance(columnsDict, OrderedDict):
-            self.columnsDict = columnsDict
-        else:
-            self.columnsDict = OrderedDict(columnsDict)
+        self.columnsDict = OrderedDict(columnsDict)
         self._initColumns_()
+        self._extraColumnKeys_ = []
+        self._extraColumnValues_ = []
+        self._initTableNode_()
 
-        # self.__columnNames__ = columnNames
         self.showWarningWhenIncompleteColumns = True
+
+        self._storageError_ = None
+        try:
+            self.refresh()
+            self._checkWritable_()
+        except CaseReportsStorageError as ex:
+            self._storageError_ = str(ex)
+            logging.warning("The results of {} cannot be saved. {}".format(dbTableName, ex))
 
     @property
     def TIMESTAMP_COLUMN_KEY(self):
@@ -268,84 +321,161 @@ class CaseReportsLogic(object):
     def reservedColumnKeys(self):
         return (self.TIMESTAMP_COLUMN_KEY, self.ADDITIONAL_COMMENTS_COLUMN_KEY)
 
+    @property
+    def storageError(self):
+        """ Reason why the results cannot be saved, or None if the database was available when this object was created """
+        return self._storageError_
+
+    @property
+    def extraColumnKeys(self):
+        """ Columns that exist in the database but are not used by the current version of the module.
+        They are not included in tableNode, but they are kept in the database and exported by exportCSV """
+        return list(self._extraColumnKeys_)
+
     def _initTableNode_(self):
         """
-        Initialize the vtkMRMLTableSQLiteStorageNode and add it to the scene
+        Create the table that displays the stored data. It is an internal node: it is neither listed in the
+        node selectors nor saved with the scene
         """
-        self.tableStorageNode = slicer.vtkMRMLTableSQLiteStorageNode()
-        slicer.mrmlScene.AddNode(self.tableStorageNode)
-        self.tableStorageNode.SetFileName(self._dbFilePath_)
-        self.tableStorageNode.SetTableName(self._dbTableName_)
         self.tableNode = slicer.vtkMRMLTableNode()
-        slicer.mrmlScene.AddNode(self.tableNode)
         self.tableNode.SetName("{}_table".format(self._dbTableName_))
-        self.tableNode.SetAndObserveStorageNodeID(self.tableStorageNode.GetID())
-        if os.path.isfile(self._dbFilePath_):
-            # Read the previous data
-            self.tableStorageNode.ReadData(self.tableNode)
-        else:
-            logging.info("The storage database has not been created yet")
+        self.tableNode.SetHideFromEditors(True)
+        self.tableNode.SetSaveWithScene(False)
+        self.tableNode.SetUseColumnTitleAsColumnHeader(True)
+        # The changes made in the view would not be stored, so it is read only
+        self.tableNode.SetLocked(True)
+        slicer.mrmlScene.AddNode(self.tableNode)
 
     def _initColumns_(self):
         """
-        Create the list of columns in the tableNode based on the existing columns dictionary.
-        If the database already existed, create new columns if necessary
-        :param columnsDict:
+        Check the columns dictionary and append the obligatory columns
         """
-        for colKey, colDesc in list(self.columnsDict.items()):
+        for colKey in self.columnsDict.keys():
             if not colKey.isalnum():
                 raise Exception("Column {} is not alphanumeric. The column keys can contain only letters and numbers."
                                 .format(colKey))
             if colKey in self.reservedColumnKeys:
                 raise Exception("One of the columns is named as one of the reserved fields: {}".format(
                     self.reservedColumnKeys))
-
-        table = self.tableNode.GetTable()
-        if self.tableNode.GetNumberOfColumns() == 0:
-            # Empty table
-            # Add columns
-            for value in self.columnsDict.values():
-                col = self.tableNode.AddColumn()
-                # We will keep the "friendly" name of the column until the moment we are saving in db
-                col.SetName(value)
-            SlicerUtil.logDevelop("Table {} initialized from scratch with the following columns: {}".format(
-                self._dbTableName_, self.columnsDict), includePythonConsole=True)
-            tableColumnKeys = list(self.columnsDict.keys())
-        else:
-            # The table already has previously existing columns. Check if new columns were introduced
-            tableColumnKeys = []
-            for i in range(self.tableNode.GetNumberOfColumns()):
-                tableColumnKeys.append(table.GetColumnName(i))
-
-            for key in self.columnsDict.keys():
-                if key not in tableColumnKeys:
-                    # Add a new column to the table
-                    col = self.tableNode.AddColumn()
-                    col.SetName(key)
-                    SlicerUtil.logDevelop("New column added to the table {} in the database: {}".
-                                          format(self._dbTableName_, key), includePythonConsole=True)
-
-        # Add obligatory columns
+        # SQLite does not distinguish between upper and lower case in the names of the columns
+        if len(set(key.lower() for key in self.columnsDict)) != len(self.columnsDict):
+            raise Exception("There are columns with the same name: {}".format(self._columnKeys_))
         for key in self.reservedColumnKeys:
-            if key not in self.columnsDict:
-                self.columnsDict[key] = key
-            if key not in tableColumnKeys:
-                col = self.tableNode.AddColumn()
-                col.SetName(key)
+            self.columnsDict[key] = key
 
+    def cleanup(self):
+        """ Remove the internal nodes from the scene """
+        if self.tableNode.GetScene():
+            self.tableNode.GetScene().RemoveNode(self.tableNode)
 
-    # @columnNames.setter
-    # def columnNames(self, value):
-    #     self.__columnNames__ = value
+    ########## Database
+    @staticmethod
+    def _quote_(identifier):
+        """ Quoted name of a table or a column. The values are never included in the SQL text: they are always bound """
+        return '"{}"'.format(identifier.replace('"', '""'))
 
-    # @property
-    # def columnNamesExtended(self):
-    #     """ Column names with the date (timestamp) added as the first column
-    #     :return:
-    #     """
-    #     columns = [self.TIMESTAMP_COLUMN_NAME]
-    #     columns.extend(self.columnNames)
-    #     return columns
+    @contextlib.contextmanager
+    def _connect_(self, readOnly=False):
+        """ Open the database (in autocommit mode) and close it at the end. All the SQLite and file system errors are
+        converted to CaseReportsStorageError
+        """
+        connection = None
+        try:
+            if readOnly:
+                uri = pathlib.Path(os.path.abspath(self._dbFilePath_)).as_uri() + "?mode=ro"
+                connection = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+            else:
+                connection = sqlite3.connect(self._dbFilePath_, timeout=10, isolation_level=None)
+            connection.text_factory = lambda data: data.decode("utf-8", "replace")
+            yield connection
+        except (sqlite3.Error, OSError) as ex:
+            raise CaseReportsStorageError("Database: {}. Error: {}".format(self._dbFilePath_, ex)) from ex
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def _getDatabaseColumns_(self, connection):
+        """ Names of the columns of the table in the database (empty list if the table does not exist yet) """
+        return [row[1] for row in connection.execute("PRAGMA table_info({})".format(self._quote_(self._dbTableName_)))]
+
+    def _getMissingColumns_(self, databaseColumns):
+        """ Columns of the module that are not in the database """
+        existing = set(name.lower() for name in databaseColumns)
+        return [key for key in self.columnsDict if key.lower() not in existing]
+
+    def _checkWritable_(self):
+        """ Raise a CaseReportsStorageError if the database cannot be written """
+        folder = os.path.dirname(os.path.abspath(self._dbFilePath_))
+        if not SlicerUtil.isFolderWritable(folder):
+            raise CaseReportsStorageError("It is not possible to write in the folder {}".format(folder))
+        if os.path.exists(self._dbFilePath_) and not os.access(self._dbFilePath_, os.W_OK):
+            raise CaseReportsStorageError("The database {} is read only".format(self._dbFilePath_))
+
+    @property
+    def backupFilePath(self):
+        """ Copy of the database that is made before the first change in the columns of this table """
+        return "{}.{}-backup".format(self._dbFilePath_, self._dbTableName_)
+
+    def _createBackup_(self, connection):
+        """ Copy the whole database, unless there is already a backup """
+        if os.path.exists(self.backupFilePath):
+            return
+        temporaryFile = self.backupFilePath + ".tmp"
+        if os.path.exists(temporaryFile):
+            os.remove(temporaryFile)
+        backup = sqlite3.connect(temporaryFile)
+        try:
+            connection.backup(backup)
+        finally:
+            backup.close()
+        os.replace(temporaryFile, self.backupFilePath)
+        logging.info("Copy of the results database created in {}".format(self.backupFilePath))
+
+    def _prepareTable_(self, connection):
+        """ Create the table or add the columns that are missing (inside of a transaction) """
+        databaseColumns = self._getDatabaseColumns_(connection)
+        table = self._quote_(self._dbTableName_)
+        if not databaseColumns:
+            connection.execute("CREATE TABLE {} ({})".format(
+                table, ", ".join("{} TEXT".format(self._quote_(key)) for key in self.columnsDict)))
+        else:
+            for key in self._getMissingColumns_(databaseColumns):
+                connection.execute("ALTER TABLE {} ADD COLUMN {} TEXT DEFAULT ''".format(table, self._quote_(key)))
+                logging.info("New column {} added to the table {} of the results database".format(key, self._dbTableName_))
+
+    def refresh(self):
+        """ Read again all the data from the database. tableNode will contain the columns of the module (in the order in which they were
+        declared) followed by the timestamp and the additional comments
+        """
+        databaseColumns = []
+        rows = []
+        if os.path.exists(self._dbFilePath_):
+            with self._connect_(readOnly=True) as connection:
+                databaseColumns = self._getDatabaseColumns_(connection)
+                if databaseColumns:
+                    rows = connection.execute("SELECT * FROM {} ORDER BY rowid".format(
+                        self._quote_(self._dbTableName_))).fetchall()
+
+        positions = dict((name.lower(), i) for i, name in enumerate(databaseColumns))
+        keys = set(key.lower() for key in self.columnsDict)
+
+        def getValues(position):
+            return ["" if position is None or row[position] is None else str(row[position]) for row in rows]
+
+        self._extraColumnKeys_ = [name for name in databaseColumns if name.lower() not in keys]
+        self._extraColumnValues_ = [getValues(positions[name.lower()]) for name in self._extraColumnKeys_]
+
+        table = vtk.vtkTable()
+        for key, description in self.columnsDict.items():
+            column = vtk.vtkStringArray()
+            column.SetName(description)
+            for value in getValues(positions.get(key.lower())):
+                column.InsertNextValue(value)
+            table.AddColumn(column)
+        self.tableNode.SetAndObserveTable(table)
+        if self.tableNode.GetScene() is None:
+            # The scene was closed
+            slicer.mrmlScene.AddNode(self.tableNode)
 
     @property
     def dbFilePath(self):
@@ -353,6 +483,15 @@ class CaseReportsLogic(object):
         :return: Path of the file that contains all the data
         """
         return self._dbFilePath_
+
+    def getOtherDatabaseCopies(self):
+        """ Files that may contain copies of the results: the backup of this database and the databases of previous versions
+        :return: list of full paths of existing files
+        """
+        name = os.path.basename(self._dbFilePath_)
+        candidates = [self.backupFilePath] + [os.path.join(folder, name) for folder in SlicerUtil.getLegacySettingsDataFolders()]
+        return [f for f in candidates
+                if os.path.exists(f) and os.path.realpath(f) != os.path.realpath(self._dbFilePath_)]
 
     def hasColumn(self, columnKeyOrDescription):
         """
@@ -379,68 +518,73 @@ class CaseReportsLogic(object):
         Each entry can contain ColumnKey-Value or ColumnDescription-Value
         :param kwargs: dictionary of values
         :return: 0 = OK; 1=Warning (when there are columns not expected)
+        If the row cannot be saved, a CaseReportsStorageError is raised and nothing is stored
+        """
+        return self.insertRows([kwargs])
+
+    def insertRows(self, rows):
+        """ Save several rows in a single transaction: either all of them are saved or none of them is
+        :param rows: list of dictionaries (see insertRow)
+        :return: see insertRow
         """
         result = 0
-        # Check that we have all the "columns"
-        for key in kwargs:
-            if not self.hasColumn(key):
-                logging.warning("WARNING: Column {} is not included in the list of columns and therefore it will NOT be saved".
-                      format(key))
-                result = 1
+        timestamp = time.strftime("%Y/%m/%d %H:%M:%S")
+        records = []
+        for row in rows:
+            record = dict((key, "") for key in self.columnsDict)
+            for name, value in row.items():
+                key = self.getColumnKey(name)
+                if key is None:
+                    result = 1
+                    if self.showWarningWhenIncompleteColumns:
+                        logging.warning("Column {} is not included in the list of columns and therefore it will NOT be saved. "
+                                        "Current columns: {}".format(name, self.columnsDict))
+                elif value is not None:
+                    record[key] = str(value)    # All the values are stored as text
+            record[self.TIMESTAMP_COLUMN_KEY] = timestamp
+            records.append([record[key] for key in self.columnsDict])
 
-        rowIndex = self.tableNode.AddEmptyRow()
-        table = self.tableNode.GetTable()
-
-        # Temporarily rename the columns so that the db saves the normalized names columns
-        keys = list(self.columnsDict.keys())
-        for i in range(table.GetNumberOfColumns()):
-            # # Sanity check
-            # assert table.GetColumn(i).GetName() == self.columnsDict[keys[i]], "Column mismatch (table=={}; Dict=={})".format(
-            #     table.GetColumn(i).GetName(), self.columnsDict[keys[i]])
-            # Change the name
-            table.GetColumn(i).SetName(keys[i])
-        table.Modified()
+        with self._connect_() as connection:
+            databaseColumns = self._getDatabaseColumns_(connection)
+            if databaseColumns and self._getMissingColumns_(databaseColumns):
+                self._createBackup_(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._prepareTable_(connection)
+                connection.executemany("INSERT INTO {} ({}) VALUES ({})".format(
+                    self._quote_(self._dbTableName_),
+                    ", ".join(self._quote_(key) for key in self.columnsDict),
+                    ", ".join("?" for key in self.columnsDict)), records)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         try:
-            for key, value in kwargs.items():
-                if value is not None:
-                    for i in range(0, len(self.columnsDict)):
-                        colName = table.GetColumnName(i)
-                        if colName == self.TIMESTAMP_COLUMN_KEY:
-                            self.tableNode.SetCellText(rowIndex, i, time.strftime("%Y/%m/%d %H:%M:%S"))
-                        elif colName == self.getColumnKey(key):
-                            value = str(value)  # The table node only allows text
-                            self.tableNode.SetCellText(rowIndex, i, value)
-                            break
-        except Exception as ex:
-            # Remove the row
-            self.tableNode.RemoveRow(rowIndex)
-            raise ex
-
-        # Persist the info
-        self.tableStorageNode.WriteData(self.tableNode)
-        # Return to the original column names
-        for i in range(table.GetNumberOfColumns()):
-            # Change the name
-            table.GetColumn(i).SetName(self.columnsDict[keys[i]])
-        table.Modified()
-        # Notify GUI
-        self.tableNode.Modified()
-        if result == 1:
-            logging.warning("Current list of columns keys: {}".format(self._columnKeys_))
-            logging.warning("Current list of columns descriptions: {}".format(self._columnDescriptions_))
+            self.refresh()
+        except CaseReportsStorageError as ex:
+            # The rows are already stored
+            logging.warning("The rows were saved, but the table could not be refreshed. {}".format(ex))
         return result
 
     def exportCSV(self, filePath):
-        """ Export the information stored in the current csv file that is storing the data to a better
-        formatted csv file in a location chosen by the user
+        """ Export the stored information to a text file in a location chosen by the user. The values are separated by commas in .csv
+        files and by tabs in .tsv and .txt files. The columns that are not used by the current version of the
+        module are added at the end.
         :param filePath: destination of the file (full path)
-        :return:
+        :return: True. An exception is raised if the file cannot be written
         """
-        # Use a regular TableStorageNode to export to CSV
-        storageNode = slicer.vtkMRMLTableStorageNode()
-        storageNode.SetFileName(filePath)
-        storageNode.WriteData(self.tableNode)
+        self.refresh()
+        columns = [[self.tableNode.GetCellText(row, i) for row in range(self.tableNode.GetNumberOfRows())]
+                   for i in range(self.tableNode.GetNumberOfColumns())]
+        header = self._columnDescriptions_ + self._extraColumnKeys_
+        isTabSeparated = os.path.splitext(filePath)[1].lower() in (".tsv", ".txt")
+        with open(filePath, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, delimiter="\t" if isTabSeparated else ",", lineterminator="\n",
+                                quoting=csv.QUOTE_MINIMAL if isTabSeparated else csv.QUOTE_ALL)
+            writer.writerow(header)
+            writer.writerows(zip(*(columns + self._extraColumnValues_)))
         return True
 
     @staticmethod
@@ -459,29 +603,6 @@ class CaseReportsLogic(object):
                     key += c
             d[key] = column
         return d
-        # if os.path.exists(self.dbFilePath):
-        #     with open(self.dbFilePath, 'r+b') as csvfileReader:
-        #         reader = csv.reader(csvfileReader)
-        #         with open(filePath, 'a+b') as csvfileWriter:
-        #             writer = csv.writer(csvfileWriter)
-        #             writer.writerow(self.columnNamesExtended)
-        #             for row in reader:
-        #                 writer.writerow(row)
-        #     return True
-        # else:
-        #     return False
-
-    # def loadValues(self):
-    #     """ Load all the information stored in the csv file
-    #     :return: list of lists (rows/colums)
-    #     """
-    #     data = []
-    #     if os.path.exists(self.dbFilePath):
-    #         with open(self.dbFilePath, 'r+b') as csvfileReader:
-    #             reader = csv.reader(csvfileReader)
-    #             for row in reader:
-    #                 data.append(row)
-    #     return data
 
     def getLastRow(self):
         """ Return the last row of data that was stored in the file
@@ -491,44 +612,33 @@ class CaseReportsLogic(object):
         if rows == 0:
             # Only header. No data
             return None
-        columns = self.tableNode.GetNumberOfColumns()
-        values = {}
-        table = self.tableNode.GetTable()
-        for i in range(columns):
-            col = table.GetColumn(i)
-            key = self.getColumnKey(col.GetName())
-            values[key] = self.tableNode.GetCellText(rows-1, i)
-        return values
+        return dict((key, self.tableNode.GetCellText(rows - 1, i)) for i, key in enumerate(self.columnsDict))
 
     def findLastMatchRow(self, columnName, value):
-        """ Go over all the rows in the CSV until it finds the value "value" in the column "columnName"
-        :param columnIndex: index of the column that we are comparing. This index will NOT include the obligatory timestamp field
+        """ Go over all the stored rows, from the last one to the first one, until it finds the value "value" in the column "columnName"
+        :param columnName: key or description of the column
         :param value:
-        :return: row with the first match or None if it' not found
+        :return: list with the values of the row, or None if it is not found
         """
-        columns = self.tableNode.GetNumberOfColumns()
-        colIndex = -1
-        table = self.tableNode.GetTable()
-        for i in range(columns):
-            if table.GetColumnName(i) == columnName:
-                colIndex = i
-                break
-        if colIndex == -1:
+        columnKey = self.getColumnKey(columnName)
+        if columnKey is None:
             raise Exception("Column not found: {}".format(columnName))
-        rows = self.tableNode.GetNumberOfRows()
-        for i in range(rows-1, -1, -1):
+        colIndex = self._columnKeys_.index(columnKey)
+        for i in range(self.tableNode.GetNumberOfRows() - 1, -1, -1):
             if self.tableNode.GetCellText(i, colIndex) == str(value):
-                # Return the whole row
-                values = []
-                for c in range(columns):
-                    values.append(self.tableNode.GetCellText(i, c))
-                return values
+                return [self.tableNode.GetCellText(i, c) for c in range(self.tableNode.GetNumberOfColumns())]
         return None     # Not found
 
     def clear(self):
-        """ Remove all the data content """
-        while self.tableNode.GetNumberOfRows() > 0:
-            self.tableNode.RemoveRow(0)
+        """ Remove all the rows of this module from the database. The copies listed by getOtherDatabaseCopies are not modified """
+        if os.path.exists(self._dbFilePath_):
+            with self._connect_() as connection:
+                # Overwrite the removed data, so that they cannot be recovered from the file
+                connection.execute("PRAGMA secure_delete = ON")
+                if self._getDatabaseColumns_(connection):
+                    connection.execute("DELETE FROM {}".format(self._quote_(self._dbTableName_)))
+        self.refresh()
+
 
 class CaseReportsWindow(qt.QWidget):
     """ Class that show a window dialog with a table that will display all the information loaded
@@ -552,7 +662,6 @@ class CaseReportsWindow(qt.QWidget):
         self.tableView = slicer.qMRMLTableView()
         self.tableView.setColumnWidth(0,125)
         self.tableView.setMRMLTableNode(parent.logic.tableNode)
-        self.tableView.setFirstRowLocked(True)  # First row will be headers
         self.tableView.setSortingEnabled(True)
 
         self.tableView.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Expanding)
@@ -562,7 +671,7 @@ class CaseReportsWindow(qt.QWidget):
         self.expandRowsButton.text = "Expand rows"
         self.expandRowsButton.toolTip = "Change the height of the rows to show/hide all the multiline data"
         self.expandRowsButton.setFixedWidth(150)
-        self.expandRowsButton.setIcon(qt.QIcon("{0}/reload.png".format(SlicerUtil.CIP_ICON_DIR)))
+        self.expandRowsButton.setIcon(qt.QIcon("{0}/Reload.png".format(SlicerUtil.CIP_ICON_DIR)))
         self.expandRowsButton.setIconSize(qt.QSize(24, 24))
         self.mainLayout.addWidget(self.expandRowsButton)
 
@@ -590,78 +699,4 @@ class CaseReportsWindow(qt.QWidget):
         self.expandRowsButton.disconnect('clicked()')
         self.exportButton.disconnect('clicked()')
         self.removeButton.disconnect('clicked()')
-
-
-    # def load(self, columnNames, data):
-    #     """ Load all the information displayed in the table
-    #     :param columnNames: list of column names
-    #     :param data: list of rows, each of them with one value per column
-    #     """
-    #     self.items = []
-    #
-    #     self.statisticsTableModel = qt.QStandardItemModel()
-    #     self.tableView.setModel(self.statisticsTableModel)
-    #     self.tableView.verticalHeader().visible = False
-    #     self.tableView.sortingEnabled = True
-    #
-    #     policy = self.tableView.sizePolicy
-    #     policy.setVerticalPolicy(qt.QSizePolicy.Expanding)
-    #     policy.setHorizontalPolicy(qt.QSizePolicy.Expanding)
-    #     policy.setVerticalStretch(0)
-    #     self.tableView.setSizePolicy(policy)
-    #
-    #     # Header
-    #     self.statisticsTableModel.setHorizontalHeaderLabels(columnNames)
-    #
-    #     for row in range(len(data)):
-    #         rowData = data[row]
-    #         for col in range(len(rowData)):
-    #             item = qt.QStandardItem()
-    #             item.setData(data[row][col], qt.Qt.DisplayRole)
-    #             item.setEditable(False)
-    #             self.statisticsTableModel.setItem(row, col,item)
-    #             self.items.append(item)
-    #
-    #     self.tableView.sortByColumn(0, 1)   # Sort by Date Descending
-
-    # def load(self, columnNames, data):
-    #     """ Load all the information displayed in the table
-    #     :param columnNames: list of column names
-    #     :param data: list of rows, each of them with one value per column
-    #     """
-    #     columns = []
-    #     for colName in columnNames:
-    #         column = self.tableNode.AddColumn()
-    #         column.SetName(colName)
-    #         column.InsertNextValue("my value {}".format(colName))
-    #
-    #     self.tableView.setMRMLTableNode(self.tableNode)
-    #     self.tableNode.Modified()
-    #     return
-    #     self.items = []
-    #
-    #     self.statisticsTableModel = qt.QStandardItemModel()
-    #     self.tableView.setModel(self.statisticsTableModel)
-    #     self.tableView.verticalHeader().visible = False
-    #     self.tableView.sortingEnabled = True
-    #
-    #     policy = self.tableView.sizePolicy
-    #     policy.setVerticalPolicy(qt.QSizePolicy.Expanding)
-    #     policy.setHorizontalPolicy(qt.QSizePolicy.Expanding)
-    #     policy.setVerticalStretch(0)
-    #     self.tableView.setSizePolicy(policy)
-    #
-    #     # Header
-    #     self.statisticsTableModel.setHorizontalHeaderLabels(columnNames)
-    #
-    #     for row in range(len(data)):
-    #         rowData = data[row]
-    #         for col in range(len(rowData)):
-    #             item = qt.QStandardItem()
-    #             item.setData(data[row][col], qt.Qt.DisplayRole)
-    #             item.setEditable(False)
-    #             self.statisticsTableModel.setItem(row, col,item)
-    #             self.items.append(item)
-    #
-    #     self.tableView.sortByColumn(0, 1)   # Sort by Date Descending
 
