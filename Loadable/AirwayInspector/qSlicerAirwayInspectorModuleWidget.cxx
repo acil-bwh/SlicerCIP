@@ -301,7 +301,7 @@ void qSlicerAirwayInspectorModuleWidget::onInteractorEvent(vtkRenderWindowIntera
 
       x = xyzRAS[0];
       y = xyzRAS[1];
-      double z = snode->GetSliceOffset();
+      double z = xyzRAS[2];
 
       vtkMRMLAirwayNode *airwayNode =
         logic->AddAirwayNode(d->InputVolumeComboBox->currentNode()->GetID(), x,y,z);
