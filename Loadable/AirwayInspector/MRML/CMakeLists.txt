@@ -9,6 +9,7 @@ set(${KIT}_INCLUDE_DIRECTORIES
 
 set(${KIT}_SRCS
   vtkMRMLAirwayNode.cxx
+  vtkMRMLAirwayNode.h
   )
 
 set(${KIT}_TARGET_LIBRARIES

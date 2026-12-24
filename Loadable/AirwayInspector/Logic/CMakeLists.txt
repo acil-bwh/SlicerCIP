@@ -8,28 +8,8 @@ set(${KIT}_INCLUDE_DIRECTORIES
   )
 
 set(${KIT}_SRCS
-vtkSlicerAirwayInspectorModuleLogic.cxx
-#vtkMaskBoundingBox.cxx
-#vtkLungIntensityCorrection.cxx
-#vtkSmoothLines.cxx
-#vtkExtractAirwayTree.cxx
-#vtkImageKernel.cxx
-#vtkImageKernelSource.cxx
-#vtkGeneralizedQuadratureKernelSource.cxx
-#vtkComputeMonogenicSignal.cxx
-#vtkGeneralizedPhaseCongruency.cxx
-#vtkImageResliceWithPlane.cxx
-#vtkComputeCentroid.cxx
-#vtkImageReformatAlongRay.cxx
-#vtkComputeAirwayWall.cxx
-#vtkEllipseFitting.cxx
-#vtkMultipleReconstructionKernelsPhaseCongruency.cxx
-#vtkNRRDExport.cxx
-#vtkImageTubularConfidence.cxx
-#vtkTubularScaleSelection.cxx
-#vtkTubularScalePolyDataFilter.cxx
-#vtkComputeAirwayWallPolyData.cxx
-#vtkImageReformatAlongRay2.cxx
+  vtkSlicerAirwayInspectorModuleLogic.cxx
+  vtkSlicerAirwayInspectorModuleLogic.h
   )
 
 set(${KIT}_TARGET_LIBRARIES
