@@ -3,6 +3,7 @@ from .PreProcessingWidget import *
 from .MIPViewerWidget import *
 from .CollapsibleMultilineText import *
 from .PdfReporter import *
+from .LabelmapSegmentEditor import LabelmapSegmentEditor
 #from ACIL_GetImage.CaseNavigatorWidget import *
 
 # import os

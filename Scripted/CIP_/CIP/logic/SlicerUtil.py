@@ -850,7 +850,6 @@ class SlicerUtil:
         slicer.mrmlScene.AddNode(colorNode)
         colorNode.SetName(nodeName)
         colorNode.SetTypeToUser()
-        colorNode.NamesInitialisedOn()
         colorNode.SetNumberOfColors(numberOfColors)
         return colorNode
 
