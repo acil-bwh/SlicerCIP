@@ -1,11 +1,6 @@
 #-----------------------------------------------------------------------------
 set(MODULE_NAME CIP_ParenchymaAnalysis)
 
-string(TOUPPER ${MODULE_NAME} MODULE_NAME_UPPER)
-
-#-----------------------------------------------------------------------------
-set(MODULE_EXPORT_DIRECTIVE "Q_SLICER_QTMODULES_${MODULE_NAME_UPPER}_EXPORT")
-
 #-----------------------------------------------------------------------------
 set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
@@ -17,7 +12,6 @@ set(MODULE_PYTHON_RESOURCES
   Resources/CIP_ParenchymaAnalysis_normalize.css
   Resources/CIP_ParenchymaAnalysis_skeleton.css
   )
-
 
 #-----------------------------------------------------------------------------
 slicerMacroBuildScriptedModule(
@@ -33,8 +27,4 @@ if(BUILD_TESTING)
   # Register the unittest subclass in the main script as a ctest.
   # Note that the test will also be available at runtime.
   slicer_add_python_unittest(SCRIPT ${MODULE_NAME}.py)
-
-  # Additional build-time testing
- # add_subdirectory(Testing)
 endif()
-
