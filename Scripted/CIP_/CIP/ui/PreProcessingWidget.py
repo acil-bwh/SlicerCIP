@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-import csv, os, time, pprint
-from __main__ import qt, ctk, slicer
+import qt, ctk, slicer
 
 from CIP.logic.SlicerUtil import SlicerUtil
 
@@ -225,7 +224,7 @@ class PreProcessingWidget():
         """ Show/Hide the options for labelmap creation 
             param enabled: True/False
         """
-        self.LMCreationFrame.setShown(show)
+        self.LMCreationFrame.setVisible(show)
         
     def enableLMFrame(self,enabled):
         """ Enable/Disable the options for labelmap creation
@@ -284,12 +283,15 @@ class PreProcessingWidget():
         if self.FastOption.checked:
             speed = 'Fast'
         self.logic.generatePartialLungLabelMap(inputCT,labelMap,speed)
-        for color in ['Red', 'Yellow', 'Green']:
-            slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(inputCT.GetID())
+        SlicerUtil.displayBackgroundVolume(inputCT.GetID())
         
     def warningMessageForLM(self):
-        answer = qt.QMessageBox.question(slicer.util.mainWindow(),self.__moduleName__, 'Do you want to create a lung label map?', qt.QMessageBox.Yes | qt.QMessageBox.No)
-        return answer
+        """ Ask the user if a labelmap should be created
+        :return: qt.QMessageBox.Yes or qt.QMessageBox.No
+        """
+        if slicer.util.confirmYesNoDisplay('Do you want to create a lung label map?', windowTitle=self.__moduleName__):
+            return qt.QMessageBox.Yes
+        return qt.QMessageBox.No
 
 #############################
 ##
@@ -300,7 +302,6 @@ class PreProcessingLogic(object):
            
     def filterCT(self,input_ct,method,s_rad=[3,3,3],c_rad=[5,5,5],noisePower=3.0,h=0.8,ps=2.0,n_rad=[1,1,1],sigma=1.0):
         if method=='NLM': # NLM Filter
-            generatenlmfilteredimage = slicer.modules.generatenlmfilteredimage
             parameters = {
                       "ctFileName": input_ct.GetID(),
                       "outputFileName": input_ct.GetID(),
@@ -310,24 +311,22 @@ class PreProcessingLogic(object):
                       "iH": h,
                       "iPs": ps,
                       }
-            slicer.cli.run(generatenlmfilteredimage,None,parameters,wait_for_completion=True)
+            SlicerUtil.runCLI("GenerateNLMFilteredImage", parameters)
 
         elif method=='Median': # Median Filter
-            medianimagefilter = slicer.modules.medianimagefilter
             parameters = {
                         "inputVolume": input_ct.GetID(),
                         "outputVolume": input_ct.GetID(),
                         "neighborhood": n_rad, 
                         }
-            slicer.cli.run(medianimagefilter,None,parameters,wait_for_completion=True)
+            SlicerUtil.runCLI("MedianImageFilter", parameters)
         elif method=='Gaussian':
-            gaussianblurimagefilter = slicer.modules.gaussianblurimagefilter       
             parameters = {
                       "inputVolume": input_ct.GetID(),
                       "outputVolume": input_ct.GetID(),
                       "sigma": sigma,
                       }
-            slicer.cli.run(gaussianblurimagefilter,None,parameters,wait_for_completion=True)
+            SlicerUtil.runCLI("GaussianBlurImageFilter", parameters)
 
     def generatePartialLungLabelMap(self, input_ct, label_map, speed):
         """Create partial lung label map from input ct image
@@ -338,14 +337,13 @@ class PreProcessingLogic(object):
         if speed=='Fast':          
             inputNode = self.downsampleCT(input_ct)
                       
-        generatepartiallunglabelmap = slicer.modules.generatepartiallunglabelmap
 #        labelNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLLabelMapVolumeNode())
 #        self.CTlabelNode.SetName(self.CTNode.GetName() + '_partialLungLabelMap')
         parameters = {
               "ctFileName": inputNode.GetID(),
               "outputLungMaskFileName": label_map.GetID(),	  
               }
-        slicer.cli.run(generatepartiallunglabelmap,None,parameters,wait_for_completion=True)
+        SlicerUtil.runCLI("GeneratePartialLungLabelMap", parameters)
     
         if speed=='Fast':
             label_map = self.upsampleLabel(label_map)
@@ -362,7 +360,6 @@ class PreProcessingLogic(object):
         newSpacing.append(oldSpacing[1]*2)
         newSpacing.append(oldSpacing[2])
     
-        resamplescalarvolume = slicer.modules.resamplescalarvolume
         upsampledNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLScalarVolumeNode())
     
         parameters = {
@@ -370,7 +367,7 @@ class PreProcessingLogic(object):
               "InputVolume": input_image.GetID(),
               "OutputVolume": upsampledNode.GetID(),
         }
-        slicer.cli.run(resamplescalarvolume,None,parameters,wait_for_completion=True)    
+        SlicerUtil.runCLI("ResampleScalarVolume", parameters)    
         return upsampledNode
         
     def upsampleLabel(self, labelMap):
@@ -385,7 +382,6 @@ class PreProcessingLogic(object):
         newSpacing.append(oldSpacing[1]/2)
         newSpacing.append(oldSpacing[2])
     
-        resamplescalarvolume = slicer.modules.resamplescalarvolume
     
         parameters = {
               "outputPixelSpacing": newSpacing,
@@ -393,6 +389,6 @@ class PreProcessingLogic(object):
               "OutputVolume": labelMap.GetID(),
               "interpolationType":'nearestNeighbor',
               }
-        slicer.cli.run(resamplescalarvolume,None,parameters,wait_for_completion=True)
+        SlicerUtil.runCLI("ResampleScalarVolume", parameters)
     
         return labelMap
