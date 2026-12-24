@@ -137,6 +137,37 @@ class CIP_Test(ScriptedLoadableModuleTest):
             self.assertEqual(SlicerUtil.modulesDbPath(), db)
             self.assertFalse(os.path.exists(db))
 
+    def test_resultsDirectory(self):
+        """ A default folder stored in the settings by a previous version is replaced. A folder chosen by the user is not """
+        module, setting = "CIP_Test", "SaveResultsDirectory"
+        default = os.path.join(self.folder, "data", module, "results")
+        old = os.path.join(self.folder, "Slicer.app", "Contents", "slicer.org", "CIP", module, "results")
+        os.makedirs(old)
+        chosen = os.path.join(self.folder, "CIP", module, "results")
+        key = module + "/" + setting
+        try:
+            slicer.app.settings().remove(key)
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, None))
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, None))
+            SlicerUtil.setSetting(module, setting, chosen)
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (chosen, None))
+            # Old folder without any file: there is nothing to tell to the user
+            SlicerUtil.setSetting(module, setting, old)
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, None))
+            self.assertEqual(slicer.app.settings().value(key), default)
+            # The files are not copied nor removed, and the user is told only once
+            with open(os.path.join(old, "case.xml"), "w") as f:
+                f.write("old")
+            SlicerUtil.setSetting(module, setting, old)
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, old))
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, None))
+            self.assertEqual(os.listdir(old), ["case.xml"])
+            # Path written in Windows
+            SlicerUtil.setSetting(module, setting, "C:\\Slicer 4.10\\NA-MIC\\CIP\\CIP_Test\\results")
+            self.assertEqual(SlicerUtil.getResultsDirectory(module), (default, None))
+        finally:
+            slicer.app.settings().remove(key)
+
     ########## Results database
     def _createOldDatabase(self, filePath, tableName, columns, rows):
         """ Write a database as previous versions of SlicerCIP did, with Slicer's SQLite storage node """

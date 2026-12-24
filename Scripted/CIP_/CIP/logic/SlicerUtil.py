@@ -103,6 +103,8 @@ class SlicerUtil:
         For instance, in Mac or Linux it is /Users/jonieva/.config/slicer.org/CIP/ModuleName
         If the folder cannot be created or written, the problem is logged and the path is returned anyway, so that the
         modules can still be opened. Use isFolderWritable to know if it is possible to save files.
+        The first time, the databases (*.db) of the folders used by previous versions are copied. The other files that the modules
+        saved in those folders are not copied (see getResultsDirectory).
         :param moduleName: name of the module (optional)
         :return: full path to the folder
         """
@@ -189,6 +191,30 @@ class SlicerUtil:
         :return: full path
         """
         return os.path.join(SlicerUtil.getSettingsDataFolder(), "CIP.db")
+
+    @staticmethod
+    def getResultsDirectory(moduleName, settingName="SaveResultsDirectory"):
+        """ Get the folder where a module exports its results: the one that is stored in the settings of the user or, by default,
+        the folder "results" in the data folder of the module.
+        Previous versions stored their default folder in the settings, and that folder can be inside the Slicer application, where
+        the files are lost when Slicer is upgraded. In that case the setting is replaced by the current default folder. The files
+        are NOT copied, so the module has to tell the user where the old ones are.
+        :param moduleName: name of the module
+        :param settingName: name of the setting of the module
+        :return: tuple (directory, previousDirectory). previousDirectory is None unless the setting has just been replaced and there
+        are files in the old folder
+        """
+        default = path.join(SlicerUtil.getSettingsDataFolder(moduleName), "results")
+        stored = SlicerUtil.settingGetOrSetDefault(moduleName, settingName, default)
+        folders = stored.replace("\\", "/").rstrip("/").split("/")
+        # Default folder of any previous version: [settings folder of Slicer]/CIP/[module]/results
+        isOldDefault = folders[-3:] == ["CIP", moduleName, "results"] and len(folders) > 3 \
+                       and folders[-4] in ("slicer.org", "www.na-mic.org", "NA-MIC")
+        if not isOldDefault or path.realpath(stored) == path.realpath(default):
+            return stored, None
+        SlicerUtil.setSetting(moduleName, settingName, default)
+        logging.warning("The results of {} will be saved in {} instead of {}".format(moduleName, default, stored))
+        return default, stored if path.isdir(stored) and os.listdir(stored) else None
 
     @staticmethod
     def setSetting(moduleName, settingName, settingValue):
