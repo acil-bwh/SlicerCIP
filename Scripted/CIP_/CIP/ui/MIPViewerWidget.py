@@ -47,9 +47,12 @@ class MIPViewerWidget(object):
         # If no context is set, display the whole widget
         self.fullModeOn = (context == self.CONTEXT_UNKNOWN)
         self.currentContext = context
-        self.originalLayout = None
-        if slicer.app.layoutManager() is not None:
-            self.originalLayout = slicer.app.layoutManager().layout
+
+        # State of the views before the first change made by this widget (None when the widget has not changed anything)
+        self.__savedState__ = None
+        self.__savedCrosshairMode__ = None
+        self.__applyWhenEnter__ = False
+        self.__observers__ = []
 
     ####
     # PROPERTIES
@@ -80,11 +83,15 @@ class MIPViewerWidget(object):
 
     @property
     def currentLayout(self):
+        button = self.layoutsButtonGroup.checkedButton()
+        if button is None or button == self.nullLayoutButton:
+            return self.LAYOUT_DEFAULT
         return self.layoutsButtonGroup.checkedId()
     @currentLayout.setter
     def currentLayout(self, value):
-        for b in self.layoutsButtonGroup.buttons():
-            b.setChecked(self.layoutsButtonGroup.id(b) == value)
+        # The buttons are exclusive, so one of them must be always checked
+        button = self.nullLayoutButton if value == self.LAYOUT_DEFAULT else self.layoutsButtonGroup.button(value)
+        button.setChecked(True)
     # @property
     # def currentContext(self):
     #     return self.contextComboBox.currentIndex
@@ -97,7 +104,7 @@ class MIPViewerWidget(object):
     @property
     def currentPlane(self):
         p = self.planesButtonGroup.checkedId()
-        if p == -1:
+        if p not in self.planes:
             return self.PLANE_AXIAL     # Default
         return p
     @currentPlane.setter
@@ -118,10 +125,15 @@ class MIPViewerWidget(object):
     @property
     def isCrosshairEnabled(self):
         return self.crosshairCheckbox.isChecked()
-    @currentPlane.setter
+    @isCrosshairEnabled.setter
     def isCrosshairEnabled(self, value):
         self.crosshairCheckbox.setChecked(value)
-        
+
+    @property
+    def isActive(self):
+        """ True if the views are being controlled by this widget. The previous state is restored by resetLayout, exit and cleanup """
+        return self.__savedState__ is not None
+
     # PUBLIC METHODS
     def setup(self):
         """This is called one time when the module GUI is initialized
@@ -353,23 +365,34 @@ class MIPViewerWidget(object):
         self.threeOverThreeViewButton.connect("clicked()", self.__onThreeOverThreeViewButtonClicked__)
         self.maxMinCompareViewButton.connect("clicked()", self.__onMaxMinCompareViewButtonClicked__)
         self.resetViewButton.connect("clicked()", self.__onResetViewButtonClicked__)
-        for slicer in (item[1] for item in self.spacingSliderItems.values()):
-            slicer.connect('valueChanged(int)', self.__onNumberOfSlicesChanged__)
+        for slider in (item[1] for item in self.spacingSliderItems.values()):
+            slider.connect('valueChanged(int)', self.__onNumberOfSlicesChanged__)
         self.crosshairCheckbox.connect("stateChanged(int)", self.__onCrosshairCheckChanged__)
         self.centerButton.connect("clicked()", self.__onCenterButtonClicked__)
 
     def enter(self):
-        """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
-        if slicer.app.layoutManager() is not None:
-            self.originalLayout = slicer.app.layoutManager().layout
+        """This is invoked every time that we select this module as the active module in Slicer (not only the first time).
+        If the views were being controlled by this widget when the user left the module, apply the settings again"""
+        if self.isActive:
+            return
+        self.__setCrosshair__()
+        if self.__applyWhenEnter__:
+            self.__applyWhenEnter__ = False
+            self.executeCurrentSettings()
 
     def exit(self):
-        """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
-        pass
+        """This is invoked every time that we switch to another module (not only when Slicer is closed).
+        Leave the views as they were before using the widget"""
+        if self.isActive:
+            self.__applyWhenEnter__ = True
+            self.__restoreState__()
+        self.__restoreCrosshair__()
 
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
-        pass
+        if self.isActive:
+            self.__restoreState__()
+        self.__restoreCrosshair__()
 
     def activateEnhacedVisualization(self, active):
         """ Set on/off the enhanced visualization for the current context
@@ -389,88 +412,93 @@ class MIPViewerWidget(object):
         """
         # Active volumes
         compNode = slicer.mrmlScene.GetNodeByID("vtkMRMLSliceCompositeNodeRed")
-        backgroundVolumeID = compNode.GetBackgroundVolumeID()
-        if backgroundVolumeID is None:
+        backgroundVolumeID = compNode.GetBackgroundVolumeID() if compNode else None
+        if not backgroundVolumeID:
             # No volumes are active. Nothing to do
             return
         labelmapVolumeID = compNode.GetLabelVolumeID()
         foregroundVolumeID = compNode.GetForegroundVolumeID()
 
+        if not self.isActive:
+            self.__saveState__()
+
+        if self.currentLayout == self.LAYOUT_DEFAULT:
+            # The projection needs one of the layouts of the widget
+            self.currentLayout = self.LAYOUT_RED_ONLY
 
         # Unlink all the controls (the link will be done manually)
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetLinkedControl(False)
 
-        if self.currentOperation == self.OPERATION_MIP_MinIP \
-            or self.currentLayout == self.LAYOUT_COMPARE:
+        isComparison = self.currentOperation == self.OPERATION_MIP_MinIP or self.currentLayout == self.LAYOUT_COMPARE
+        if isComparison:
             # Compare MIP-MinIP. Force GUI
             self.currentLayout = self.LAYOUT_COMPARE
             self.currentOperation = self.OPERATION_MIP_MinIP
-            SlicerUtil.changeLayout(self.currentLayout)
-            # Red window
-            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
-            sliceNode.SetOrientation(self.planes[self.currentPlane])
-            self.__resliceNode__(sliceNode, self.currentPlane, self.OPERATION_NONE)
-            # Bottom-left (Yellow). MIP
-            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
-            sliceNode.SetOrientation(self.planes[self.currentPlane])
-            self.__resliceNode__(sliceNode, self.currentPlane, self.OPERATION_MIP)
-            # Bottom-right (Green). MinIP
-            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen')
-            sliceNode.SetOrientation(self.planes[self.currentPlane])
-            self.__resliceNode__(sliceNode, self.currentPlane, self.OPERATION_MinIP)
-        else:
-            # Set the layout and later the operation
-            SlicerUtil.changeLayout(self.currentLayout)
-            if self.currentLayout == self.LAYOUT_RED_ONLY:
-                # Red window
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
-                sliceNode.SetOrientation(self.planes[self.currentPlane])
-                self.__resliceNode__(sliceNode, self.currentPlane, self.currentOperation)
-            elif self.currentLayout == self.LAYOUT_SIDE_BY_SIDE:
-                # Red window
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
-                sliceNode.SetOrientation(self.planes[self.currentPlane])
-                self.__resliceNode__(sliceNode, self.currentPlane, self.OPERATION_NONE)
-                # Yellow window
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
-                sliceNode.SetOrientation(self.planes[self.currentPlane])
-                self.__resliceNode__(sliceNode, self.currentPlane, self.currentOperation)
-            elif self.currentLayout == self.LAYOUT_THREE_OVER_THREE:
-                # Top row (no reslice)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
-                sliceNode.SetOrientationToAxial()
-                self.__resliceNode__(sliceNode, self.PLANE_AXIAL, self.OPERATION_NONE)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
-                sliceNode.SetOrientationToSagittal()
-                self.__resliceNode__(sliceNode, self.PLANE_SAGITTAL, self.OPERATION_NONE)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen')
-                sliceNode.SetOrientationToCoronal()
-                self.__resliceNode__(sliceNode, self.PLANE_CORONAL, self.OPERATION_NONE)
-                # Bottom row (reslice)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed+')
-                sliceNode.SetOrientationToAxial()
-                self.__resliceNode__(sliceNode,  self.PLANE_AXIAL, self.currentOperation)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow+')
-                sliceNode.SetOrientationToSagittal()
-                self.__resliceNode__(sliceNode,  self.PLANE_SAGITTAL, self.currentOperation)
-                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen+')
-                sliceNode.SetOrientationToCoronal()
-                self.__resliceNode__(sliceNode,  self.PLANE_CORONAL, self.currentOperation)
 
+        # Set the layout and later the operation (the layout can create new 2D windows)
+        SlicerUtil.changeLayout(self.currentLayout)
 
         # Make sure that the same volume is displayed in all 2D windows
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetLabelVolumeID(labelmapVolumeID)
             compNode.SetForegroundVolumeID(foregroundVolumeID)
             compNode.SetBackgroundVolumeID(backgroundVolumeID)
 
+        # Start with regular slices in all the windows
+        for sliceNode in SlicerUtil.getNodesByClass("vtkMRMLSliceNode"):
+            self.__resliceNode__(sliceNode, self.OPERATION_NONE)
+
+        if isComparison:
+            # Red window
+            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
+            sliceNode.SetOrientation(self.planes[self.currentPlane])
+            # Bottom-left (Yellow). MIP
+            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
+            sliceNode.SetOrientation(self.planes[self.currentPlane])
+            self.__resliceNode__(sliceNode, self.OPERATION_MIP)
+            # Bottom-right (Green). MinIP
+            sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen')
+            sliceNode.SetOrientation(self.planes[self.currentPlane])
+            self.__resliceNode__(sliceNode, self.OPERATION_MinIP)
+        else:
+            if self.currentLayout == self.LAYOUT_RED_ONLY:
+                # Red window
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
+                sliceNode.SetOrientation(self.planes[self.currentPlane])
+                self.__resliceNode__(sliceNode, self.currentOperation)
+            elif self.currentLayout == self.LAYOUT_SIDE_BY_SIDE:
+                # Red window
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
+                sliceNode.SetOrientation(self.planes[self.currentPlane])
+                # Yellow window
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
+                sliceNode.SetOrientation(self.planes[self.currentPlane])
+                self.__resliceNode__(sliceNode, self.currentOperation)
+            elif self.currentLayout == self.LAYOUT_THREE_OVER_THREE:
+                # Top row (no reslice)
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
+                sliceNode.SetOrientationToAxial()
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow')
+                sliceNode.SetOrientationToSagittal()
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen')
+                sliceNode.SetOrientationToCoronal()
+                # Bottom row (reslice)
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed+')
+                sliceNode.SetOrientationToAxial()
+                self.__resliceNode__(sliceNode, self.currentOperation)
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeYellow+')
+                sliceNode.SetOrientationToSagittal()
+                self.__resliceNode__(sliceNode, self.currentOperation)
+                sliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeGreen+')
+                sliceNode.SetOrientationToCoronal()
+                self.__resliceNode__(sliceNode, self.currentOperation)
+
         # Relink all the controls
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetLinkedControl(True)
+
+        self.__addObservers__()
 
         # Refresh windows to show changes
         SlicerUtil.refreshActiveWindows()
@@ -488,24 +516,10 @@ class MIPViewerWidget(object):
 
 
     def resetLayout(self):
-        """ Return to the layout that was active when the user loaded the module
+        """ Return to the layout, orientation and slab that were active before using the widget
         """
-        # Remove links
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
-            compNode.SetLinkedControl(False)
-        SlicerUtil.changeLayout(self.originalLayout)
-
-        # Remove all possible reslicing and set default planes for default 2D windows
-        nodes = slicer.util.getNodes("vtkMRMLSliceNode*")
-        for node in nodes.values():
-            self.__resliceNode__(node, self.currentPlane, self.OPERATION_NONE)
-            if node.GetID() == "vtkMRMLSliceNodeRed":
-                node.SetOrientationToAxial()
-            elif node.GetID() == "vtkMRMLSliceNodeYellow":
-                node.SetOrientationToSagittal()
-            elif node.GetID() == "vtkMRMLSliceNodeGreen":
-                node.SetOrientationToCoronal()
+        if self.isActive:
+            self.__restoreState__()
         self.currentLayout = self.LAYOUT_DEFAULT
 
 
@@ -530,7 +544,23 @@ class MIPViewerWidget(object):
             for elem in self.spacingSliderItems[self.OPERATION_MinIP]:
                 elem.visible = True
 
+        self.__setCrosshair__()
+
+    def __setCrosshair__(self):
+        """ Show or hide the crosshair, and remember the original state """
+        crosshairNode = slicer.mrmlScene.GetFirstNodeByClass('vtkMRMLCrosshairNode')
+        if crosshairNode is None:
+            return
+        if self.__savedCrosshairMode__ is None:
+            self.__savedCrosshairMode__ = crosshairNode.GetCrosshairMode()
         SlicerUtil.setCrosshairCursor(self.crosshairCheckbox.isChecked())
+
+    def __restoreCrosshair__(self):
+        """ Set the crosshair as it was before using the widget """
+        crosshairNode = slicer.mrmlScene.GetFirstNodeByClass('vtkMRMLCrosshairNode')
+        if crosshairNode is not None and self.__savedCrosshairMode__ is not None:
+            crosshairNode.SetCrosshairMode(self.__savedCrosshairMode__)
+        self.__savedCrosshairMode__ = None
 
     def __setContext__(self, context):
         """ Configure the widget for a particular context. Fix operation, plane, layout and optionally number of slices
@@ -554,6 +584,9 @@ class MIPViewerWidget(object):
             self.currentOperation = self.OPERATION_MinIP
             self.setCurrentSpacingInMm(self.currentOperation, 5)
             SlicerUtil.changeContrastWindow(1400, -500)
+        elif not self.isActive:
+            # No context and no projection selected yet. Nothing to do
+            return
 
         self.executeCurrentSettings()
 
@@ -567,78 +600,124 @@ class MIPViewerWidget(object):
         # Right now all the contexts have the same default layout (side by side)
         return self.LAYOUT_SIDE_BY_SIDE
 
-    def __resliceNode__(self, sliceNode, plane, operation):
+    def __saveState__(self):
+        """ Save the current settings of the views to be able to restore them later """
+        layoutManager = slicer.app.layoutManager()
+        self.__savedState__ = {
+            "layout": layoutManager.layout if layoutManager is not None else None,
+            "slices": {},
+            "links": {}
+        }
+        for sliceNode in SlicerUtil.getNodesByClass("vtkMRMLSliceNode"):
+            sliceToRAS = vtk.vtkMatrix4x4()
+            sliceToRAS.DeepCopy(sliceNode.GetSliceToRAS())
+            self.__savedState__["slices"][sliceNode.GetID()] = {
+                "sliceToRAS": sliceToRAS,
+                "volumeID": self.__getBackgroundVolumeID__(sliceNode),
+                "slab": (sliceNode.GetSlabReconstructionEnabled(), sliceNode.GetSlabReconstructionType(),
+                         sliceNode.GetSlabReconstructionThickness(), sliceNode.GetSlabReconstructionOversamplingFactor())
+            }
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            self.__savedState__["links"][compNode.GetID()] = compNode.GetLinkedControl()
+
+    def __restoreState__(self):
+        """ Restore the settings of the views that were saved by __saveState__ """
+        self.__removeObservers__()
+        state = self.__savedState__
+        self.__savedState__ = None
+
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            compNode.SetLinkedControl(False)
+        if state["layout"] is not None:
+            SlicerUtil.changeLayout(state["layout"])
+
+        for sliceNode in SlicerUtil.getNodesByClass("vtkMRMLSliceNode"):
+            saved = state["slices"].get(sliceNode.GetID())
+            if saved is None:
+                # The window was created by the layouts of this widget
+                self.__resliceNode__(sliceNode, self.OPERATION_NONE)
+                continue
+            wasModifying = sliceNode.StartModify()
+            enabled, slabType, thickness, oversamplingFactor = saved["slab"]
+            sliceNode.SetSlabReconstructionType(slabType)
+            sliceNode.SetSlabReconstructionThickness(thickness)
+            sliceNode.SetSlabReconstructionOversamplingFactor(oversamplingFactor)
+            sliceNode.SetSlabReconstructionEnabled(enabled)
+            sliceNode.GetSliceToRAS().DeepCopy(saved["sliceToRAS"])
+            sliceNode.UpdateMatrices()
+            sliceNode.EndModify(wasModifying)
+            if saved["volumeID"] != self.__getBackgroundVolumeID__(sliceNode):
+                # The user is watching another volume, so the saved position could be out of it
+                sliceLogic = slicer.app.applicationLogic().GetSliceLogic(sliceNode)
+                if sliceLogic is not None:
+                    sliceLogic.FitSliceToBackground()
+
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            compNode.SetLinkedControl(state["links"].get(compNode.GetID(), False))
+
+    def __getBackgroundVolumeID__(self, sliceNode):
+        """ Volume displayed in a 2D window (None if there is not any) """
+        sliceLogic = slicer.app.applicationLogic().GetSliceLogic(sliceNode)
+        compNode = sliceLogic.GetSliceCompositeNode() if sliceLogic is not None else None
+        return compNode.GetBackgroundVolumeID() if compNode is not None else None
+
+    def __resliceNode__(self, sliceNode, operation):
         """ Apply a reslicing operation in the specified window
         :param sliceNode: vktMRMLSliceNode that represents the 2D window
-        :param operation: reslicing operation (MIP, MinIP, Median...)
+        :param operation: reslicing operation (MIP, MinIP, Mean...)
         """
-        appLogic = slicer.app.applicationLogic()
-        sliceLogic = appLogic.GetSliceLogic(sliceNode)
-        sliceLayerLogic = sliceLogic.GetBackgroundLayer()
-        reslice = sliceLayerLogic.GetReslice()
-
         if operation == self.OPERATION_NONE:
-            reslice.SetSlabMode(0)          # This alone not always works
-            reslice.SetSlabNumberOfSlices(1)
+            sliceNode.SetSlabReconstructionEnabled(False)
+            return
+
+        if operation == self.OPERATION_MIP:
+            slabType = vtk.VTK_IMAGE_SLAB_MAX
+        elif operation == self.OPERATION_MinIP:
+            slabType = vtk.VTK_IMAGE_SLAB_MIN
         else:
-            # Get the value from the slider matching this operation
-            spacing = self.spacingSliderItems[operation][1].value / 10.0
-            reslice.SetSlabNumberOfSlices(self.__calculateSlices__(spacing, plane))
-            if operation == self.OPERATION_MIP:
-                reslice.SetSlabModeToMax()
-            elif operation == self.OPERATION_MinIP:
-                reslice.SetSlabModeToMin()
-            elif operation == self.OPERATION_MEAN:
-                reslice.SetSlabModeToMean()
+            slabType = vtk.VTK_IMAGE_SLAB_MEAN
+        wasModifying = sliceNode.StartModify()
+        sliceNode.SetSlabReconstructionType(slabType)
+        # Get the value (mm) from the slider matching this operation
+        sliceNode.SetSlabReconstructionThickness(self.spacingSliderItems[operation][1].value / 10.0)
+        self.__updateOversamplingFactor__(sliceNode)
+        sliceNode.SetSlabReconstructionEnabled(True)
+        sliceNode.EndModify(wasModifying)
 
-        sliceNode.Modified()
-
-    # def __calculateSpacingMm__(self):
-    #     """ Calculate the mm that are selected by the user when he adjusts the slider value.
-    #     It also sets the text of the slider (value in mm)
-    #     """
-    #     if self.currentLayout == self.LAYOUT_THREE_OVER_THREE or self.currentPlane == self.PLANE_AXIAL:
-    #         # All the planes are shown. Take the axial as a reference
-    #         position = 2
-    #     elif self.currentPlane == self.PLANE_SAGITTAL:
-    #         position = 0
-    #     else:
-    #         position = 1
-    #     spacing = 0
-    #     # Get the spacing of the displayed volume
-    #     compNode = slicer.mrmlScene.GetNodeByID("vtkMRMLSliceCompositeNodeRed")
-    #     volume = SlicerUtil.getNode(compNode.GetBackgroundVolumeID())
-    #     if volume is not None:
-    #         spacing = round(volume.GetSpacing()[position] * self.currentSliderValue, 2)
-    #         self.currentSpacingLabel.setText(str(spacing) + " mm")
-    #     return spacing
-
-
-    def __calculateSlices__(self, spacing, plane):
-        """ Calculate the number of slices based on the current spacing in mm.
-        :param spacing: spacing in mm
-        :param plane: plane to calculate the number of slices (to adjust to the current spacing in mm)
-        :return: number of slices (int)
+    def __updateOversamplingFactor__(self, sliceNode):
+        """ Slicer takes int(thickness / sliceSpacing) samples that are separated by
+        sliceSpacing * sliceSpacing / oversamplingFactor mm (see vtkMRMLSliceLogic::UpdateReconstructionSlab), where sliceSpacing is the
+        separation of the slices of the volume in the direction of the view. The slab has the thickness (mm) displayed in the slider only
+        if the oversampling factor is the slice spacing
         """
-        if plane == self.PLANE_SAGITTAL:
-            position = 0
-        elif plane == self.PLANE_CORONAL:
-            position = 1
-        else:
-            position = 2
-        # Get the spacing of the displayed volume
-        compNode = slicer.mrmlScene.GetNodeByID("vtkMRMLSliceCompositeNodeRed")
-        volumeId = compNode.GetBackgroundVolumeID()
-        if volumeId == "":
-            return 0
-        volume = slicer.mrmlScene.GetNodeByID(volumeId)
-        slices = spacing / volume.GetSpacing()[position]
-        return int(slices)
+        sliceLogic = slicer.app.applicationLogic().GetSliceLogic(sliceNode)
+        if sliceLogic is None or not self.__getBackgroundVolumeID__(sliceNode):
+            return
+        sliceSpacing = sliceLogic.GetLowestVolumeSliceSpacing()[2]
+        if sliceSpacing > 0:
+            sliceNode.SetSlabReconstructionOversamplingFactor(sliceSpacing)
 
+    def __addObservers__(self):
+        """ The slab has to be adjusted when the user selects another volume or changes the orientation of a window """
+        self.__removeObservers__()
+        for className in ("vtkMRMLSliceNode", "vtkMRMLSliceCompositeNode"):
+            for node in SlicerUtil.getNodesByClass(className):
+                self.__observers__.append((node, node.AddObserver(vtk.vtkCommand.ModifiedEvent, self.__onViewModified__)))
+
+    def __removeObservers__(self):
+        for node, tag in self.__observers__:
+            node.RemoveObserver(tag)
+        self.__observers__ = []
 
     #################
     # EVENTS
     #################
+    def __onViewModified__(self, caller, event):
+        """ The volume or the orientation of a window could have changed """
+        for sliceNode in SlicerUtil.getNodesByClass("vtkMRMLSliceNode"):
+            if sliceNode.GetSlabReconstructionEnabled():
+                self.__updateOversamplingFactor__(sliceNode)
+
     def __onContextIndexChanged__(self, index):
         """ Change the context
         :param index:
@@ -723,10 +802,11 @@ class MIPViewerWidget(object):
         """
         for row in self.spacingSliderItems.values():
             row[2].setText("{0} mm".format(row[1].value / 10.0))
-        self.executeCurrentSettings()
+        if self.isActive:
+            self.executeCurrentSettings()
 
     def __onCrosshairCheckChanged__(self, checkedState):
-        SlicerUtil.setCrosshairCursor(self.crosshairCheckbox.isChecked())
+        self.__setCrosshair__()
 
     def __onCenterButtonClicked__(self):
         SlicerUtil.centerAllVolumes()
