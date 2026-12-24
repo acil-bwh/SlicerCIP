@@ -891,6 +891,52 @@ class CIP_Test(ScriptedLoadableModuleTest):
                 widget.filterInputCT(ct2)
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct2), array + 1)
 
+    def test_preProcessingFilterGeometry(self):
+        """ The filtered volume has the current geometry of the CT, also when it changes after filtering """
+        if not SlicerUtil.isCLIAvailable("GaussianBlurImageFilter"):
+            return self._skip("GaussianBlurImageFilter is not available")
+
+        def getMatrix(node):
+            matrix = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(matrix)
+            return slicer.util.arrayFromVTKMatrix(matrix)
+
+        array = np.random.default_rng(1).integers(-1000, 200, (7, 9, 9)).astype(np.int16)
+        ct = self._createVolume(array.copy(), "ct", (0.5, 0.6, 2))
+        logic = PreProcessingLogic("CIP_Test")
+        filtered = logic.getFilteredCT(ct, "Gaussian", sigma=1.0)
+        firstResult = slicer.util.arrayFromVolume(filtered).copy()
+
+        def check():
+            self.assertEqual(logic.getFilteredCT(ct, "Gaussian", sigma=1.0), filtered)
+            np.testing.assert_array_equal(getMatrix(filtered), getMatrix(ct))
+            self.assertEqual(filtered.GetTransformNodeID(), ct.GetTransformNodeID())
+            # The same voxels that are obtained when the current CT is filtered for the first time
+            other = PreProcessingLogic("CIP_Test").getFilteredCT(ct, "Gaussian", sigma=1.0)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(filtered), slicer.util.arrayFromVolume(other))
+            slicer.mrmlScene.RemoveNode(other)
+
+        # The size of the filter is in mm, so the voxels depend on the spacing
+        ct.SetSpacing(1, 1, 3)
+        ct.SetOrigin(10, 20, 30)
+        check()
+        self.assertFalse(np.array_equal(slicer.util.arrayFromVolume(filtered), firstResult))
+        # Transform: it does not modify the voxels, so the CT is not filtered again
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        matrix = vtk.vtkMatrix4x4()
+        matrix.SetElement(0, 3, 50)
+        transform.SetMatrixTransformToParent(matrix)
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        time = filtered.GetImageData().GetMTime()
+        check()
+        self.assertEqual(filtered.GetTransformNodeID(), transform.GetID())
+        self.assertEqual(filtered.GetImageData().GetMTime(), time)
+        ct.HardenTransform()
+        self.assertEqual(ct.GetOrigin(), (60, 20, 30))
+        check()
+        self.assertIsNone(filtered.GetTransformNodeID())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), array)
+
     def test_preProcessingFastLabelmap(self):
         """ The labelmap created in fast mode has the geometry of the CT, also when the number of rows or columns is odd """
         if not SlicerUtil.isCLIAvailable("ResampleScalarVolume"):

@@ -349,7 +349,8 @@ class PreProcessingLogic(object):
         :param ct: original volume, or a volume created by this method
         :param method: 'NLM', 'Median' or 'Gaussian'
         :param parameters: see filterCT
-        :return: vtkMRMLScalarVolumeNode. There is only one filtered volume for each CT
+        :return: vtkMRMLScalarVolumeNode, with the current geometry and transform of the CT. There is only one filtered volume
+        for each CT
         """
         ct = self.getOriginalCT(ct)
         if ct.GetNodeReferenceID(self.ORIGINAL_CT_REFERENCE_ROLE):
@@ -357,8 +358,12 @@ class PreProcessingLogic(object):
                             .format(ct.GetName()))
             return ct
 
-        # The modification time of an image is unique in a Slicer session
-        description = (ct.GetImageData().GetMTime(), method, repr(sorted(parameters.items())))
+        # The modification time of an image is unique in a Slicer session. The geometry is not part of the image, and the result
+        # depends on it because the size of some filters is in mm
+        ijkToRAS = vtk.vtkMatrix4x4()
+        ct.GetIJKToRASMatrix(ijkToRAS)
+        geometry = tuple(ijkToRAS.GetElement(i, j) for i in range(4) for j in range(4))
+        description = (ct.GetImageData().GetMTime(), geometry, method, repr(sorted(parameters.items())))
         filteredCT = None
         for nodeID, (filteredTime, previousDescription) in self.__filteredCTs__.items():
             node = slicer.mrmlScene.GetNodeByID(nodeID)
@@ -366,6 +371,7 @@ class PreProcessingLogic(object):
                     and node.GetImageData() is not None and node.GetImageData().GetMTime() == filteredTime:
                 if previousDescription == description:
                     # The CT was already filtered with the same parameters
+                    self.__copyGeometry__(ct, node)
                     return node
                 filteredCT = node
 
@@ -378,8 +384,17 @@ class PreProcessingLogic(object):
             # Do not leave a volume that looks like a filtered one
             slicer.mrmlScene.RemoveNode(filteredCT)
             raise
+        self.__copyGeometry__(ct, filteredCT)
         self.__filteredCTs__[filteredCT.GetID()] = (filteredCT.GetImageData().GetMTime(), description)
         return filteredCT
+
+    @staticmethod
+    def __copyGeometry__(ct, filteredCT):
+        """ Place the filtered volume in the same position as the CT """
+        ijkToRAS = vtk.vtkMatrix4x4()
+        ct.GetIJKToRASMatrix(ijkToRAS)
+        filteredCT.SetIJKToRASMatrix(ijkToRAS)
+        filteredCT.SetAndObserveTransformNodeID(ct.GetTransformNodeID())
 
     def filterCT(self,input_ct,method,s_rad=[3,3,3],c_rad=[5,5,5],noisePower=3.0,h=0.8,ps=2.0,n_rad=[1,1,1],sigma=1.0,output_ct=None):
         """ Apply a filter
