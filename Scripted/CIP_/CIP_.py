@@ -715,11 +715,15 @@ class CIP_Test(ScriptedLoadableModuleTest):
         slicer.app.processEvents()
         interactor = layoutManager.sliceWidget("Red").sliceView().interactor()
         width, height = interactor.GetSize()
+        xyToRas = slicer.mrmlScene.GetNodeByID("vtkMRMLSliceNodeRed").GetXYToRAS()
+        clicked = []
         for i, x in enumerate((width // 3, width // 2)):
             interactor.SetEventInformation(x, height // 2)
             interactor.EnterEvent()
             interactor.MouseMoveEvent()
             slicer.app.processEvents()
+            # The size of the view can still be changing after the layout was modified, so get the position now
+            clicked.append(xyToRas.MultiplyPoint((x, height // 2, 0, 1))[:3])
             interactor.LeftButtonPressEvent()
             interactor.LeftButtonReleaseEvent()
             slicer.app.processEvents()
@@ -727,9 +731,9 @@ class CIP_Test(ScriptedLoadableModuleTest):
         self.assertEqual(slicer.util.getNodesByClass("vtkMRMLMarkupsLineNode"), [node])
         self.assertEqual(slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode"), [])
         self.assertFalse(rulers.isPlacing(node))
-        xyToRas = slicer.mrmlScene.GetNodeByID("vtkMRMLSliceNodeRed").GetXYToRAS()
-        expected = abs(xyToRas.GetElement(0, 0)) * (width // 2 - width // 3)
-        self.assertAlmostEqual(rulers.getLength(node), expected, delta=0.5)
+        np.testing.assert_allclose(rulers.getEndpoints(node), clicked, atol=1e-3)
+        self.assertAlmostEqual(rulers.getLength(node), np.linalg.norm(np.subtract(*clicked)), places=3)
+        self.assertGreater(rulers.getLength(node), 1)
         # Place it again and cancel
         self.assertEqual(rulers.startPlacement(ct, "PA"), node)
         self.assertIsNone(rulers.getLength(node))
