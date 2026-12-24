@@ -26,7 +26,7 @@ class PreProcessingWidget():
         self.FilteringFrame.setLayout(qt.QVBoxLayout())
         self.FilteringFrame.enabled = False
         self.FilteringFrame.setObjectName('FilteringFrame')
-        self.FilteringFrame.setStyleSheet('#FilteringFrame {border: 1px solid lightGray; color: black; }')
+        self.FilteringFrame.setStyleSheet('#FilteringFrame {border: 1px solid lightGray; }')
         self.layout.addWidget( self.FilteringFrame )    
     
         filterLabel = qt.QLabel()
@@ -37,7 +37,7 @@ class PreProcessingWidget():
         radioButtonsGroup.setLayout(qt.QHBoxLayout())
         radioButtonsGroup.setFixedWidth(120)
         radioButtonsGroup.setObjectName('radioButtonsGroup')
-        radioButtonsGroup.setStyleSheet('#radioButtonsGroup {border: 1px solid white; color: black; }')   
+        radioButtonsGroup.setStyleSheet('#radioButtonsGroup {border: 1px solid white; }')   
     
         self.filterOnRadioButton = qt.QRadioButton()
         self.filterOnRadioButton.setText('On')
@@ -54,7 +54,7 @@ class PreProcessingWidget():
         self.filterOptionsFrame = qt.QFrame()
         self.filterOptionsFrame.setLayout(qt.QVBoxLayout())
         self.filterOptionsFrame.setObjectName('filterOptionsFrame')
-        self.filterOptionsFrame.setStyleSheet('#filterOptionsFrame {border: 0.5px solid lightGray; color: black; }')   
+        self.filterOptionsFrame.setStyleSheet('#filterOptionsFrame {border: 0.5px solid lightGray; }')   
         self.filterOptionsFrame.hide()
     
         self.FilteringFrame.layout().addWidget(self.filterOptionsFrame)
@@ -68,7 +68,7 @@ class PreProcessingWidget():
         filterOptionsGroup.setLayout(qt.QHBoxLayout())
         filterOptionsGroup.setFixedWidth(220)
         filterOptionsGroup.setObjectName('filterOptionsGroup')
-        filterOptionsGroup.setStyleSheet('#filterOptionsGroup {border: 1px solid white; color: black; }')
+        filterOptionsGroup.setStyleSheet('#filterOptionsGroup {border: 1px solid white; }')
     
         self.NLMFilterRadioButton = qt.QRadioButton()
         self.NLMFilterRadioButton.setText('NLM')
@@ -96,7 +96,7 @@ class PreProcessingWidget():
         DimGroupBox.setLayout(qt.QHBoxLayout())
         DimGroupBox.setFixedWidth(180)
         DimGroupBox.setObjectName('DimGroupBox')
-        DimGroupBox.setStyleSheet('#DimGroupBox {border: 1px solid white; color: black; }')
+        DimGroupBox.setStyleSheet('#DimGroupBox {border: 1px solid white; }')
         FilterParams.layout().addWidget(DimGroupBox)    
     
         FilterDimensionLabel = qt.QLabel()
@@ -124,7 +124,7 @@ class PreProcessingWidget():
         StrengthGroupBox.setLayout(qt.QHBoxLayout())
         StrengthGroupBox.setFixedWidth(270)
         StrengthGroupBox.setObjectName('StrengthGroupBox')
-        StrengthGroupBox.setStyleSheet('#StrengthGroupBox {border: 1px solid white; color: black; }')
+        StrengthGroupBox.setStyleSheet('#StrengthGroupBox {border: 1px solid white; }')
         FilterParams.layout().addWidget(StrengthGroupBox)
     
         FilterStrengthLabel = qt.QLabel()
@@ -161,7 +161,7 @@ class PreProcessingWidget():
         self.LMCreationFrame.setLayout(qt.QVBoxLayout())
         self.LMCreationFrame.enabled = False
         self.LMCreationFrame.setObjectName('LMCreationFrame')
-        self.LMCreationFrame.setStyleSheet('#LMCreationFrame {border: 1px solid lightGray; color: black; }')
+        self.LMCreationFrame.setStyleSheet('#LMCreationFrame {border: 1px solid lightGray; }')
         self.parent.layout().addWidget(self.LMCreationFrame)    
         
         LMCreationLabel = qt.QLabel()
@@ -172,7 +172,7 @@ class PreProcessingWidget():
         self.DownSamplingGroupBox.setLayout(qt.QHBoxLayout())
         self.DownSamplingGroupBox.setFixedWidth(130)
         self.DownSamplingGroupBox.setObjectName('DownSamplingGroupBox')
-        self.DownSamplingGroupBox.setStyleSheet('#DownSamplingGroupBox {border: 1px solid white; color: black; }')
+        self.DownSamplingGroupBox.setStyleSheet('#DownSamplingGroupBox {border: 1px solid white; }')
         self.DownSamplingGroupBox.setToolTip('Choose between fast and slow label map creation.')
         self.LMCreationFrame.layout().addWidget(self.DownSamplingGroupBox)
      
