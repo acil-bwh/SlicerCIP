@@ -78,37 +78,39 @@ void vtkSlicerRegionTypeLogic::PrintSelf(ostream& os, vtkIndent indent)
 void vtkSlicerRegionTypeLogic::DisplaySelectedRegionType(vtkMRMLRegionTypeNode* rtNode, const char* reg, const char* typ,
                                                            double regionTypeColorBlend)
 {
-  if (!rtNode)
+  vtkMRMLRegionTypeDisplayNode* displayNode = rtNode ? rtNode->GetRegionTypeDisplayNode() : 0;
+  if (!displayNode || !reg || !typ)
   {
-	  return;
+    vtkErrorMacro("DisplaySelectedRegionType failed: invalid node, region or type");
+    return;
   }
 
-  this->GetMRMLScene()->StartState(vtkMRMLScene::BatchProcessState);
-
-  vtkMRMLRegionTypeDisplayNode* displayNode = rtNode->GetRegionTypeDisplayNode();
-
   cip::ChestConventions cc;
-  unsigned char region = cc.GetChestRegionValueFromName(std::string(reg));
-  unsigned char type = cc.GetChestTypeValueFromName(std::string(typ));
+  unsigned char region;
+  unsigned char type;
+  try
+  {
+    region = cc.GetChestRegionValueFromName(std::string(reg));
+    type = cc.GetChestTypeValueFromName(std::string(typ));
+  }
+  catch (const std::string& message) // "Key not found: ..."
+  {
+    vtkErrorMacro("DisplaySelectedRegionType failed. " << message);
+    return;
+  }
   displayNode->ShowSelectedRegionType(rtNode, region, type, regionTypeColorBlend);
-
-  this->GetMRMLScene()->EndState(vtkMRMLScene::BatchProcessState);
 }
 
 //---------------------------------------------------------------------------
 void vtkSlicerRegionTypeLogic::DisplayAllRegionType(vtkMRMLRegionTypeNode* rtNode, double regionTypeColorBlend)
 {
-  if (!rtNode)
+  vtkMRMLRegionTypeDisplayNode* displayNode = rtNode ? rtNode->GetRegionTypeDisplayNode() : 0;
+  if (!displayNode)
   {
-	  return;
+    vtkErrorMacro("DisplayAllRegionType failed: invalid node");
+    return;
   }
-
-  this->GetMRMLScene()->StartState(vtkMRMLScene::BatchProcessState);
-
-  vtkMRMLRegionTypeDisplayNode* displayNode = rtNode->GetRegionTypeDisplayNode();
   displayNode->ShowAllRegionTypes(rtNode, regionTypeColorBlend);
-
-  this->GetMRMLScene()->EndState(vtkMRMLScene::BatchProcessState);
 }
 
 //---------------------------------------------------------------------------

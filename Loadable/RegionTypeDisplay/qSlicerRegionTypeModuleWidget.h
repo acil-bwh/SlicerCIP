@@ -22,12 +22,9 @@
 #include "qSlicerAbstractModuleWidget.h"
 
 #include "qSlicerRegionTypeModuleExport.h"
-#include <vtkNew.h>
-#include <vtkMRMLLabelMapVolumeNode.h>
-//#include "vtkMRMLColorLogic.h"
-//#include "qSlicerCoreApplication.h"
-//#include "qSlicerModuleManager.h"
-//#include "qSlicerAbstractCoreModule.h"
+
+// VTK includes
+#include <vtkWeakPointer.h>
 
 class qSlicerRegionTypeModuleWidgetPrivate;
 class vtkMRMLNode;
@@ -46,31 +43,27 @@ public:
   qSlicerRegionTypeModuleWidget(QWidget *parent=0);
   virtual ~qSlicerRegionTypeModuleWidget();
 
-public slots:
-
 protected:
   QScopedPointer<qSlicerRegionTypeModuleWidgetPrivate> d_ptr;
 
-  virtual void setup();
+  virtual void setup() override;
 
 protected slots:
   void onInputVolumeChanged(vtkMRMLNode*);
   void onOutputVolumeChanged(vtkMRMLNode*);
-  void onRegionChanged(const QString &);
-  void onTypeChanged(const QString &);
-  void onColorChanged(int);
+  /// Show the labels of the selected region and type
+  void updateDisplay();
 
 private:
   Q_DECLARE_PRIVATE(qSlicerRegionTypeModuleWidget);
   Q_DISABLE_COPY(qSlicerRegionTypeModuleWidget);
 
-  void updateRegionList();
-  void updateTypeList();
-  void updateDisplay();
+  /// Fill the lists of regions and types of the output
+  void updateRegionAndTypeLists();
   void createRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume);
   void updateRegionTypeNode(vtkMRMLLabelMapVolumeNode* scalarVolume);
 
-  vtkMRMLRegionTypeNode* regionTypeNode;
+  vtkWeakPointer<vtkMRMLRegionTypeNode> regionTypeNode;
 };
 
 #endif
