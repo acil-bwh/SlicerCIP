@@ -63,23 +63,115 @@ class SlicerUtil:
             path = path.replace("/", "\\")
         return path
 
+    # Folder set with setSettingsDataFolderOverride (None: default folder)
+    __settingsDataFolderOverride__ = None
+    # Folders that have already been reported or checked in this session
+    __settingsDataFoldersReported__ = set()
+    __settingsDataFoldersMigrated__ = set()
+
+    @staticmethod
+    def setSettingsDataFolderOverride(folder):
+        """ Use another base folder for the CIP data (results databases, etc.). Self tests must call this method with a
+        temporary folder before building a widget, so that they never write in the database of the user.
+        :param folder: full path, or None to come back to the default folder
+        """
+        SlicerUtil.__settingsDataFolderOverride__ = folder
+
+    @staticmethod
+    def getSettingsDataRootFolder():
+        """ Base folder for the CIP data. It is next to the settings file of the user, so it does not depend on the Slicer
+        version and it survives when Slicer is upgraded or removed.
+        In testing mode (Slicer --testing) it is a temporary folder.
+        :return: full path (the folder may not exist yet)
+        """
+        if SlicerUtil.__settingsDataFolderOverride__:
+            return SlicerUtil.__settingsDataFolderOverride__
+        if slicer.app.testingEnabled():
+            return path.join(slicer.app.temporaryPath, "CIP-testing-{}".format(os.getpid()))
+        return path.join(path.dirname(slicer.app.slicerUserSettingsFilePath), "CIP")
+
     @staticmethod
     def getSettingsDataFolder(moduleName=""):
-        """ Get the full path file where the settings of a module are going to be stored.
-        It creates the directory if it doesn't exist.
-        For instante, the root base dir in Mac is /Users/jonieva/.config/www.na-mic.org/CIP/ModuleName
+        """ Get the full path of the folder where the data of a module are going to be stored, creating it if necessary.
+        For instance, in Mac or Linux it is /Users/jonieva/.config/slicer.org/CIP/ModuleName
+        If the folder cannot be created or written, the problem is logged and the path is returned anyway, so that the
+        modules can still be opened. Use isFolderWritable to know if it is possible to save files.
         :param moduleName: name of the module (optional)
-        :return: full path to the file
+        :return: full path to the folder
         """
-        # return os.path.join(os.path.expanduser('~'), "SlicerCIP_Data", moduleName, "Results")
-        # p = path.join(path.dirname(slicer.app.slicerDefaultSettingsFilePath), "DataStore", "CIP", moduleName)
-        baseDir = os.path.dirname(slicer.app.slicerRevisionUserSettingsFilePath)
-        p = path.join(baseDir, "CIP", moduleName)
+        root = SlicerUtil.getSettingsDataRootFolder()
+        p = path.join(root, moduleName) if moduleName else root
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError as ex:
+            if p not in SlicerUtil.__settingsDataFoldersReported__:
+                SlicerUtil.__settingsDataFoldersReported__.add(p)
+                logging.warning("The CIP data folder {} could not be created: {}".format(p, ex))
+            return p
 
-        if not path.exists(p):
-            os.makedirs(p)
-            print(("Created path {} for module {} settings".format(p, moduleName)))
+        usesDefaultFolder = not SlicerUtil.__settingsDataFolderOverride__ and not slicer.app.testingEnabled()
+        if usesDefaultFolder and root not in SlicerUtil.__settingsDataFoldersMigrated__:
+            SlicerUtil.__settingsDataFoldersMigrated__.add(root)
+            for legacyFolder in SlicerUtil.getLegacySettingsDataFolders():
+                SlicerUtil.copyLegacyDatabases(legacyFolder, root)
         return p
+
+    @staticmethod
+    def isFolderWritable(folder):
+        """ Check, by creating a temporary file, if it is possible to write in a folder
+        :param folder: full path
+        :return: Boolean
+        """
+        import tempfile
+        try:
+            with tempfile.TemporaryFile(dir=folder):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def getLegacySettingsDataFolders():
+        """ Folders where previous versions of SlicerCIP stored the results databases.
+        They were next to the revision settings file, which is inside the Slicer application folder in recent versions,
+        and next to the user settings of Slicer 4 in older ones
+        :return: list of full paths (most recent first). The folders may not exist
+        """
+        userFolder = path.dirname(path.dirname(slicer.app.slicerUserSettingsFilePath))
+        return [path.join(path.dirname(slicer.app.slicerRevisionUserSettingsFilePath), "CIP"),
+                path.join(userFolder, "www.na-mic.org", "CIP"),
+                path.join(userFolder, "NA-MIC", "CIP")]
+
+    @staticmethod
+    def copyLegacyDatabases(legacyFolder, folder):
+        """ Copy the results databases (*.db) of an old data folder to the current one. The original files are never modified,
+        and a database that already exists in the current folder is never replaced.
+        :param legacyFolder: folder used by a previous version (it may not exist)
+        :param folder: current folder
+        :return: list of files that were created
+        """
+        import glob, shutil
+        copied = []
+        if not path.isdir(legacyFolder) or path.realpath(legacyFolder) == path.realpath(folder):
+            return copied
+        for source in sorted(glob.glob(path.join(glob.escape(legacyFolder), "*.db"))):
+            destination = path.join(folder, path.basename(source))
+            if path.exists(destination):
+                # The copy keeps the date of the original, so the original is newer only if it was modified after the copy
+                if path.getmtime(source) > path.getmtime(destination):
+                    logging.warning("{} contains results saved by a previous version that were not imported, because {} already exists"
+                                    .format(source, destination))
+                continue
+            temporaryFile = destination + ".copying"
+            try:
+                shutil.copy2(source, temporaryFile)
+                os.replace(temporaryFile, destination)
+                copied.append(destination)
+                logging.info("Results database copied from {} to {}".format(source, destination))
+            except OSError as ex:
+                logging.warning("The results database {} could not be copied to {}: {}".format(source, destination, ex))
+                if path.exists(temporaryFile):
+                    os.remove(temporaryFile)
+        return copied
 
     @staticmethod
     def modulesDbPath():
