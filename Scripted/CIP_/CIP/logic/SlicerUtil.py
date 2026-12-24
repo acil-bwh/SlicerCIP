@@ -116,8 +116,7 @@ class SlicerUtil:
                 logging.warning("The CIP data folder {} could not be created: {}".format(p, ex))
             return p
 
-        usesDefaultFolder = not SlicerUtil.__settingsDataFolderOverride__ and not slicer.app.testingEnabled()
-        if usesDefaultFolder and root not in SlicerUtil.__settingsDataFoldersMigrated__:
+        if root not in SlicerUtil.__settingsDataFoldersMigrated__:
             SlicerUtil.__settingsDataFoldersMigrated__.add(root)
             for legacyFolder in SlicerUtil.getLegacySettingsDataFolders():
                 SlicerUtil.copyLegacyDatabases(legacyFolder, root)
@@ -140,9 +139,12 @@ class SlicerUtil:
     def getLegacySettingsDataFolders():
         """ Folders where previous versions of SlicerCIP stored the results databases.
         They were next to the revision settings file, which is inside the Slicer application folder in recent versions,
-        and next to the user settings of Slicer 4 in older ones
-        :return: list of full paths (most recent first). The folders may not exist
+        and next to the user settings of Slicer 4 in older ones.
+        :return: list of full paths (most recent first). The folders may not exist. The list is empty in testing mode or when
+        setSettingsDataFolderOverride is used, because the tests must not depend on the data of the user
         """
+        if SlicerUtil.__settingsDataFolderOverride__ or slicer.app.testingEnabled():
+            return []
         userFolder = path.dirname(path.dirname(slicer.app.slicerUserSettingsFilePath))
         return [path.join(path.dirname(slicer.app.slicerRevisionUserSettingsFilePath), "CIP"),
                 path.join(userFolder, "www.na-mic.org", "CIP"),

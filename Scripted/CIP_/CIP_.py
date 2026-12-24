@@ -82,6 +82,8 @@ class CIP_Test(ScriptedLoadableModuleTest):
         SlicerUtil.setSettingsDataFolderOverride(None)
         home = os.path.realpath(slicer.app.slicerHome)
         self.assertFalse(os.path.realpath(SlicerUtil.getSettingsDataRootFolder()).startswith(home))
+        # The tests never look for the data that the user saved with previous versions
+        self.assertEqual(SlicerUtil.getLegacySettingsDataFolders(), [])
 
     def test_dataFolderNotWritable(self):
         """ When the folder cannot be created the panel works, the user is told, and saving raises an error """
@@ -119,6 +121,21 @@ class CIP_Test(ScriptedLoadableModuleTest):
         with open(os.path.join(new, "CIP.db")) as f:
             self.assertEqual(f.read(), "new")
         self.assertEqual(SlicerUtil.copyLegacyDatabases(os.path.join(self.folder, "missing"), new), [])
+
+    def test_legacyDataFolders(self):
+        """ The databases of the old folders are copied the first time that the data folder is used, and only that time """
+        old, older = os.path.join(self.folder, "old"), os.path.join(self.folder, "older")
+        for folder in (old, older):
+            os.makedirs(folder)
+            with open(os.path.join(folder, "CIP.db"), "w") as f:
+                f.write(folder)
+        with unittest.mock.patch.object(SlicerUtil, "getLegacySettingsDataFolders", return_value=[old, older]):
+            db = SlicerUtil.modulesDbPath()
+            with open(db) as f:
+                self.assertEqual(f.read(), old)     # The most recent one has priority
+            os.remove(db)
+            self.assertEqual(SlicerUtil.modulesDbPath(), db)
+            self.assertFalse(os.path.exists(db))
 
     ########## Results database
     def _createOldDatabase(self, filePath, tableName, columns, rows):
@@ -241,7 +258,15 @@ class CIP_Test(ScriptedLoadableModuleTest):
         self.assertEqual(CaseReportsLogic("Other", {"caseId": "caseId"}).tableNode.GetNumberOfRows(), 1)
         with open(logic.dbFilePath, "rb") as f:
             self.assertNotIn(b"SECRETCASE", f.read())
+        # Only the existing copies are listed
         self.assertEqual(logic.getOtherDatabaseCopies(), [])
+        old = os.path.join(self.folder, "old")
+        os.makedirs(old)
+        with open(os.path.join(old, "CIP.db"), "w") as f:
+            f.write("old")
+        with unittest.mock.patch.object(SlicerUtil, "getLegacySettingsDataFolders",
+                                        return_value=[os.path.join(self.folder, "missing"), old]):
+            self.assertEqual(logic.getOtherDatabaseCopies(), [os.path.join(old, "CIP.db")])
 
     def test_reportsCorruptedDatabase(self):
         """ A file that is not a database is reported and never replaced """
