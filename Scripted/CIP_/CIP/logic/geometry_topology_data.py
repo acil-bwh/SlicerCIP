@@ -8,6 +8,7 @@ Created on Apr 6, 2015
 """
 
 import xml.etree.ElementTree as et
+from xml.sax.saxutils import escape
 
 import os
 import platform
@@ -54,7 +55,7 @@ class GeometryTopologyData(object):
             return None
         if self.__lps_to_ijk_transformation_matrix_array__ is None:
             self.__lps_to_ijk_transformation_matrix_array__ = np.array(self.lps_to_ijk_transformation_matrix,
-                                                                       dtype=np.float)
+                                                                       dtype=float)
         return self.__lps_to_ijk_transformation_matrix_array__
 
     def __str__(self):
@@ -174,10 +175,10 @@ class GeometryTopologyData(object):
         Save this object to an xml file
         Args:
             xml_file_path: file path
-            pretty_print: write the xml in a nice format (requires lxml)
         """
-        s = self.to_xml()
-        with open(xml_file_path, "w+b") as f:
+        # Generate all the contents before opening the file, so that an existing file is not lost if there is an error
+        s = self.to_xml().encode("utf-8")
+        with open(xml_file_path, "wb") as f:
             f.write(s)
 
     @staticmethod
@@ -186,7 +187,7 @@ class GeometryTopologyData(object):
         @param xml_file_path: file path
         @return: GeometryTopologyData object
         """
-        with open(xml_file_path, 'r+b') as f:
+        with open(xml_file_path, 'rb') as f:
             xml = f.read()
             return GeometryTopologyData.from_xml(xml)
 
@@ -285,60 +286,6 @@ class GeometryTopologyData(object):
             return "LPS"
         return "UNKNOWN"
 
-
-    def export_to_dataframe(self):
-        """
-        Export this instance info to a Pandas dataframe.
-        Note that this method requires some imports that will fail in 3D Slicer!
-        :return: Pandas dataframe with all the points/bounding boxes info
-        """
-        import pandas as pd
-        from cip_python.common import ChestConventions
-        if len(self.points) > 0 and len(self.bounding_boxes) > 0:
-            raise NotImplementedError("This function can be used only for points or bounding boxes. This object contains both")
-
-        columns = ['chest_type_id', 'chest_type_name',
-                   'chest_region_id', 'chest_region_name',
-                   'feature_type_id', 'feature_type_name',
-                   'description', 'timestamp', 'user_name', 'machine_name',
-                   'coordinate_system', 'lps_to_ijk_transformation_matrix',
-                   'spacing', 'origin', 'dimensions'
-                   ]
-
-        if len(self.points) > 0:
-            # Export points
-            columns = ['c1', 'c2', 'c3'] + columns
-            df = pd.DataFrame(columns=columns)
-
-            for s in self.points:
-                df.loc[s.id] = [s.coordinate[0], s.coordinate[1], s.coordinate[2],
-                                s.chest_type, ChestConventions.GetChestTypeName(s.chest_type),
-                                s.chest_region, ChestConventions.GetChestRegionName(s.chest_region),
-                                s.feature_type, ChestConventions.GetImageFeatureName(s.feature_type),
-                                s.description, s.timestamp, s.user_name, s.machine_name,
-                                # Common properties
-                                self.coordinate_system_str(), self.lps_to_ijk_transformation_matrix_array,
-                                self.spacing, self.origin, self.dimensions]
-
-        elif len(self.points) > 0:
-            # Export bounding boxes
-            columns = ['start1', 'start2', 'start3', 'size1', 'size2', 'size3'] + columns
-            df = pd.DataFrame(columns=columns)
-
-            for s in self.bounding_boxes:
-                df.loc[s.id] = [s.start[0], s.start[1], s.start[2],
-                                s.size[0], s.size[1], s.size[2],
-                                s.chest_type, ChestConventions.GetChestTypeName(s.chest_type),
-                                s.chest_region, ChestConventions.GetChestRegionName(s.chest_region),
-                                s.feature_type, ChestConventions.GetImageFeatureName(s.feature_type),
-                                s.description, s.timestamp, s.user_name, s.machine_name,
-                                # Common properties
-                                self.coordinate_system_str(), self.lps_to_ijk_transformation_matrix_array,
-                                self.spacing, self.origin, self.dimensions]
-
-        df.index.name = 'id'
-        return df
-
     @classmethod
     def to_xml_vector(cls, array, separator="  ", level=0):
         """ Get the xml representation of a vector of coordinates (<value>elem1</value>, <value>elem2</value>...)
@@ -346,6 +293,7 @@ class GeometryTopologyData(object):
         :param level: number of tabulations that will be inserted
         :return: xml representation of the vector (<value>elem1</value>, <value>elem2</value>...)
         """
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the values are written with 6 significant digits
         output = ''
         for i in array:
             output = "{0}{1}<value>{2:g}</value>\r\n".format(output, level * separator, i)
@@ -481,27 +429,27 @@ class Structure(object):
         """
         description = ''
         if self.description is not None:
-            description = '{}<Description>{}</Description>\r\n'.format(separator * level, self.description)
+            description = '{}<Description>{}</Description>\r\n'.format(separator * level, escape(str(self.description)))
 
         timestamp = ''
         if self.timestamp:
-            timestamp = '{}<Timestamp>{}</Timestamp>\r\n'.format(separator * level, self.timestamp)
+            timestamp = '{}<Timestamp>{}</Timestamp>\r\n'.format(separator * level, escape(str(self.timestamp)))
 
         user_name = ''
         if self.user_name:
-            user_name = '{}<UserName>{}</UserName>\r\n'.format(separator * level, self.user_name)
+            user_name = '{}<UserName>{}</UserName>\r\n'.format(separator * level, escape(str(self.user_name)))
 
         machine_name = ''
         if self.machine_name:
-            machine_name = '{}<MachineName>{}</MachineName>\r\n'.format(separator * level, self.machine_name)
+            machine_name = '{}<MachineName>{}</MachineName>\r\n'.format(separator * level, escape(str(self.machine_name)))
 
         return  ("{0}<Id>{1}</Id>\r\n" +
                 "{0}<ChestRegion>{2}</ChestRegion>\r\n" +
                 "{0}<ChestType>{3}</ChestType>\r\n" +
-                "{0}<ImageFeature>{4}</ImageFeature>\r\n" +
-                description + timestamp + user_name + machine_name).format(separator * level,
-                                                                           self.__id__, self.chest_region,
-                                                                           self.chest_type, self.feature_type)
+                "{0}<ImageFeature>{4}</ImageFeature>\r\n").format(separator * level, self.__id__, self.chest_region,
+                                                                  self.chest_type, self.feature_type) + \
+               description + timestamp + user_name + machine_name
+
     def convert_to_array(self, type_=np.float32):
         """
         Convert the coordinates to a numpy array of the specified type (default: float32)
@@ -539,6 +487,7 @@ class Point(Structure):
         """ Get a unique identifier for this structure (string encoding all the fields)
         @return:
         """
+        # KNOWN ISSUE (see Docs/KnownIssues.md): two points that differ only in the description have the same hash
         s = super(Point, self).get_hash()
         for c in self.coordinate:
             s += "_%f" % c

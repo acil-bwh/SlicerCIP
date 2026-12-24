@@ -3,14 +3,14 @@
 Example of use (in static mode):
 GlobalTimer.start()
 op1()
-print "op1 lasted {} seconds".format(GlobalTimer.lap())
+print("op1 lasted {} seconds".format(GlobalTimer.lap()))
 op2()
-print "op2 lasted {} seconds".format(GlobalTimer.lap())
+print("op2 lasted {} seconds".format(GlobalTimer.lap()))
 op3()
-print "The total time was {} seconds".format(GlobalTimer.stop())
+print("The total time was {} seconds".format(GlobalTimer.stop()))
 # Equivalent:
 GlobalTimer.stop()
-print "The total time was {} seconds".format(GlobalTimer.total_time())
+print("The total time was {} seconds".format(GlobalTimer.total_time()))
 """
 import time
 

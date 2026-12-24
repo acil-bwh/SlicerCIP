@@ -11,14 +11,21 @@ from __main__ import slicer, vtk, qt
 from . import Util
 
 
+class CLINotAvailableError(RuntimeError):
+    """ A CLI module is not available in this Slicer installation. The message can be shown to the user """
+    pass
+
+
+class CLIExecutionError(RuntimeError):
+    """ The execution of a CLI module failed. The message can be shown to the user """
+    pass
+
+
 class SlicerUtil:
     #######################################
     #### Constants / Properties
     #######################################
-    try:
-        IsDevelopment = slicer.app.settings().value('Developer/DeveloperMode').lower() == 'true'
-    except:
-        IsDevelopment = False
+    IsDevelopment = slicer.util.settingsValue('Developer/DeveloperMode', False, converter=slicer.util.toBool)
 
     CIP_MODULE_ROOT_DIR = os.path.realpath(os.path.dirname(os.path.realpath(__file__)) + '/../..')
 
@@ -201,21 +208,11 @@ class SlicerUtil:
         return settingDefaultValue
 
     @staticmethod
-    def testingDataRootUrl():
-        """ Root data where all the images for testing will be stored
-        """
-        return "http://midas.chestimagingplatform.org/download/item/"
-
-    @staticmethod
     def isSlicerACILLoaded():
         """ Check the existence of the common ACIL module
         :return: True if the module is found
         """
-        try:
-            m = slicer.modules.acil_
-        except:
-            return False
-        return True
+        return hasattr(slicer.modules, "acil_")
 
     @staticmethod
     def logDevelop(message, includePythonConsole=False):
@@ -227,6 +224,44 @@ class SlicerUtil:
             logging.debug(message)
             if includePythonConsole:
                 print(message)
+
+    #######################################
+    #### CLI modules
+    #######################################
+    @staticmethod
+    def isCLIAvailable(cliName):
+        """ Check if a CLI module is available in this Slicer installation
+        :param cliName: name of the module (ex: "GenerateMedianFilteredImage")
+        :return: Boolean
+        """
+        return hasattr(slicer.modules, cliName.lower())
+
+    @staticmethod
+    def getCLIModule(cliName):
+        """ Get a CLI module (to be used in slicer.cli.run for example)
+        :param cliName: name of the module (ex: "GenerateMedianFilteredImage")
+        :return: module. If it is not available, a CLINotAvailableError is raised
+        """
+        if not SlicerUtil.isCLIAvailable(cliName):
+            raise CLINotAvailableError("The program {} is not available. Please check that the Chest Imaging Platform extension "
+                                       "was completely installed for this version of Slicer.".format(cliName))
+        return getattr(slicer.modules, cliName.lower())
+
+    @staticmethod
+    def runCLI(cliName, parameters):
+        """ Run a CLI module and wait until it finishes. The CLI node is removed from the scene
+        :param cliName: name of the module (ex: "GenerateMedianFilteredImage")
+        :param parameters: dictionary of parameters
+        If the module is not available, a CLINotAvailableError is raised. If it fails, a CLIExecutionError is raised
+        """
+        module = SlicerUtil.getCLIModule(cliName)
+        cliNode = slicer.cli.runSync(module, None, parameters, update_display=False)
+        try:
+            if cliNode.GetStatus() & cliNode.ErrorsMask or cliNode.GetStatus() == cliNode.Cancelled:
+                raise CLIExecutionError("The execution of {} failed: {}\n{}".format(
+                    cliName, cliNode.GetStatusString(), cliNode.GetErrorText()))
+        finally:
+            slicer.mrmlScene.RemoveNode(cliNode)
 
     #######################################
     #### Volumes
@@ -258,50 +293,6 @@ class SlicerUtil:
         storageNode.SetFileName(fileName)
         # Save the file
         storageNode.WriteData(vtkMRMLScalarVolumeNode)
-
-    @staticmethod
-    def padVolumeWithAnotherVolume(bigVolume, smallVolume, backgroundValue=None):
-        """ Build a volume that will duplicate the information contained in "smallVolume", but
-        it will be padded with a background value (by default the minimum value found in "bigVolume")
-        to fit the size of "bigVolume".
-        It will also respect the position where the small volume is inside the big volume.
-        This method works for regular scalar nodes and also for labelmap nodes
-        :param bigVolume: volume that will be used to set the position and size of the result volume
-        :param smallVolume: information that will be really cloned
-        :param backgroundValue: value to fill the rest of the volume that will contain no information
-            (default: min value of bigVolume)
-        :return: new volume with the dimensions of "bigVolume" but the information in "smallVolume"
-        """
-        # Get the position of the origin in the small volume in the big one
-        origin = Util.ras_to_ijk(bigVolume, smallVolume.GetOrigin())
-        # Create a copy of the big volume to have the same spacial information
-        # vlogic = slicer.modules.volumes.logic()
-        # resultVolume = vlogic.CloneVolume(bigVolume, smallVolume.GetName() + "_extended")
-        resultVolume = Util.cloneVolume(bigVolume, smallVolume.GetName() + "_extended")
-
-        # Get the numpy arrays to operate with them
-        npb = slicer.util.array(resultVolume.GetName())
-        nps = slicer.util.array(smallVolume.GetName())
-        # Initialize the big volume to the backround value or the minimum value of the big volume (default)
-        if backgroundValue is None:
-            back = npb.min()
-            npb[:] = back
-        else:
-            npb[:] = backgroundValue
-        # Copy the values of the small volume in the big one
-        # Create the indexes
-        x0 = int(origin[0])
-        x1 = x0 + nps.shape[2]
-        y0 = int(origin[1])
-        y1 = y0 + nps.shape[1]
-        z0 = int(origin[2])
-        z1 = z0 + nps.shape[0]
-        # Copy values
-        npb[z0:z1, y0:y1, x0:x1] = nps[:, :, :]
-        # Refresh values in mrml
-        resultVolume.GetImageData().Modified()
-        # Return the result volume
-        return resultVolume
 
     @staticmethod
     def cloneVolume(volumeNode, copyVolumeName, mrmlScene=None, cloneImageData=True, addToScene=True):
@@ -336,6 +327,8 @@ class SlicerUtil:
             clonedVolume.SetAndObserveDisplayNodeID(displayNodeCopy.GetID())
         else:
             clonedVolume.SetAndObserveDisplayNodeID(None)
+        # The storage node belongs to the original volume: if it was shared, saving the copy would overwrite the original file
+        clonedVolume.SetAndObserveStorageNodeID(None)
 
         # Clone imageData
         if cloneImageData:
@@ -421,6 +414,8 @@ class SlicerUtil:
         @return: labelmap id or None if there is no active labelmap
         """
         lm = slicer.app.layoutManager()
+        if lm is None:
+            return None
         for slice in SlicerUtil.preferredWidgetKeysOrder:
             widget = lm.sliceWidget(slice)
             if widget.visible:
@@ -469,7 +464,7 @@ class SlicerUtil:
         :return: node or None
         """
         nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
-        nodes.UnRegister(nodes)
+        nodes.UnRegister(None)
         if nodes.GetNumberOfItems() > 0:
             return nodes.GetItemAsObject(0)
         return None
@@ -480,7 +475,7 @@ class SlicerUtil:
         :return: node or None
         """
         nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLLabelMapVolumeNode")
-        nodes.UnRegister(nodes)
+        nodes.UnRegister(None)
         if nodes.GetNumberOfItems() > 0:
             return nodes.GetItemAsObject(0)
         return None
@@ -488,30 +483,24 @@ class SlicerUtil:
     @staticmethod
     def getNode(nodeNameOrID):
         """
-        Get a node given name. None if it doesn't exist.
-        Developed to fix backwards compatibility broken in Slicer
-        :param nodeName: str. Name or id of the node
-        :return: node or None
+        Get a node given its id or its exact name. The ids have priority. Wildcards are not supported.
+        Use the id whenever it is possible, because the name of a node is not unique.
+        :param nodeNameOrID: str. Id or exact name of the node
+        :return: node or None if it is not found. If there are several nodes with the same name, the last one that was added
         """
+        if not nodeNameOrID:
+            return None
         node = slicer.mrmlScene.GetNodeByID(nodeNameOrID)
         if node:
             return node
-        nodes = slicer.util.getNodes(nodeNameOrID)
-        if len(nodes) == 0:
+        nodes = slicer.mrmlScene.GetNodesByName(nodeNameOrID)
+        nodes.UnRegister(None)
+        n = nodes.GetNumberOfItems()
+        if n == 0:
             return None
-        return nodes[nodeNameOrID]
-
-    @staticmethod
-    def getNodes(nodeMask):
-        """
-        Get a list of nodes given a name mask.
-        Developed to fix backwards compatibility broken in Slicer
-        :param nodeName: str. "Mask" of the node
-        :return: nodeMask or None
-        """
-        nodes = slicer.util.getNodes(nodeMask)
-        return list(nodes.keys())
-
+        if n > 1:
+            logging.warning("There are {} nodes with the name '{}'. The last one will be used".format(n, nodeNameOrID))
+        return nodes.GetItemAsObject(n - 1)
 
     @staticmethod
     def isOtherVolumeVisible(volumeId):
@@ -522,6 +511,8 @@ class SlicerUtil:
         :return: True if there is any volume visible that is not the passed one
         """
         layoutManager = slicer.app.layoutManager()
+        if layoutManager is None:
+            return False
         for slice in layoutManager.sliceViewNames():
             if layoutManager.sliceWidget(slice).visible and SlicerUtil.getActiveVolumeIdInSlice(slice) != volumeId:
                 return True
@@ -534,7 +525,7 @@ class SlicerUtil:
         @return: name without suffixes
         """
         import re
-        expr = "^(.*)(_\d+)$"
+        expr = r"^(.*)(_\d+)$"
         m = re.search(expr, name)
         if m:
             # There is suffix. Remove
@@ -563,6 +554,7 @@ class SlicerUtil:
         """
         l = []
         col = slicer.mrmlScene.GetNodesByClass(className)
+        col.UnRegister(None)
         for i in range(col.GetNumberOfItems()):
             item = col.GetItemAsObject(i)
             if includeSubclasses:
@@ -594,32 +586,10 @@ class SlicerUtil:
     #### Fiducials
     #######################################
     @staticmethod
-    def createNewFiducial(x, y, z, radX, radY, radZ, scalarNode):
-        '''Create a new fiducial (ROI) that will be visible in the scalar node passed.
-        Parameters: 
-        - x, y, z: fiducial coordinates
-        - radX, radY, radZ: ROI size
-        - scalarNode: vtk scalar node where the fiducial will be displayed'''
-        fiducial = slicer.mrmlScene.CreateNodeByClass('vtkMRMLAnnotationROINode')
-        fiducial.SetXYZ(x, y, z)
-        fiducial.SetRadiusXYZ(radX, radY, radZ)
-        # Add the fiducial to the scalar node
-        displayNodeID = scalarNode.GetDisplayNode().GetID()
-        fiducial.AddAndObserveDisplayNodeID(displayNodeID)
-        # Get fiducial (Point)
-        # f = slicer.mrmlScene.CreateNodeByClass('vtkMRMLMarkupsFiducialNode')
-        # f.GetMarkupPointVector(0,0) --> returns a vtkVector3d with the coordinates for the
-        # first node where the fidual is displayed (param 0) and the number of markup (param1)
-
-    @staticmethod
     def getRootAnnotationsNode():
-        """ Get the root annotations node global to the scene, creating it if necessary.
-        This is useful as a starting point to add rulers to the scene
-        :return: "All Annotations" vtkMRMLAnnotationHierarchyNode
-        """
-        annotationsLogic = slicer.modules.annotations.logic()
-        rootHierarchyNodeId = annotationsLogic.GetTopLevelHierarchyNodeID()
-        return slicer.util.getNode(rootHierarchyNodeId)
+        """ The Annotations module was removed from Slicer. The method is kept only to give a clear message """
+        raise NotImplementedError("The Annotations module is not available in this version of Slicer. "
+                                  "Use CIP.logic.VolumeRulers to create rulers")
 
     @staticmethod
     def __setMarkupsMode__(isFiducialsMode, fiducialClass, keepFiducialsModeOn):
@@ -628,15 +598,15 @@ class SlicerUtil:
         keepFiducialsModeOn==True, then the cursor will be still in Fiducials mode until we deactivate it by
         calling setFiducialsMode with activateFiducials=False
         :param isFiducialsMode: True for "fiducials mode". False for a regular use
-        :fiducialClass: "vtkMRMLMarkupsFiducialNode", "vtkMRMLAnnotationRulerNode"...
+        :fiducialClass: "vtkMRMLMarkupsFiducialNode", "vtkMRMLMarkupsLineNode"...
         :param keepFiducialsModeOn: when True, we can add an unlimited number of fiducials. Otherwise after adding the
         first fiducial we will come back to the regular state
         """
         applicationLogic = slicer.app.applicationLogic()
-        # selectionNode = applicationLogic.GetSelectionNode()
-        # selectionNode.SetReferenceActivePlaceNodeClassName(fiducialClass)
         interactionNode = applicationLogic.GetInteractionNode()
         if isFiducialsMode:
+            # The active node is kept if it belongs to this class. Otherwise Slicer creates a new one with the first click
+            applicationLogic.GetSelectionNode().SetReferenceActivePlaceNodeClassName(fiducialClass)
             if keepFiducialsModeOn:
                 interactionNode.SwitchToPersistentPlaceMode()
             else:
@@ -676,7 +646,7 @@ class SlicerUtil:
         :param keepFiducialsModeOn: when True, we can add an unlimited number of fiducials. Otherwise after adding the
         first fiducial we will come back to the regular state
         """
-        SlicerUtil.__setMarkupsMode__(isRulersMode, "vtkMRMLAnnotationRulerNode", keepFiducialsModeOn)
+        SlicerUtil.__setMarkupsMode__(isRulersMode, "vtkMRMLMarkupsLineNode", keepFiducialsModeOn)
 
     #######################################
     #### GUI / Layout
@@ -686,6 +656,8 @@ class SlicerUtil:
         """ Refresh all the windows currently visible to the user"""
         slicer.app.processEvents()
         lm = slicer.app.layoutManager()
+        if lm is None:
+            return
         for windowName in lm.sliceViewNames():
             slice = lm.sliceWidget(windowName)
             if not slice.isHidden():
@@ -711,16 +683,17 @@ class SlicerUtil:
         """
         applicationLogic = slicer.app.applicationLogic()
         interactionNode = applicationLogic.GetInteractionNode()
-        # Change in signature in Reset method.
-        try:
-            interactionNode.Reset(None)
-        except:
-            # Backwards compatibility
-            interactionNode.Reset()
+        interactionNode.Reset(None)
         layoutManager = slicer.app.layoutManager()
+        if layoutManager is None:
+            return
         layoutManager.setLayout(layoutNumber)
         # Call this function to force the refresh of properties like the field of view of the sliceNodes
         slicer.app.processEvents()
+
+    @staticmethod
+    def changeLayoutToFourUp():
+        SlicerUtil.changeLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
 
     @staticmethod
     def changeLayoutToAxial():
@@ -741,8 +714,7 @@ class SlicerUtil:
         :param window: size of the window
         :param level: center of the window
         """
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             v = compNode.GetBackgroundVolumeID()
             if v is not None and v != "":
                 displayNode = slicer.mrmlScene.GetNodeByID(v).GetDisplayNode()
@@ -772,8 +744,7 @@ class SlicerUtil:
         """ Position all the 2D windows in a RAS coordinate, and also centers the windows around
         :param coord: array/list/tuple that contains a RAS coordinate
         """
-        sliceNodes = slicer.util.getNodes('vtkMRMLSliceNode*')
-        for sliceNode in sliceNodes.values():
+        for sliceNode in SlicerUtil.getNodesByClass("vtkMRMLSliceNode"):
             sliceNode.JumpSliceByCentering(coords[0], coords[1], coords[2])
 
     @staticmethod
@@ -781,6 +752,8 @@ class SlicerUtil:
         """ Center all the volumes that are currently visible in the 2D Windows
         """
         lm = slicer.app.layoutManager()
+        if lm is None:
+            return
         for sliceView in lm.sliceViewNames():
             lm.sliceWidget(sliceView).sliceLogic().FitSliceToAll()
 
@@ -790,8 +763,7 @@ class SlicerUtil:
         Set an active scalar volume in the background
         :param volumeNodeId:
         """
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetBackgroundVolumeID(volumeNodeId)
 
     @staticmethod
@@ -800,8 +772,7 @@ class SlicerUtil:
         :param volumeNodeId: scalar node or labelmap id
         :param opacity: 0.0-1.0 value
         """
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetForegroundVolumeID(volumeNodeId)
             compNode.SetForegroundOpacity(opacity)
 
@@ -810,8 +781,7 @@ class SlicerUtil:
         """ Display a labelmap in all the 2D windows with an optional opacity
         :param volumeNodeId: labelmap id
         """
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetLabelVolumeID(labelmapNodeId)
 
 
@@ -821,8 +791,7 @@ class SlicerUtil:
         @param opacity:
         @return:
         """
-        compNodes = slicer.util.getNodes("vtkMRMLSliceCompositeNode*")
-        for compNode in compNodes.values():
+        for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             compNode.SetLabelOpacity(opacity)
 
     @staticmethod
@@ -850,51 +819,6 @@ class SlicerUtil:
         if lm.threeDViewCount == 0:
             return False
         return lm.threeDWidget(0).visible
-
-    @staticmethod
-    def takeSnapshot(fullFileName, type=-1, hideAnnotations=False):
-        """ Save a png snapshot of the specified window
-        :param fullFileName: Full path name of the output file (ex: "/Data/output.png")
-        :param type: slicer.qMRMLScreenShotDialog.FullLayout, slicer.qMRMLScreenShotDialog.ThreeD,
-                    slicer.qMRMLScreenShotDialog.Red, slicer.qMRMLScreenShotDialog.Yellow, slicer.qMRMLScreenShotDialog.Green
-                    Default: main window
-        :param hideAnnotations: bool. Remove the volume/labelmap name labels
-        :return: full path of the snapshot
-        """
-        # show the message even if not taking a screen shot
-        lm = slicer.app.layoutManager()
-        # switch on the type to get the requested window
-        if type == slicer.qMRMLScreenShotDialog.FullLayout:
-            # full layout
-            widget = lm.viewport()
-        elif type == slicer.qMRMLScreenShotDialog.ThreeD:
-            # just the 3D window
-            widget = lm.threeDWidget(0).threeDView()
-        elif type == slicer.qMRMLScreenShotDialog.Red:
-            # red slice window
-            widget = lm.sliceWidget("Red")
-        elif type == slicer.qMRMLScreenShotDialog.Yellow:
-            # yellow slice window
-            widget = lm.sliceWidget("Yellow")
-        elif type == slicer.qMRMLScreenShotDialog.Green:
-            # green slice window
-            widget = lm.sliceWidget("Green")
-        else:
-            # default to using the full window
-            widget = slicer.util.mainWindow()
-            # reset the type so that the node is set correctly
-
-        if hideAnnotations:
-            # Hide volume name
-            SlicerUtil.showCornerAnnotations(False)
-
-        # grab and convert to vtk image data
-        qpixMap = qt.QPixmap().grabWidget(widget)
-        # Save as a png file
-        qpixMap.save(fullFileName)
-        if hideAnnotations:
-            SlicerUtil.showCornerAnnotations(True)
-        return fullFileName
 
     @staticmethod
     def showCornerAnnotations(show):
@@ -953,8 +877,8 @@ class SlicerUtil:
     def downloadVolumeForTests(downloadWhenCached=False, tryUsingACILNavigator=True, widget=None):
         """ Download a sample volume for testing purposes.
         The first option will be to use the ACIL caseNavigatorWidget (unless tryUsingACILNavigator==False).
-        Otherwise, it will download the CT chest scan in http://www.slicer.org/slicerWiki/images/3/31/CT-chest.nrrd
-        @param downloadWhenCached: download the case even if it's been previously downloaded
+        Otherwise, it will download the CT chest scan of the Sample Data module
+        @param downloadWhenCached: download the case even if it's been previously downloaded (only for the case navigator)
         @param tryUsingACILNavigator: try to use case the ACIL case navigator as the primary source for data
         @param widget: Parent widget where the navigator could be included
         @return: loaded volume
@@ -977,21 +901,13 @@ class SlicerUtil:
                 downloadButton.click()
                 volume = SlicerUtil.getNode(caseId)
             except Exception as ex:
-                logging.info("Case Navigator failed ({0}). Downloading web case...".format(ex.message))
+                logging.info("Case Navigator failed ({0}). Downloading web case...".format(ex))
         if volume is None:
-            # Load the volume from a Slicer generic testing cases url
-            import urllib.request, urllib.parse, urllib.error
-            url = "http://www.slicer.org/slicerWiki/images/3/31/CT-chest.nrrd"
-            name = url.split("/")[-1]
-            localFilePath = os.path.join(slicer.app.temporaryPath, name)
-            if not os.path.exists(localFilePath) or os.stat(localFilePath).st_size == 0 or downloadWhenCached:
-                logging.info('Requesting download %s from %s...\n' % (name, url))
-                urllib.request.urlretrieve(url, localFilePath)
-            logging.debug("Loading volume in {0}...".format(localFilePath))
-            (loaded, volume) = slicer.util.loadVolume(localFilePath, returnNode=True)
+            # Use the public chest CT of the Sample Data module
+            import SampleData
+            volume = SampleData.SampleDataLogic().downloadSample("CTChest")
         return volume
 
-    ### Methods to find widgets that should be merged into Base/Python/slicer/Util.py at some point (Pull Request made)
     @staticmethod
     def findChildren(widget=None, name="", text="", title="", className=""):
         """ Return a list of child widgets that meet all the given criteria.
@@ -1006,35 +922,7 @@ class SlicerUtil:
         :param className: className() attribute of the widget
         :return: list with all the widgets that meet all the given criteria.
         """
-        # TODO: figure out why the native QWidget.findChildren method does not seem to work from PythonQt
-        import slicer, fnmatch
-        if not widget:
-            widget = slicer.util.mainWindow()
-        if not widget:
-            return []
-        children = []
-        parents = [widget]
-        while parents:
-            p = parents.pop()
-            # sometimes, p is null, f.e. when using --python-script or --python-code
-            if not p:
-                break
-            if not hasattr(p, 'children'):
-                continue
-            parents += p.children()
-            matched_filter_criteria = True
-            if name and hasattr(p, 'name'):
-                matched_filter_criteria &= fnmatch.fnmatchcase(p.name, name)
-            if text and hasattr(p, 'text'):
-                matched_filter_criteria &= fnmatch.fnmatchcase(p.text, text)
-            if title and hasattr(p, 'title'):
-                matched_filter_criteria &= fnmatch.fnmatchcase(p.title, title)
-            if className and hasattr(p, 'className'):
-                matched_filter_criteria &= fnmatch.fnmatchcase(p.className(), className)
-
-            if matched_filter_criteria:
-                children.append(p)
-        return children
+        return slicer.util.findChildren(widget, name=name, text=text, title=title, className=className)
 
     @staticmethod
     def findChild(widget=None, name="", text="", title="", className=""):

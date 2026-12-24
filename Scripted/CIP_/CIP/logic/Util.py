@@ -3,6 +3,7 @@ Created on Oct 29, 2014
 Common functions that can be useful in any Python module development
 """
 
+import os
 import vtk
 import sys
 import traceback
@@ -85,7 +86,7 @@ class Util:
         """
         try:
             return os.path.split(os.path.expanduser('~'))[-1]
-        except:
+        except Exception:
             return "Unknown"
 
     @staticmethod
@@ -144,6 +145,7 @@ class Util:
         cl.append(1)
         l = list(rastoijk.MultiplyPoint(cl)[:-1])
         if convert_to_int:
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the coordinates are truncated, and not rounded to the closest voxel
             return [int(l[0]), int(l[1]), int(l[2])]
         return l
 
@@ -206,19 +208,6 @@ class Util:
         result = vtk.vtkMatrix4x4()
         result.Multiply4x4(matrix, id_matrix, result)
         return result
-
-    @staticmethod
-    def itk_numpy_array(itk_image):
-        """ From a ITK image, return:
-        - Numpy array
-        - Spacing
-        - Origin
-        :param itk_image: simple ITK image
-        :return: tuple of values (array, spacing, origin)
-        """
-        arr = sitk.GetArrayFromImage(itk_image)
-        itk_image = sitk.Image()
-        return arr, itk_image.GetSpacing(), itk_image.GetOrigin()
 
     @staticmethod
     def itk_numpy_coordinate(itk_coordinate):
@@ -287,17 +276,6 @@ class Util:
 
     #########
     # OTHER FUNCTIONS
-    @staticmethod
-    def get_labelmap_slices(npArray):
-        """ Get a dictionary with the slices where all the label data are contained in a numpy array
-        representing a labelmap.
-        The output will be a dictionary of [label_Code: array of slices]
-        :param npArray: numpy array representing the image
-        :return: dictionary of [label_Code: numpy array of slices]
-        """
-        # Extract labelmaps
-        return Util.get_labelmap_slices_from_numpy_array(npArray)
-    
     @staticmethod
     def get_labelmap_slices(np_array):
         """ Get a dictionary with the slices where all the label data are contained in a numpy array
@@ -390,21 +368,13 @@ class Util:
         """ Calculate the coordinates of a centroid for a concrete labelId (default=1)
         :param np_array: numpy array
         :param labelId: label id (default = 1)
-        :return: numpy array with the coordinates (int format)
+        :return: numpy array with the coordinates (int format). A ValueError is raised if there are no voxels with that label
         """
-        mean = np.mean(np.where(np_array == labelId), axis=1)
-        return np.asarray(np.round(mean, 0), np.int)
-
-
-    @staticmethod
-    def get_value_from_chest_type_and_region(chestType, chestRegion):
-        """ Get an int code where the most significant byte encodes the ChestType and the less significant byte
-        encodes the region
-        @param chestType:
-        @param chestRegion:
-        @return: int code
-        """
-        return (chestType << 8) + chestRegion
+        positions = np.where(np_array == labelId)
+        if len(positions[0]) == 0:
+            raise ValueError("The label {} was not found in the labelmap".format(labelId))
+        mean = np.mean(positions, axis=1)
+        return np.asarray(np.round(mean, 0), int)
 
     @staticmethod
     def openFile(filePath):

@@ -1,18 +1,15 @@
 import qt
+import slicer
 
+import atexit
 import os
 import shutil
-import logging
 import tempfile
 
 
 class PdfReporter(object):
     def __init__(self):
         self.htmlTemplate = None
-        self.__pdfOutputPath__ = None
-        self.__callbackFunction__ = None
-        self.__finalHtmlPath__ = None
-
 
     def printPdf(self, htmlTemplatePath, values, callbackFunction, pdfOutputPath=None,
                  imagesFileList=None, tempHtmlFolder=None,):
@@ -20,19 +17,39 @@ class PdfReporter(object):
         Print a pdf file with the html stored in htmlPath and the specified values
         :param htmlTemplatePath: path to the html file that contains the template
         :param values: dictionary of values that will be used to build the final html
-        :param callbackFunction: function that will be called when the process has finished (it is an asynchronous process)
-        :param pdfOutputPath: path to the pdf file that will be created (if none, it will be saved in a temp file)
+        :param callbackFunction: function that will be called with the path of the pdf file when it has been created
+        :param pdfOutputPath: path to the pdf file that will be created (if none, it will be saved in a temp file
+            that is removed when Slicer is closed)
         :param imagesFileList: list of full paths to images that may be needed to generate the report
         :param tempHtmlFolder: folder where all the intermediate files will be stored. If none, a temporary folder will be used
+        :return: True if the report was created. Otherwise, the error is displayed and callbackFunction is not called
         """
-        if tempHtmlFolder is None:
+        isTemporaryFolder = tempHtmlFolder is None
+        if isTemporaryFolder:
             tempHtmlFolder = tempfile.mkdtemp()
+        if pdfOutputPath is None:
+            pdfOutputPath = os.path.join(tempHtmlFolder, "report.pdf")
 
-        self.__pdfOutputPath__ = pdfOutputPath if pdfOutputPath is not None else os.path.join(tempHtmlFolder, "report.pdf")
-        self.__callbackFunction__ = callbackFunction
+        try:
+            self.__writePdf__(htmlTemplatePath, values, pdfOutputPath, imagesFileList, tempHtmlFolder)
+        except OSError as ex:
+            slicer.util.errorDisplay("The report could not be created: {}".format(ex))
+            return False
+        finally:
+            if isTemporaryFolder:
+                if os.path.dirname(pdfOutputPath) == tempHtmlFolder:
+                    # The report will be opened by another program
+                    atexit.register(shutil.rmtree, tempHtmlFolder, ignore_errors=True)
+                else:
+                    shutil.rmtree(tempHtmlFolder, ignore_errors=True)
 
+        callbackFunction(pdfOutputPath)
+        return True
+
+    def __writePdf__(self, htmlTemplatePath, values, pdfOutputPath, imagesFileList, tempHtmlFolder):
+        """ Create the pdf file. An OSError is raised if there is any problem with the files """
         # Generate the Html
-        with open(htmlTemplatePath, "r") as f:
+        with open(htmlTemplatePath, "r", encoding="utf-8") as f:
             html = f.read()
         for key, value in values.items():
             html = html.replace(key, value)
@@ -43,43 +60,19 @@ class PdfReporter(object):
                 fileName = os.path.basename(im)
                 shutil.copy(im, os.path.join(tempHtmlFolder, fileName))
 
-        if hasattr(qt,'QWebView'):
-            # Save the file in the temporary folder
-            htmlPath = os.path.join(tempHtmlFolder, "temp__.html")
-            with open(htmlPath, "w") as f:
-                f.write(html)
-            logging.debug("Html generated in {}".format(htmlPath))
-            # Create a web browser for rendering html
-            self.webView = qt.QWebView()
-            self.webView.settings().setAttribute(qt.QWebSettings.DeveloperExtrasEnabled, True)
-            self.webView.connect('loadFinished(bool)', self.__webViewFormLoadedCallback__)
-            u = qt.QUrl(htmlPath)
-            self.webView.setUrl(u)
-            self.webView.show()
-        else:
-            printer = qt.QPrinter(qt.QPrinter.PrinterResolution)
-            printer.setOutputFormat(qt.QPrinter.PdfFormat)
-            printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
-            printer.setOutputFileName(self.__pdfOutputPath__)
+        # A previous report could be mistaken for the new one if it cannot be replaced
+        if os.path.exists(pdfOutputPath):
+            os.remove(pdfOutputPath)
 
-            doc = qt.QTextDocument()
-            doc.setHtml(html)
-            doc.baseUrl = qt.QUrl.fromLocalFile(tempHtmlFolder+"/")
-            doc.setPageSize(printer.pageRect(qt.QPrinter.DevicePixel).size())  # hide the page number
-            doc.print(printer)
+        printer = qt.QPrinter(qt.QPrinter.PrinterResolution)
+        printer.setOutputFormat(qt.QPrinter.PdfFormat)
+        printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
+        printer.setOutputFileName(pdfOutputPath)
 
-            # Call the callback
-            self.__callbackFunction__(self.__pdfOutputPath__)
-            self.__callbackFunction__ = None
-
-    def __webViewFormLoadedCallback__(self, loaded):
-        if loaded:
-            #outputFileName = os.path.join(self.getCurrentDataFolder(), "report.pdf")
-            printer = qt.QPrinter(qt.QPrinter.HighResolution)
-            printer.setOutputFormat(qt.QPrinter.PdfFormat)
-            printer.setOutputFileName(self.__pdfOutputPath__)
-            self.webView.print_(printer)
-            self.webView.close()
-            # Call the callback
-            self.__callbackFunction__(self.__pdfOutputPath__)
-            self.__callbackFunction__ = None
+        doc = qt.QTextDocument()
+        doc.baseUrl = qt.QUrl.fromLocalFile(tempHtmlFolder+"/")
+        doc.setHtml(html)
+        doc.setPageSize(printer.pageRect(qt.QPrinter.DevicePixel).size())  # hide the page number
+        doc.print(printer)
+        if not os.path.exists(pdfOutputPath) or os.path.getsize(pdfOutputPath) == 0:
+            raise OSError("the file {} could not be written".format(pdfOutputPath))
