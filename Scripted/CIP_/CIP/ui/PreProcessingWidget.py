@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 import logging
 
-import qt, ctk, slicer
+import numpy as np
+import qt, slicer, vtk
 
 from CIP.logic.SlicerUtil import SlicerUtil
 
@@ -419,65 +420,74 @@ class PreProcessingLogic(object):
 
     def generatePartialLungLabelMap(self, input_ct, label_map, speed):
         """Create partial lung label map from input ct image
-        :params input_ct: ct image, speed: fast or slow creation, labelNode: node for 
-        created labelmap
+        :param input_ct: ct image
+        :param label_map: node for the created labelmap. It has always the same geometry as the ct
+        :param speed: 'Fast' (the program works with a ct downsampled by 2 in the axial plane) or 'Slow'
         """
-        inputNode = input_ct
-        if speed=='Fast':          
-            inputNode = self.downsampleCT(input_ct)
-                      
-#        labelNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLLabelMapVolumeNode())
-#        self.CTlabelNode.SetName(self.CTNode.GetName() + '_partialLungLabelMap')
+        if speed != 'Fast':
+            self.runPartialLungLabelMapCLI(input_ct, label_map)
+            return
+
+        downsampledCT = self.downsampleCT(input_ct)
+        try:
+            self.runPartialLungLabelMapCLI(downsampledCT, label_map)
+        finally:
+            slicer.mrmlScene.RemoveNode(downsampledCT)
+        self.upsampleLabel(label_map, input_ct)
+
+    def runPartialLungLabelMapCLI(self, input_ct, label_map):
+        """ Run the program that creates the labelmap """
         parameters = {
-              "ctFileName": inputNode.GetID(),
-              "outputLungMaskFileName": label_map.GetID(),	  
+              "ctFileName": input_ct.GetID(),
+              "outputLungMaskFileName": label_map.GetID(),
               }
         SlicerUtil.runCLI("GeneratePartialLungLabelMap", parameters)
-    
-        if speed=='Fast':
-            label_map = self.upsampleLabel(label_map)
-            slicer.mrmlScene.RemoveNode(inputNode)
-        
+
     def downsampleCT(self, input_image):
-        """Downsample input image by factor 2
-        :params input_image: image to downsample
+        """Downsample input image by factor 2 in the axial plane
+        :param input_image: image to downsample
+        :return: new volume
         """
         oldSpacing = input_image.GetSpacing()
-    
-        newSpacing = []    
-        newSpacing.append(oldSpacing[0]*2)
-        newSpacing.append(oldSpacing[1]*2)
-        newSpacing.append(oldSpacing[2])
-    
-        upsampledNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLScalarVolumeNode())
-    
+        downsampledNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLScalarVolumeNode())
         parameters = {
-              "outputPixelSpacing": newSpacing,
+              "outputPixelSpacing": [oldSpacing[0]*2, oldSpacing[1]*2, oldSpacing[2]],
               "InputVolume": input_image.GetID(),
-              "OutputVolume": upsampledNode.GetID(),
+              "OutputVolume": downsampledNode.GetID(),
         }
-        SlicerUtil.runCLI("ResampleScalarVolume", parameters)    
-        return upsampledNode
-        
-    def upsampleLabel(self, labelMap):
-        """Upsample input image by factor 2
-        :params input_image: image to downsample
+        try:
+            SlicerUtil.runCLI("ResampleScalarVolume", parameters)
+        except Exception:
+            slicer.mrmlScene.RemoveNode(downsampledNode)
+            raise
+        return downsampledNode
+
+    def upsampleLabel(self, labelMap, referenceVolume):
+        """Upsample a labelmap by factor 2 in the axial plane, and adjust it to the grid of the original volume.
+        :param labelMap: labelmap that was created from the output of downsampleCT. It is modified
+        :param referenceVolume: volume that was the input of downsampleCT
+        :return: labelMap
         """
-        
         oldSpacing = labelMap.GetSpacing()
-    
-        newSpacing = []    
-        newSpacing.append(oldSpacing[0]/2)
-        newSpacing.append(oldSpacing[1]/2)
-        newSpacing.append(oldSpacing[2])
-    
-    
         parameters = {
-              "outputPixelSpacing": newSpacing,
+              "outputPixelSpacing": [oldSpacing[0]/2, oldSpacing[1]/2, oldSpacing[2]],
               "InputVolume": labelMap.GetID(),
               "OutputVolume": labelMap.GetID(),
               "interpolationType":'nearestNeighbor',
               }
         SlicerUtil.runCLI("ResampleScalarVolume", parameters)
-    
+
+        # The first voxel is the same in both volumes, but when the number of rows or columns is odd the result can have
+        # one more or one less. In that case, remove it or repeat the last one (it is the nearest neighbor)
+        shape = slicer.util.arrayFromVolume(referenceVolume).shape
+        array = slicer.util.arrayFromVolume(labelMap)
+        if array.shape != shape:
+            missing = [max(0, size - currentSize) for size, currentSize in zip(shape, array.shape)]
+            if max(missing) > 1:
+                raise RuntimeError("The size of the labelmap {} does not match the size of the volume {}".format(array.shape, shape))
+            array = np.pad(array, [(0, n) for n in missing], mode="edge")[:shape[0], :shape[1], :shape[2]].copy()
+            slicer.util.updateVolumeFromArray(labelMap, array)
+        ijkToRAS = vtk.vtkMatrix4x4()
+        referenceVolume.GetIJKToRASMatrix(ijkToRAS)
+        labelMap.SetIJKToRASMatrix(ijkToRAS)
         return labelMap
