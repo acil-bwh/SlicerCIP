@@ -11,11 +11,11 @@
   Version:   $Revision: 1.6 $
 
 =========================================================================auto=*/
-///  vtkMRMLParticlesNode - MRML node to represent a fiber bundle from tractography in DTI data.
+/// vtkMRMLParticlesNode - MRML node to represent the particles that sample a chest structure (airways, vessels or
+/// fissures).
 ///
-/// Particles nodes contain trajectories ("fibers") from tractography, internally represented as vtkPolyData.
-/// A Particles node contains many fibers and forms the smallest logical unit of tractography
-/// that MRML will manage/read/write. Each fiber has accompanying tensor data.
+/// The particles are the points of a vtkPolyData. The point data has scalar arrays (scale, strength, ChestRegion,
+/// ChestType...) and the eigenvectors of the Hessian (hevec0, hevec1, hevec2).
 /// Visualization parameters for these nodes are controlled by the vtkMRMLParticlesDisplayNode class.
 //
 
@@ -26,7 +26,9 @@
 
 #include "vtkSlicerParticlesDisplayModuleMRMLExport.h"
 
-// ITK includes
+// STD includes
+#include <string>
+#include <vector>
 
 class vtkMRMLParticlesDisplayNode;
 
@@ -35,7 +37,6 @@ class VTK_SLICER_PARTICLESDISPLAY_MODULE_MRML_EXPORT vtkMRMLParticlesNode : publ
 public:
   static vtkMRMLParticlesNode *New();
   vtkTypeMacro(vtkMRMLParticlesNode,vtkMRMLModelNode);
-  //vtkTypeMacro(vtkMRMLParticlesNode,vtkMRMLTransformableNode);
   void PrintSelf(ostream& os, vtkIndent indent) override;
 
   //--------------------------------------------------------------------------
@@ -44,15 +45,8 @@ public:
 
   virtual vtkMRMLNode* CreateNodeInstance() override;
 
-  ///
-  /// Copy the node's attributes to this object
-  virtual void Copy ( vtkMRMLNode *node ) override;
-
-  ///
-  /// alternative method to propagate events generated in Display nodes
-  virtual void ProcessMRMLEvents ( vtkObject * /*caller*/,
-                                   unsigned long /*event*/,
-                                   void * /*callData*/ ) override;
+  /// The superclass copies all the content
+  vtkMRMLCopyContentDefaultMacro(vtkMRMLParticlesNode);
 
   ///
   /// Get node XML tag name (like Volume, Model)
@@ -62,8 +56,8 @@ public:
   /// get associated line display node or NULL if not set
   vtkMRMLParticlesDisplayNode* GetParticlesDisplayNode();
 
-  /// Create default display nodes
-  virtual vtkMRMLStorageNode* CreateDefaultStorageNode() override;
+  /// Create a vtkMRMLParticlesDisplayNode colored by the first scalar array
+  virtual void CreateDefaultDisplayNodes() override;
 
   /// Get all point scalar arrays in particles vtkPolyData
   void GetAvailableScalarNames(std::vector<std::string> &names);

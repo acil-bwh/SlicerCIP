@@ -12,29 +12,22 @@ Version:   $Revision: 1.3 $
 
 =========================================================================auto=*/
 
-#include <sstream>
-
-// TractographyMRML includes
+// ParticlesDisplay includes
 #include "vtkMRMLParticlesDisplayNode.h"
 #include "vtkMRMLParticlesNode.h"
-#include "vtkMRMLModelStorageNode.h"
 
 // MRML includes
+#include <vtkMRMLModelStorageNode.h>
 #include <vtkMRMLScene.h>
 
 // VTK includes
-#include <vtkCommand.h>
-#include <vtkNew.h>
+#include <vtkDataArray.h>
 #include <vtkObjectFactory.h>
-#include <vtkPolyData.h>
 #include <vtkPointData.h>
-#include <vtkVersion.h>
+#include <vtkPolyData.h>
 
 // STD includes
-#include <algorithm>
-#include <cassert>
-#include <math.h>
-#include <vector>
+#include <sstream>
 
 //------------------------------------------------------------------------------
 vtkMRMLNodeNewMacro(vtkMRMLParticlesNode);
@@ -50,36 +43,9 @@ vtkMRMLParticlesNode::~vtkMRMLParticlesNode()
 }
 
 //----------------------------------------------------------------------------
-// Copy the node's attributes to this object.
-// Does NOT copy: ID, FilePrefix, Name, ID
-void vtkMRMLParticlesNode::Copy(vtkMRMLNode *anode)
-{
-  int disabledModify = this->StartModify();
-
-  Superclass::Copy(anode);
-
-  vtkMRMLParticlesNode *node = vtkMRMLParticlesNode::SafeDownCast(anode);
-
-  if (node)
-    {
-    }
-
-  this->EndModify(disabledModify);
-}
-
-//----------------------------------------------------------------------------
 void vtkMRMLParticlesNode::PrintSelf(ostream& os, vtkIndent indent)
 {
   Superclass::PrintSelf(os,indent);
-}
-
-//---------------------------------------------------------------------------
-void vtkMRMLParticlesNode::ProcessMRMLEvents ( vtkObject *caller,
-                                                 unsigned long event,
-                                                 void *callData )
-{
-  Superclass::ProcessMRMLEvents(caller, event, callData);
-  return;
 }
 
 //----------------------------------------------------------------------------
@@ -97,11 +63,42 @@ vtkMRMLParticlesDisplayNode* vtkMRMLParticlesNode::GetParticlesDisplayNode()
     }
   return node;
 }
+
 //---------------------------------------------------------------------------
-vtkMRMLStorageNode* vtkMRMLParticlesNode::CreateDefaultStorageNode()
+void vtkMRMLParticlesNode::CreateDefaultDisplayNodes()
 {
-  vtkDebugMacro("vtkMRMLParticlesNode::CreateDefaultStorageNode");
-  return vtkMRMLStorageNode::SafeDownCast(vtkMRMLModelStorageNode::New());
+  if (this->GetParticlesDisplayNode())
+    {
+    return;
+    }
+  vtkMRMLScene* scene = this->GetScene();
+  if (!scene)
+    {
+    vtkErrorMacro("CreateDefaultDisplayNodes failed: the node is not in a scene");
+    return;
+    }
+  vtkMRMLParticlesDisplayNode* displayNode = vtkMRMLParticlesDisplayNode::SafeDownCast(
+    scene->AddNewNodeByClass("vtkMRMLParticlesDisplayNode"));
+  if (!displayNode)
+    {
+    vtkErrorMacro("CreateDefaultDisplayNodes failed: vtkMRMLParticlesDisplayNode is not registered");
+    return;
+    }
+  this->SetAndObserveDisplayNodeID(displayNode->GetID());
+
+  std::vector<std::string> scalars;
+  this->GetAvailableScalarNames(scalars);
+  if (!scalars.empty())
+    {
+    displayNode->SetParticlesColorBy(scalars[0].c_str());
+    }
+
+  // The vector arrays are in the coordinate system of the file (see vtkMRMLParticlesDisplayNode)
+  vtkMRMLModelStorageNode* storageNode = vtkMRMLModelStorageNode::SafeDownCast(this->GetStorageNode());
+  if (storageNode)
+    {
+    displayNode->SetVectorsCoordinateSystem(storageNode->GetCoordinateSystem());
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -116,7 +113,9 @@ void vtkMRMLParticlesNode::GetAvailableScalarNames(std::vector<std::string> &nam
 
   for (int i=0; i<poly->GetPointData()->GetNumberOfArrays(); i++)
     {
-    if (poly->GetPointData()->GetArray(i)->GetNumberOfComponents() == 1)
+    // GetArray() returns null for the arrays that are not numeric
+    vtkDataArray* array = poly->GetPointData()->GetArray(i);
+    if (array && array->GetNumberOfComponents() == 1)
       {
       if (poly->GetPointData()->GetArrayName(i))
         {
@@ -143,7 +142,9 @@ void vtkMRMLParticlesNode::getAvailableVectorNames(std::vector<std::string> &nam
 
   for (int i=0; i<poly->GetPointData()->GetNumberOfArrays(); i++)
     {
-    if (poly->GetPointData()->GetArray(i)->GetNumberOfComponents() == 3)
+    // GetArray() returns null for the arrays that are not numeric
+    vtkDataArray* array = poly->GetPointData()->GetArray(i);
+    if (array && array->GetNumberOfComponents() == 3)
       {
       if (poly->GetPointData()->GetArrayName(i))
         {

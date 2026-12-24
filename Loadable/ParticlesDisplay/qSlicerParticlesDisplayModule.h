@@ -49,7 +49,6 @@ public:
   virtual QIcon icon()const override;
 
   virtual QStringList categories()const override;
-  virtual QStringList dependencies() const override;
 
 protected:
 

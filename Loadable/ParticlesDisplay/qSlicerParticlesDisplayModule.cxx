@@ -15,20 +15,13 @@
 
 ==============================================================================*/
 
-// Qt includes
-#include <QDebug>
-#include <QtPlugin>
-
 // Slicer includes
 #include <qSlicerCoreApplication.h>
-#include <qSlicerModuleManager.h>
 #include <qSlicerCoreIOManager.h>
 #include <qSlicerNodeWriter.h>
 
 // ParticlesDisplay Logic includes
-#include <vtkSlicerCLIModuleLogic.h>
 #include <vtkSlicerParticlesDisplayLogic.h>
-#include <vtkSlicerVolumesLogic.h>
 
 // ParticlesDisplay includes
 #include "qSlicerParticlesDisplayModule.h"
@@ -71,7 +64,8 @@ qSlicerParticlesDisplayModule::~qSlicerParticlesDisplayModule()
 //-----------------------------------------------------------------------------
 QString qSlicerParticlesDisplayModule::helpText()const
 {
-  return "This is a loadable module to display selected region and type";
+  return "This module displays the particles that sample the airways, vessels or fissures as cylinders or spheres. "
+    "The files (.vtk, .vtp) are read with the description \"Particles\" of the Add Data dialog.";
 }
 
 //-----------------------------------------------------------------------------
@@ -98,12 +92,6 @@ QIcon qSlicerParticlesDisplayModule::icon()const
 QStringList qSlicerParticlesDisplayModule::categories() const
 {
   return QStringList() << "Converters";
-}
-
-//-----------------------------------------------------------------------------
-QStringList qSlicerParticlesDisplayModule::dependencies() const
-{
-  return QStringList() << "RegionType" << "TractographyDisplay";
 }
 
 //-----------------------------------------------------------------------------

@@ -12,27 +12,25 @@ Version:   $Revision: 1.2 $
 
 =========================================================================auto=*/
 #include "vtkMRMLParticlesDisplayNode.h"
-//#include "vtkMRMLProceduralColorNode.h"
-#include "vtkMRMLScene.h"
 
-#include "vtkMRMLParticlesDisplayNode.h"
+// MRML includes
+#include <vtkMRMLScene.h>
+#include <vtkMRMLStorageNode.h>
+
+// CIP includes
+#include <vtkGlyph3DWithScaling.h>
 
 // VTK includes
-#include <vtkObjectFactory.h>
-#include <vtkPointData.h>
-#include <vtkGlyph3DWithScaling.h>
-#include <vtkCylinderSource.h>
-#include <vtkSphereSource.h>
+#include <vtkAlgorithmOutput.h>
 #include <vtkAssignAttribute.h>
-#include <vtkTransformPolyDataFilter.h>
+#include <vtkCylinderSource.h>
+#include <vtkDataSetAttributes.h>
+#include <vtkNew.h>
+#include <vtkObjectFactory.h>
+#include <vtkSphereSource.h>
 #include <vtkTransform.h>
-
-// STD includes
-#include <cassert>
-#include <math.h>
-#include <vnl/vnl_math.h>
-
-#include <sstream>
+#include <vtkTransformFilter.h>
+#include <vtkTransformPolyDataFilter.h>
 
 //----------------------------------------------------------------------------
 vtkMRMLNodeNewMacro(vtkMRMLParticlesDisplayNode);
@@ -40,55 +38,57 @@ vtkMRMLNodeNewMacro(vtkMRMLParticlesDisplayNode);
 //----------------------------------------------------------------------------
 vtkMRMLParticlesDisplayNode::vtkMRMLParticlesDisplayNode()
 {
+  this->ParticlesType = vtkMRMLParticlesDisplayNode::ParticlesTypeAirway;
+  this->GlyphType = vtkMRMLParticlesDisplayNode::GlyphTypeCylinder;
+  this->ScaleFactor = 1.0;
   this->ParticleSize = 0.4;
+  this->VectorsCoordinateSystem = vtkMRMLStorageNode::CoordinateSystemRAS;
 
-  this->AssignScalar = vtkSmartPointer<vtkAssignAttribute>::New();
-  this->AssignVector = vtkSmartPointer<vtkAssignAttribute>::New();
-  this->Glypher = vtkSmartPointer<vtkGlyph3DWithScaling>::New();
   this->SphereSource = vtkSmartPointer<vtkSphereSource>::New();
-  this->SphereSource->SetRadius( this->ParticleSize );
   this->SphereSource->SetCenter( 0, 0, 0 );
 
   this->CylinderSource = vtkSmartPointer<vtkCylinderSource>::New();
-  this->CylinderSource->SetHeight( this->ParticleSize); //25
   this->CylinderSource->SetRadius( 1.0 );
   this->CylinderSource->SetCenter( 0, 0, 0 );
   this->CylinderSource->SetResolution( 20 );
   this->CylinderSource->CappingOn();
 
-  this->CylinderRotator = vtkSmartPointer<vtkTransform>::New();
-  this->CylinderRotator->RotateZ( 90 );
-
+  // The glyph filter aligns the X axis of the source with the vector. The axis of vtkCylinderSource is Y.
+  vtkNew<vtkTransform> cylinderRotator;
+  cylinderRotator->RotateZ( 90 );
   this->TransformPolyData = vtkSmartPointer<vtkTransformPolyDataFilter>::New();
-  this->TransformPolyData->SetInputConnection(this->CylinderSource->GetOutputPort() );
-  this->TransformPolyData->SetTransform( this->CylinderRotator );
-  this->TransformPolyData->Update();
+  this->TransformPolyData->SetInputConnection( this->CylinderSource->GetOutputPort() );
+  this->TransformPolyData->SetTransform( cylinderRotator.GetPointer() );
 
-  this->ParticlesType = vtkMRMLParticlesDisplayNode::ParticlesTypeAirway;
-  this->ParticlesColorBy = 0;
+  this->AssignVector = vtkSmartPointer<vtkAssignAttribute>::New();
 
-  this->GlyphType = 0; //cylinder
-  this->GlyphSource = this->CylinderSource;
-
-  this->AssignVector->SetInputConnection(this->AssignScalar->GetOutputPort());
-  this->Glypher->SetInputConnection(this->AssignVector->GetOutputPort());
-  this->Glypher->SetSourceConnection(this->GlyphSource->GetOutputPort());
-
+  this->Glypher = vtkSmartPointer<vtkGlyph3DWithScaling>::New();
+  this->Glypher->SetInputConnection( this->AssignVector->GetOutputPort() );
   this->Glypher->ScalingXOff();
   this->Glypher->ScalingYOn();
   this->Glypher->ScalingZOn();
-  this->ScaleFactor = 1.0;
-  this->Glypher->SetScaleFactor( this->ScaleFactor );
+  this->Glypher->SetColorModeToColorByScalar();
+  this->Glypher->SetScaleModeToScaleByScalar();
+  this->Glypher->SetVectorModeToUseVector();
+  this->Glypher->SetOrient( 1 );
 
-  this->SetScalarVisibility(1);
+  // When the vectors are in LPS, the glyphs are made in LPS and converted to RAS
+  vtkNew<vtkTransform> transformRasLps;
+  transformRasLps->Scale( -1, -1, 1 );
+  this->ParticlesToVectorsSystem = vtkSmartPointer<vtkTransformFilter>::New();
+  this->ParticlesToVectorsSystem->SetTransform( transformRasLps.GetPointer() );
+  this->GlyphsToRAS = vtkSmartPointer<vtkTransformPolyDataFilter>::New();
+  this->GlyphsToRAS->SetInputConnection( this->Glypher->GetOutputPort() );
+  this->GlyphsToRAS->SetTransform( transformRasLps.GetPointer() );
 
-  this->ParticlesColorBy = 0;
+  this->ScalarVisibility = 1;
+
+  this->UpdatePolyDataPipeline();
 }
 
 //----------------------------------------------------------------------------
 vtkMRMLParticlesDisplayNode::~vtkMRMLParticlesDisplayNode()
 {
-  this->SetParticlesColorBy(0);
 }
 
 //----------------------------------------------------------------------------
@@ -96,172 +96,191 @@ void vtkMRMLParticlesDisplayNode::PrintSelf(ostream& os, vtkIndent indent)
 {
   Superclass::PrintSelf(os,indent);
 
-  os << indent << "ParticlesType:             " << this->ParticlesType << "\n";
-  os << indent << "GlyphType:                 " << this->GlyphType << "\n";
-  os << indent << "ScaleFactor:               " << this->ScaleFactor << "\n";
-  os << indent << "ParticleSize:              " << this->ParticleSize << "\n";
-  os << indent << "ParticlesColorBy:          " << this->ParticlesColorBy << "\n";
-}
-
-//----------------------------------------------------------------------------
-vtkAlgorithmOutput* vtkMRMLParticlesDisplayNode::GetOutputPolyDataConnection()
-{
-  return this->Glypher->GetOutputPort();
+  vtkMRMLPrintBeginMacro(os, indent);
+  vtkMRMLPrintIntMacro(ParticlesType);
+  vtkMRMLPrintIntMacro(GlyphType);
+  vtkMRMLPrintFloatMacro(ScaleFactor);
+  vtkMRMLPrintFloatMacro(ParticleSize);
+  vtkMRMLPrintStringMacro(ParticlesColorBy);
+  vtkMRMLPrintEnumMacro(VectorsCoordinateSystem);
+  vtkMRMLPrintEndMacro();
 }
 
 //----------------------------------------------------------------------------
 void vtkMRMLParticlesDisplayNode::ReadXMLAttributes(const char** atts)
 {
-  int disabledModify = this->StartModify();
+  MRMLNodeModifyBlocker blocker(this);
 
   Superclass::ReadXMLAttributes(atts);
 
-  const char* attName;
-  const char* attValue;
-  while (*atts != NULL)
-    {
-    attName = *(atts++);
-    attValue = *(atts++);
-
-    if (!strcmp(attName, "particlesType"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> ParticlesType;
-      }
-    else if (!strcmp(attName, "glyphType"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> GlyphType;
-      }
-    else if (!strcmp(attName, "scaleFactor"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> ScaleFactor;
-      }
-    else if (!strcmp(attName, "particleSize"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> ParticleSize;
-      }
-
-    else if (!strcmp(attName, "particlesColorBy"))
-      {
-      this->SetParticlesColorBy(attValue);
-      }
-    }
-  this->EndModify(disabledModify);
+  vtkMRMLReadXMLBeginMacro(atts);
+  vtkMRMLReadXMLIntMacro(particlesType, ParticlesType);
+  vtkMRMLReadXMLIntMacro(glyphType, GlyphType);
+  vtkMRMLReadXMLFloatMacro(scaleFactor, ScaleFactor);
+  vtkMRMLReadXMLFloatMacro(particleSize, ParticleSize);
+  vtkMRMLReadXMLStringMacro(particlesColorBy, ParticlesColorBy);
+  vtkMRMLReadXMLEnumMacro(vectorsCoordinateSystem, VectorsCoordinateSystem);
+  vtkMRMLReadXMLEndMacro();
 }
 
 //----------------------------------------------------------------------------
 void vtkMRMLParticlesDisplayNode::WriteXML(ostream& of, int nIndent)
 {
-  // Write all attributes not equal to their defaults
-
   Superclass::WriteXML(of, nIndent);
 
-  vtkIndent indent(nIndent);
-
-  of << indent << " particlesType=\"" << this->ParticlesType << "\"";
-
-  of << indent << " glyphType=\"" << this->GlyphType << "\"";
-
-  of << indent << " scaleFactor=\"" << this->ScaleFactor << "\"";
-
-  of << indent << " particleSize=\"" << this->ParticleSize << "\"";
-
-  of << indent << " particlesColorBy=\"" << this->ParticlesColorBy << "\"";
-
-  of << " ";
+  vtkMRMLWriteXMLBeginMacro(of);
+  vtkMRMLWriteXMLIntMacro(particlesType, ParticlesType);
+  vtkMRMLWriteXMLIntMacro(glyphType, GlyphType);
+  vtkMRMLWriteXMLFloatMacro(scaleFactor, ScaleFactor);
+  vtkMRMLWriteXMLFloatMacro(particleSize, ParticleSize);
+  vtkMRMLWriteXMLStringMacro(particlesColorBy, ParticlesColorBy);
+  vtkMRMLWriteXMLEnumMacro(vectorsCoordinateSystem, VectorsCoordinateSystem);
+  vtkMRMLWriteXMLEndMacro();
 }
 
 //----------------------------------------------------------------------------
-// Copy the node's attributes to this object.
-// Does NOT copy: ID, FilePrefix, Name, ID
-void vtkMRMLParticlesDisplayNode::Copy(vtkMRMLNode *anode)
+void vtkMRMLParticlesDisplayNode::CopyContent(vtkMRMLNode* anode, bool deepCopy/*=true*/)
 {
-  int disabledModify = this->StartModify();
+  MRMLNodeModifyBlocker blocker(this);
+  Superclass::CopyContent(anode, deepCopy);
 
-  Superclass::Copy(anode);
-  vtkMRMLParticlesDisplayNode *node = vtkMRMLParticlesDisplayNode::SafeDownCast(anode);
+  // The superclass copies the active scalar, which is ParticlesColorBy
+  vtkMRMLCopyBeginMacro(anode);
+  vtkMRMLCopyIntMacro(ParticlesType);
+  vtkMRMLCopyIntMacro(GlyphType);
+  vtkMRMLCopyFloatMacro(ScaleFactor);
+  vtkMRMLCopyFloatMacro(ParticleSize);
+  vtkMRMLCopyEnumMacro(VectorsCoordinateSystem);
+  vtkMRMLCopyEndMacro();
+}
 
-  if (node)
+//----------------------------------------------------------------------------
+vtkAlgorithmOutput* vtkMRMLParticlesDisplayNode::GetOutputMeshConnection()
+{
+  // Mesh with the active scalar, and without the particles removed by the threshold when it is enabled
+  vtkAlgorithmOutput* particles = Superclass::GetOutputMeshConnection();
+  if (!this->GetInputMeshConnection())
     {
-    this->SetParticlesColorBy(node->ParticlesColorBy);
-    this->SetParticlesType(node->ParticlesType);
-    this->SetGlyphType(node->GlyphType);
-    this->SetScaleFactor(node->ScaleFactor);
-    this->SetParticleSize(node->ParticleSize);
+    return particles;
     }
+  if (this->VectorsCoordinateSystem == vtkMRMLStorageNode::CoordinateSystemLPS)
+    {
+    this->ParticlesToVectorsSystem->SetInputConnection(particles);
+    this->AssignVector->SetInputConnection(this->ParticlesToVectorsSystem->GetOutputPort());
+    return this->GlyphsToRAS->GetOutputPort();
+    }
+  this->AssignVector->SetInputConnection(particles);
+  return this->Glypher->GetOutputPort();
+}
 
-  this->EndModify(disabledModify);
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetParticlesType(int type)
+{
+  if (this->ParticlesType == type)
+    {
+    return;
+    }
+  this->ParticlesType = type;
+  this->UpdatePolyDataPipeline();
+  this->Modified();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetGlyphType(int type)
+{
+  if (this->GlyphType == type)
+    {
+    return;
+    }
+  this->GlyphType = type;
+  this->UpdatePolyDataPipeline();
+  this->Modified();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetScaleFactor(double factor)
+{
+  if (this->ScaleFactor == factor)
+    {
+    return;
+    }
+  this->ScaleFactor = factor;
+  this->UpdatePolyDataPipeline();
+  this->Modified();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetParticleSize(double size)
+{
+  if (this->ParticleSize == size)
+    {
+    return;
+    }
+  this->ParticleSize = size;
+  this->UpdatePolyDataPipeline();
+  this->Modified();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetVectorsCoordinateSystem(int system)
+{
+  if (this->VectorsCoordinateSystem == system)
+    {
+    return;
+    }
+  this->VectorsCoordinateSystem = system;
+  this->Modified();
+}
+
+//----------------------------------------------------------------------------
+const char* vtkMRMLParticlesDisplayNode::GetVectorsCoordinateSystemAsString(int system)
+{
+  return vtkMRMLStorageNode::GetCoordinateSystemTypeAsString(system);
+}
+
+//----------------------------------------------------------------------------
+int vtkMRMLParticlesDisplayNode::GetVectorsCoordinateSystemFromString(const char* name)
+{
+  return vtkMRMLStorageNode::GetCoordinateSystemTypeFromString(name);
+}
+
+//----------------------------------------------------------------------------
+const char* vtkMRMLParticlesDisplayNode::GetParticlesColorBy()
+{
+  return this->GetActiveScalarName();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLParticlesDisplayNode::SetParticlesColorBy(const char* name)
+{
+  // It calls UpdateAssignedAttribute(), which updates the pipeline of the superclass and the scalar range
+  this->SetActiveScalar(name, vtkAssignAttribute::POINT_DATA);
 }
 
 //----------------------------------------------------------------------------
 void vtkMRMLParticlesDisplayNode::UpdatePolyDataPipeline()
 {
   this->SphereSource->SetRadius( this->ParticleSize );
-  this->CylinderSource->SetHeight( this->ParticleSize);
+  this->CylinderSource->SetHeight( this->ParticleSize );
+  this->Glypher->SetScaleFactor( this->ScaleFactor );
 
-  if (this->GetGlyphType() == 0)
+  if (this->GlyphType == vtkMRMLParticlesDisplayNode::GlyphTypeSphere)
     {
-    this->GlyphSource = this->CylinderSource;
+    this->Glypher->SetSourceConnection( this->SphereSource->GetOutputPort() );
     }
-  else if (this->GetGlyphType() == 1)
+  else
     {
-    this->GlyphSource = this->SphereSource;
-    }
-
-  int type = this->GetParticlesType();
-  std::string vectorName;
-  if (type == vtkMRMLParticlesDisplayNode::ParticlesTypeAirway)
-    {
-    vectorName = std::string("hevec2");
-    }
-  else if (type == vtkMRMLParticlesDisplayNode::ParticlesTypeVessel)
-    {
-    vectorName = std::string("hevec0");
-    }
-  else if (type == vtkMRMLParticlesDisplayNode::ParticlesTypeFissure)
-    {
-    vectorName = std::string("hevec1");
+    this->Glypher->SetSourceConnection( this->TransformPolyData->GetOutputPort() );
     }
 
-  std::string colorByName;
-  if (this->GetParticlesColorBy())
+  const char* vectorName = "hevec2";
+  if (this->ParticlesType == vtkMRMLParticlesDisplayNode::ParticlesTypeVessel)
     {
-    colorByName = std::string(this->GetParticlesColorBy());
+    vectorName = "hevec0";
     }
-
-  this->AssignScalar->Assign(
-      colorByName.c_str(),
-      colorByName.c_str() ? vtkDataSetAttributes::SCALARS : -1,
-      vtkAssignAttribute::POINT_DATA);
-
-  this->AssignVector->Assign(
-      vectorName.c_str(),
-      vectorName.c_str() ? vtkDataSetAttributes::VECTORS : -1,
-      vtkAssignAttribute::POINT_DATA);
-
-  this->AssignScalar->SetInputConnection(this->GetInputPolyDataConnection());
-
-  this->AssignScalar->Update();
-  this->AssignVector->Update();
-
-  this->Glypher->SetSourceConnection(this->GlyphSource->GetOutputPort());
-  this->Glypher->SetColorModeToColorByScalar();
-  this->Glypher->SetOrient(1);
-  this->Glypher->SetScaleModeToScaleByScalar();
-  this->Glypher->SetVectorModeToUseVector();
-  this->Glypher->SetScaleFactor(this->GetScaleFactor());
-
-  if ( colorByName.c_str() )
+  else if (this->ParticlesType == vtkMRMLParticlesDisplayNode::ParticlesTypeFissure)
     {
-    this->SetScalarVisibility(1);
+    vectorName = "hevec1";
     }
-  //this->Glypher->Modified();
-  this->Glypher->Update();
+  this->AssignVector->Assign(vectorName, vtkDataSetAttributes::VECTORS, vtkAssignAttribute::POINT_DATA);
 }
