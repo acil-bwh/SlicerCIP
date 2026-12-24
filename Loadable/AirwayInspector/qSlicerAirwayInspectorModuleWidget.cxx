@@ -19,16 +19,14 @@
 ==============================================================================*/
 
 // Qt includes
-
-// CTK includes
-//#include <ctkModelTester.h>
+#include <QMessageBox>
 
 #include "qSlicerAirwayInspectorModuleWidget.h"
 #include "ui_qSlicerAirwayInspectorModuleWidget.h"
 
 #include "vtkRenderWindowInteractor.h"
 #include "vtkRenderWindow.h"
-#include "vtkRendererCollection.h"
+#include "vtkRenderer.h"
 #include "vtkInteractorObserver.h"
 #include "vtkActor2D.h"
 #include "vtkPolyDataMapper2D.h"
@@ -36,19 +34,17 @@
 #include "vtkImageMapToColors.h"
 #include "vtkImageMapper.h"
 #include "vtkLookupTable.h"
+#include "vtkEllipseFitting.h"
 #include "vtkMatrix4x4.h"
-#include "vtkImageReader.h"
-#include "vtkTeemNRRDWriter.h"
+#include "vtkNew.h"
 #include "vtkPNGWriter.h"
 #include "vtkImageFlip.h"
 #include "vtkImageCast.h"
-#include "vtkReflectionFilter.h"
-#include "vtkTransformPolyDataFilter.h"
-#include "vtkTransform.h"
-#include "qpainter.h"
-#include "qmainwindow.h"
 #include <QVTKOpenGLNativeWidget.h>
 #include <QDebug>
+
+// STD includes
+#include <fstream>
 
 #include "vtkMRMLScene.h"
 #include "vtkMRMLScalarVolumeNode.h"
@@ -60,7 +56,6 @@
 #include "qSlicerLayoutManager.h"
 #include "qMRMLSliceWidget.h"
 #include "qMRMLSliceView.h"
-#include "qMRMLUtils.h"
 
 #include "vtkSlicerAirwayInspectorModuleLogic.h"
 //-----------------------------------------------------------------------------
@@ -77,7 +72,6 @@ qSlicerAirwayInspectorModuleWidget::qSlicerAirwayInspectorModuleWidget(QWidget* 
   : Superclass(_parent)
   , d_ptr(new qSlicerAirwayInspectorModuleWidgetPrivate)
 {
-  this->interactors.clear();
   this->interactorCallBackCommand = vtkSmartPointer<vtkCallbackCommand>::New();
   this->interactorCallBackCommand->SetCallback(
       qSlicerAirwayInspectorModuleWidget::DoInteractorCallback);
@@ -93,8 +87,7 @@ qSlicerAirwayInspectorModuleWidget::qSlicerAirwayInspectorModuleWidget(QWidget* 
 //-----------------------------------------------------------------------------
 qSlicerAirwayInspectorModuleWidget::~qSlicerAirwayInspectorModuleWidget()
 {
-  // Remove observers
-  //this->removeInteractorObservers();
+  this->removeInteractorObservers();
 }
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::setup()
@@ -113,11 +106,7 @@ void qSlicerAirwayInspectorModuleWidget::setup()
   d->ThresholdSpinBox->setValue(-850);
   // VTK/Qt
   d->qvtkWidget = new QVTKOpenGLNativeWidget;
-#if (VTK_MAJOR_VERSION >= 9) 
   d->qvtkWidget->renderWindow()->AddRenderer(this->Renderer);
-#else
-  d->qvtkWidget->GetRenderWindow()->AddRenderer(this->Renderer);
-#endif
   d->qvtkWidget->setFixedSize(128,128);
   d->horizontalLayout->addWidget(d->qvtkWidget);
 
@@ -160,17 +149,15 @@ void qSlicerAirwayInspectorModuleWidget::setup()
                    this, SLOT(onMethodChanged(int)));
 
   QObject::connect(d->ShowEllipsesCheckBox, SIGNAL(toggled(bool)),
-                   this, SLOT(onDrawCahnged(bool)));
+                   this, SLOT(onDrawChanged(bool)));
 
   QObject::connect(d->ShowPolylineCheckBox, SIGNAL(toggled(bool)),
-                   this, SLOT(onDrawCahnged(bool)));
+                   this, SLOT(onDrawChanged(bool)));
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::setMRMLScene(vtkMRMLScene *newScene)
 {
-  Q_D(qSlicerAirwayInspectorModuleWidget);
-
   this->Superclass::setMRMLScene(newScene);
 
   vtkSlicerAirwayInspectorModuleLogic *logic = vtkSlicerAirwayInspectorModuleLogic::SafeDownCast(this->logic());
@@ -193,40 +180,31 @@ void qSlicerAirwayInspectorModuleWidget::setMRMLScene(vtkMRMLScene *newScene)
 
   this->addAndObserveInteractors();
 
-  // Need to listen for any new slice or view nodes being added
-  //this->qvtkReconnect(oldScene, newScene, vtkMRMLScene::NodeAddedEvent,
-  //                    this, SLOT(onNodeAddedEvent(vtkObject*,vtkObject*)));
-
-  // Need to listen for any slice or view nodes being removed
-  //this->qvtkReconnect(oldScene, newScene, vtkMRMLScene::NodeRemovedEvent,
-  //                    this, SLOT(onNodeRemovedEvent(vtkObject*,vtkObject*)));
-
   // Listen to changes in the Layout so we only show controllers for
   // the visible nodes
   QObject::connect(layoutManager, SIGNAL(layoutChanged(int)), this,
-                   SLOT(onLayoutChanged(int)));
+                   SLOT(onLayoutChanged(int)), Qt::UniqueConnection);
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::addAndObserveInteractors()
 {
   vtkMRMLScene* scene = this->mrmlScene();
-
-  // Search the scene for the available view nodes and create a
-  // Controller and connect it up
-
-  scene->InitTraversal();
-  for (vtkMRMLNode *sn = NULL; (sn=scene->GetNextNodeByClass("vtkMRMLSliceNode"));)
+  if (!scene)
     {
-    vtkMRMLSliceNode *snode = vtkMRMLSliceNode::SafeDownCast(sn);
-    if (snode)
+    return;
+    }
+
+  // Observe the interactor of the slice views that are in the layout
+  std::vector<vtkMRMLNode *> nodes;
+  scene->GetNodesByClass("vtkMRMLSliceNode", nodes);
+  for (size_t i=0; i<nodes.size(); i++)
+    {
+    vtkMRMLSliceNode *snode = vtkMRMLSliceNode::SafeDownCast(nodes[i]);
+    qMRMLSliceWidget *sliceWidget = qSlicerApplication::application()->layoutManager()->sliceWidget(snode->GetLayoutName());
+    if (sliceWidget)
       {
-      qMRMLSliceWidget *sliceWidget = qSlicerApplication::application()->layoutManager()->sliceWidget(snode->GetLayoutName());
-      if (sliceWidget)
-        {
-        vtkRenderWindowInteractor *ineractor =  sliceWidget->sliceView()->interactorStyle()->GetInteractor();
-        this->addAndObserveInteractor(ineractor, snode);
-        }
+      this->addAndObserveInteractor(sliceWidget->sliceView()->interactor(), snode);
       }
     }
 }
@@ -250,23 +228,29 @@ void qSlicerAirwayInspectorModuleWidget::DoInteractorCallback(
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::removeInteractorObservers()
 {
-  for (std::map<vtkRenderWindowInteractor*, vtkMRMLSliceNode*>::iterator it = this->interactors.begin();
-       it != this->interactors.end();
-       it++)
+  for (size_t i=0; i<this->interactors.size(); i++)
     {
-     it->first->RemoveObserver(this->interactorCallBackCommand);
+    if (this->interactors[i].Interactor)
+      {
+      this->interactors[i].Interactor->RemoveObserver(this->interactorCallBackCommand);
+      }
     }
+  this->interactors.clear();
 }
 
 //----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::addAndObserveInteractor(vtkRenderWindowInteractor* newInteractor,
                                          vtkMRMLSliceNode* snode)
 {
-  if (newInteractor)
+  if (!newInteractor)
     {
-    newInteractor->AddObserver(vtkCommand::KeyReleaseEvent, this->interactorCallBackCommand);
+    return;
     }
-  this->interactors[newInteractor] = snode;
+  newInteractor->AddObserver(vtkCommand::KeyReleaseEvent, this->interactorCallBackCommand);
+  SliceInteractor sliceInteractor;
+  sliceInteractor.Interactor = newInteractor;
+  sliceInteractor.SliceNode = snode;
+  this->interactors.push_back(sliceInteractor);
 }
 
 //---------------------------------------------------------------------------
@@ -290,14 +274,23 @@ void qSlicerAirwayInspectorModuleWidget::onInteractorEvent(vtkRenderWindowIntera
     double x = interactor->GetEventPosition()[0];
     double y = interactor->GetEventPosition()[1];
 
-    interactor->GetRenderWindow();
     double windowWidth = interactor->GetRenderWindow()->GetSize()[0];
     double windowHeight = interactor->GetRenderWindow()->GetSize()[1];
 
     if (x < windowWidth && y < windowHeight)
       {
-      // it's a 3D displayable manager and the click could have been on a node
-      vtkMRMLSliceNode* snode = this->interactors[interactor];
+      vtkMRMLSliceNode* snode = 0;
+      for (size_t i=0; i<this->interactors.size(); i++)
+        {
+        if (this->interactors[i].Interactor == interactor)
+          {
+          snode = this->interactors[i].SliceNode;
+          }
+        }
+      if (!snode)
+        {
+        return;
+        }
       vtkMatrix4x4 *xyToRAS = snode->GetXYToRAS();
       double xyz[4];
       xyz[0] = x;
@@ -310,19 +303,19 @@ void qSlicerAirwayInspectorModuleWidget::onInteractorEvent(vtkRenderWindowIntera
       y = xyzRAS[1];
       double z = snode->GetSliceOffset();
 
-      //xyToRAS->Print(std::cout);
-      //std::cout << "Event xyz =" << xyz[0] << "," << xyz[1] << "," << xyz[2] << std::endl;
-      //std::cout << "RAS xyz =" << x << "," << y << "," << z << std::endl;
-
       vtkMRMLAirwayNode *airwayNode =
         logic->AddAirwayNode(d->InputVolumeComboBox->currentNode()->GetID(), x,y,z);
+
+      if (!airwayNode)
+        {
+        return;
+        }
 
       this->updateMRMLFromWidget(airwayNode);
 
       logic->CreateAirwaySlice(airwayNode);
 
       d->AirwayComboBox->setCurrentNode(airwayNode);
-      //this->updateViewer(airwayNode);
 
       if (d->DetectAutomaticallyCheckBox->isChecked())
         {
@@ -422,7 +415,7 @@ void qSlicerAirwayInspectorModuleWidget::updateAirwaySlice()
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerAirwayInspectorModuleWidget::onDrawCahnged(bool)
+void qSlicerAirwayInspectorModuleWidget::onDrawChanged(bool)
 {
   Q_D(qSlicerAirwayInspectorModuleWidget);
 
@@ -507,27 +500,59 @@ void qSlicerAirwayInspectorModuleWidget::updateMRMLFromWidget(vtkMRMLAirwayNode*
 }
 
 //-----------------------------------------------------------------------------
+void qSlicerAirwayInspectorModuleWidget::showWarning(const QString& message)
+{
+  qWarning() << Q_FUNC_INFO << ":" << message;
+  // Nobody can close the message in a test
+  if (!qSlicerApplication::testAttribute(qSlicerCoreApplication::AA_EnableTesting))
+    {
+    QMessageBox::warning(this, tr("Airway Inspector"), message);
+    }
+}
+
+//-----------------------------------------------------------------------------
+bool qSlicerAirwayInspectorModuleWidget::analyzeAirway(vtkMRMLAirwayNode* airwayNode)
+{
+  Q_D(qSlicerAirwayInspectorModuleWidget);
+
+  vtkSlicerAirwayInspectorModuleLogic *airwayLogic = vtkSlicerAirwayInspectorModuleLogic::SafeDownCast(this->logic());
+  if (!airwayLogic || !airwayNode)
+    {
+    return false;
+    }
+
+  // The slice of the airway is not saved in the scene
+  if (!airwayNode->GetAirwayImage())
+    {
+    airwayLogic->CreateAirwaySlice(airwayNode);
+    }
+
+  if (d->ComputeAllMethodsCheckBox->isChecked())
+    {
+    for (int method=0; method < 4; method++)
+      {
+      airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, method);
+      }
+    }
+  return airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, airwayNode->GetMethod());
+}
+
+//-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::analyzeSelected()
 {
   Q_D(qSlicerAirwayInspectorModuleWidget);
 
   vtkMRMLAirwayNode* airwayNode = vtkMRMLAirwayNode::SafeDownCast(
     d->AirwayComboBox->currentNode());
-
-  vtkSlicerAirwayInspectorModuleLogic *airwayLogic = vtkSlicerAirwayInspectorModuleLogic::SafeDownCast(this->logic());
-  if (airwayLogic)
+  if (!airwayNode)
     {
-    this->updateMRMLFromWidget(airwayNode);
-
-    if (d->ComputeAllMethodsCheckBox->isChecked())
-      {
-      for (int method=0; method < 4; method++)
-        {
-        airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, method);
-        }
-      }
-    airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, airwayNode->GetMethod());
+    this->showWarning(tr("Select an airway, or press the 'a' key on an airway in a slice view to create one."));
+    return;
     }
+
+  this->updateMRMLFromWidget(airwayNode);
+
+  bool analyzed = this->analyzeAirway(airwayNode);
 
   this->updateReport(airwayNode);
 
@@ -537,36 +562,41 @@ void qSlicerAirwayInspectorModuleWidget::analyzeSelected()
   {
     this->saveAirwayImage(airwayNode);
   }
+
+  if (!analyzed)
+    {
+    this->showWarning(tr("The method '%1' could not measure the airway '%2'. See the error log for the details.")
+      .arg(d->MethodComboBox->currentText()).arg(airwayNode->GetName()));
+    }
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::analyzeAll()
 {
   Q_D(qSlicerAirwayInspectorModuleWidget);
-  vtkSlicerAirwayInspectorModuleLogic *airwayLogic = vtkSlicerAirwayInspectorModuleLogic::SafeDownCast(this->logic());
-  if (!airwayLogic || !this->mrmlScene() )
+  if (!this->mrmlScene())
     {
     return;
     }
 
   std::vector<vtkMRMLNode *> nodes;
   this->mrmlScene()->GetNodesByClass("vtkMRMLAirwayNode", nodes);
+  if (nodes.empty())
+    {
+    this->showWarning(tr("There are no airways. Press the 'a' key on an airway in a slice view to create one."));
+    return;
+    }
 
+  QStringList failed;
   for (size_t i=0; i<nodes.size(); i++)
     {
     vtkMRMLAirwayNode* airwayNode = vtkMRMLAirwayNode::SafeDownCast(nodes[i]);
 
     this->updateMRMLFromWidget(airwayNode);
-
-    if (d->ComputeAllMethodsCheckBox->isChecked())
+    if (!this->analyzeAirway(airwayNode))
       {
-      for (int method=0; method < 4; method++)
-        {
-        airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, method);
-        }
+      failed << airwayNode->GetName();
       }
-
-    airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, airwayNode->GetMethod());
 
     if (d->WriteAirwaysCheckBox->isChecked())
       {
@@ -577,11 +607,15 @@ void qSlicerAirwayInspectorModuleWidget::analyzeAll()
   vtkMRMLAirwayNode* airwayNode = vtkMRMLAirwayNode::SafeDownCast(
     d->AirwayComboBox->currentNode());
 
-  airwayLogic->ComputeAirwayWall(airwayNode->GetAirwayImage(), airwayNode, airwayNode->GetMethod());
-
   this->updateReport(airwayNode);
 
   this->updateViewer(airwayNode);
+
+  if (!failed.isEmpty())
+    {
+    this->showWarning(tr("The method '%1' could not measure these airways: %2. See the error log for the details.")
+      .arg(d->MethodComboBox->currentText()).arg(failed.join(", ")));
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -664,12 +698,7 @@ void qSlicerAirwayInspectorModuleWidget::updateViewer(vtkMRMLAirwayNode* airwayN
 
   if (!logic || !airwayNode || !airwayNode->GetAirwayImage())
     {
-//    this->Renderer->Render();
-#if (VTK_MAJOR_VERSION >= 9) 
     d->qvtkWidget->renderWindow()->Render();
-#else
-    d->qvtkWidget->GetRenderWindow()->Render();
-#endif
     return;
     }
 
@@ -699,19 +728,16 @@ void qSlicerAirwayInspectorModuleWidget::updateViewer(vtkMRMLAirwayNode* airwayN
 
   imageMapper->SetInputData(flip->GetOutput());
 
-  // DEBUG:
-  //this->saveAirwayImage(airwayNode, "C:\\tmp\\flip.png", flip->GetOutput());
-
   // get windowlevel from the input volume
   double colorWindow = 256;
   double colorLevel = 128;
   vtkMRMLVolumeNode *vnode = vtkMRMLVolumeNode::SafeDownCast(
-    this->mrmlScene()->GetNodeByID(airwayNode->GetVolumeNodeID()));
-  if (vnode)
+    airwayNode->GetNodeReference(airwayNode->GetVolumeNodeReferenceRole()));
+  if (vnode && vnode->GetImageData())
     {
     double *range = vnode->GetImageData()->GetScalarRange();
     vtkMRMLScalarVolumeDisplayNode *dnode = vtkMRMLScalarVolumeDisplayNode::SafeDownCast(vnode->GetDisplayNode());
-    if (dnode)
+    if (dnode && range[1] > range[0])
       {
       colorWindow = dnode->GetWindow();
       colorLevel = dnode->GetLevel();
@@ -726,76 +752,52 @@ void qSlicerAirwayInspectorModuleWidget::updateViewer(vtkMRMLAirwayNode* airwayN
   vtkSmartPointer<vtkActor2D> imageActor = vtkSmartPointer<vtkActor2D>::New();
   imageActor->SetMapper(imageMapper);
 
-  //this-Renderer->AddViewProp(imageActor);
-  this->Renderer->AddActor2D(imageActor);
+  this->Renderer->AddViewProp(imageActor);
 
   // add ellipse polydata
   if (d->ShowPolylineCheckBox->isChecked())
     {
     int *ext = viewImage->GetExtent();
-    if (airwayNode->GetEllipseInside(airwayNode->GetMethod()) && airwayNode->GetEllipseInside(airwayNode->GetMethod())->GetInput())
+    vtkEllipseFitting *ellipseInside = airwayNode->GetEllipseInside(airwayNode->GetMethod());
+    if (ellipseInside)
       {
-      vtkPolyData *poly = vtkPolyData::SafeDownCast(airwayNode->GetEllipseInside(airwayNode->GetMethod())->GetInput());
-      vtkPolyData *polyFlipped = vtkPolyData::New();
-      polyFlipped->DeepCopy(poly);
-      this->flipPolyData(polyFlipped, (ext[3]-ext[2]));
-
-      vtkSmartPointer<vtkPolyDataMapper2D> polyMapper = vtkSmartPointer<vtkPolyDataMapper2D>::New();
-      vtkSmartPointer<vtkActor2D> polyActor = vtkSmartPointer<vtkActor2D>::New();
-      polyMapper->SetInputData(polyFlipped);
-      polyActor->SetMapper(polyMapper);
-      polyActor->GetProperty()->SetColor(1, 0.5, 0.05);
-      this->Renderer->AddActor2D(polyActor);
+      this->addContour(vtkPolyData::SafeDownCast(ellipseInside->GetInput()), ext[3]-ext[2], 1, 0.5, 0.05);
       }
 
-    if (airwayNode->GetEllipseOutside(airwayNode->GetMethod()) && airwayNode->GetEllipseOutside(airwayNode->GetMethod())->GetInput())
+    vtkEllipseFitting *ellipseOutside = airwayNode->GetEllipseOutside(airwayNode->GetMethod());
+    if (ellipseOutside)
       {
-      vtkPolyData *poly = vtkPolyData::SafeDownCast(airwayNode->GetEllipseOutside(airwayNode->GetMethod())->GetInput());
-      vtkPolyData *polyFlipped = vtkPolyData::New();
-      polyFlipped->DeepCopy(poly);
-      this->flipPolyData(polyFlipped, (ext[3]-ext[2]));
-
-      vtkSmartPointer<vtkPolyDataMapper2D> polyMapper = vtkSmartPointer<vtkPolyDataMapper2D>::New();
-      vtkSmartPointer<vtkActor2D> polyActor = vtkSmartPointer<vtkActor2D>::New();
-      polyMapper->SetInputData(polyFlipped);
-      polyActor->SetMapper(polyMapper);
-      polyActor->GetProperty()->SetColor(0.99, 0.99, 0.05);
-      this->Renderer->AddActor2D(polyActor);
+      this->addContour(vtkPolyData::SafeDownCast(ellipseOutside->GetInput()), ext[3]-ext[2], 0.99, 0.99, 0.05);
       }
     }
 
-//  this->Renderer->Render();
-#if (VTK_MAJOR_VERSION >= 9) 
   d->qvtkWidget->renderWindow()->Render();
-#else
-  d->qvtkWidget->GetRenderWindow()->Render();
-#endif
 
   flip->Delete();
   colorImage->Delete();
   viewImage->Delete();
-
-    /***
- QPixmap imagePixmap;
- if (image)
-    {
-    QImage qImage;
-    qMRMLUtils::vtkImageDataToQImage(image, qImage);
-    imagePixmap = imagePixmap.fromImage(qImage);
-    imagePixmap = imagePixmap.scaled(d->ImageLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation);
-
-    // draw poliline
-    QPainter painter;
-    painter.begin(&imagePixmap);
-    //painter.drawPolyline(points,count);
-    painter.end();
-
-    d->ImageLabel->setPixmap(imagePixmap);
-    d->ImageLabel->show();
-    }
-    ***/
 }
 
+//-----------------------------------------------------------------------------
+void qSlicerAirwayInspectorModuleWidget::addContour(vtkPolyData *contour, double shift, double r, double g, double b)
+{
+  if (!contour)
+    {
+    return;
+    }
+  vtkNew<vtkPolyData> polyFlipped;
+  polyFlipped->DeepCopy(contour);
+  this->flipPolyData(polyFlipped, shift);
+
+  vtkNew<vtkPolyDataMapper2D> polyMapper;
+  polyMapper->SetInputData(polyFlipped);
+  vtkNew<vtkActor2D> polyActor;
+  polyActor->SetMapper(polyMapper);
+  polyActor->GetProperty()->SetColor(r, g, b);
+  this->Renderer->AddViewProp(polyActor);
+}
+
+//-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::flipPolyData(vtkPolyData *poly, double shift)
 {
   vtkIdType numPts = poly->GetNumberOfPoints();
@@ -825,9 +827,7 @@ void qSlicerAirwayInspectorModuleWidget::createColorImage(vtkImageData *image,
   lut->SetSaturationRange(0,0);
   lut->SetHueRange(0,0);
   lut->SetValueRange(0,1);
-  //lut->SetTableRange(-150,1500);
   lut->SetTableRange(range[0], range[1]);
-  //lut->SetTableRange(-1000, -500);
   lut->Build();
   rgbFilter->SetLookupTable(lut);
 
@@ -843,54 +843,38 @@ void qSlicerAirwayInspectorModuleWidget::createColorImage(vtkImageData *image,
   rgbFilter->Delete();
 }
 
-void qSlicerAirwayInspectorModuleWidget::saveAirwayImage(vtkMRMLAirwayNode* airwayNode, char *name, vtkImageData *img)
+void qSlicerAirwayInspectorModuleWidget::saveAirwayImage(vtkMRMLAirwayNode* airwayNode)
 {
   Q_D(qSlicerAirwayInspectorModuleWidget);
   if (airwayNode == 0 || airwayNode->GetAirwayImage() == 0 ||
-      d->OutputDirectoryButton->directory().toStdString().empty())
+      d->OutputDirectoryButton->directory().isEmpty())
     {
     return;
     }
 
-  char fileName[10*256];
-  vtkPNGWriter *writer = vtkPNGWriter::New();
-  if (name)
-  {
-  sprintf(fileName,"%s", name);
-  }
-  else
-   {
-   sprintf(fileName,"%s/%s_%s.png", d->OutputDirectoryButton->directory().toStdString().c_str(),
-                                    d->FilePrefixLineEdit->text().toStdString().c_str(), airwayNode->GetName());
-   }
+  QString fileName = QString("%1/%2_%3.png").arg(d->OutputDirectoryButton->directory(),
+    d->FilePrefixLineEdit->text(), QString::fromUtf8(airwayNode->GetName()));
 
-  if (img == 0)
-  {
-  img = airwayNode->GetAirwayImage();
-  }
+  vtkNew<vtkImageData> colorImage;
+  this->createColorImage(airwayNode->GetAirwayImage(), colorImage);
 
-  vtkImageData *colorImage = vtkImageData::New();
-
-  this->createColorImage(img, colorImage);
-
-  vtkImageFlip *flip = vtkImageFlip::New();
+  vtkNew<vtkImageFlip> flip;
   flip->SetInputData(colorImage);
   flip->SetFilteredAxis(1);
-  flip->Update();
 
-  vtkImageCast *imgCast = vtkImageCast::New();
-  imgCast->SetInputData(flip->GetOutput());
+  vtkNew<vtkImageCast> imgCast;
+  imgCast->SetInputConnection(flip->GetOutputPort());
   imgCast->SetOutputScalarTypeToUnsignedChar();
-  writer->SetInputData(imgCast->GetOutput());
-  writer->SetFileName(fileName);
 
-  imgCast->Update();
+  vtkNew<vtkPNGWriter> writer;
+  writer->SetInputConnection(imgCast->GetOutputPort());
+  writer->SetFileName(fileName.toUtf8().constData());
   writer->Write();
-
-  colorImage->Delete();
-  imgCast->Delete();
-  writer->Delete();
- }
+  if (writer->GetErrorCode() != 0)
+    {
+    this->showWarning(tr("The image of the airway could not be written: %1").arg(fileName));
+    }
+}
 
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::writeCSV()
@@ -905,7 +889,7 @@ void qSlicerAirwayInspectorModuleWidget::writeCSV()
   std::ofstream ofs(path.toStdString().c_str());
   if (ofs.fail())
     {
-    std::cerr << "Output file doesn't exist: " <<  path.toStdString() << std::endl;
+    this->showWarning(tr("The CSV file can not be written: '%1'").arg(path));
     return;
     }
 
@@ -927,7 +911,6 @@ void qSlicerAirwayInspectorModuleWidget::writeCSV()
   for (size_t i=0; i<nodes.size(); i++)
     {
     vtkMRMLAirwayNode* node = vtkMRMLAirwayNode::SafeDownCast(nodes[i]);
-    std::map<int, vtkDoubleArray*>::iterator it;
     for (int method=0; method < 4; method++)
       {
       if (node->GetMean(method))
@@ -936,7 +919,8 @@ void qSlicerAirwayInspectorModuleWidget::writeCSV()
         int numVals = node->GetMean(method)->GetNumberOfComponents();
         if (numVals != this->valuesLabels.size())
           {
-          std::cerr << "Incorrect number of computed components. Table is misformed\n";
+          this->showWarning(tr("The CSV file is not complete: the number of results of the airway '%1' is not the expected one")
+            .arg(node->GetName()));
           return;
           }
         for (int n=0; n<numVals; n++)
@@ -951,7 +935,10 @@ void qSlicerAirwayInspectorModuleWidget::writeCSV()
         }
       }
     }
-  ofs.flush();
   ofs.close();
+  if (ofs.fail())
+    {
+    this->showWarning(tr("The CSV file could not be written completely: '%1'").arg(path));
+    }
 }
 

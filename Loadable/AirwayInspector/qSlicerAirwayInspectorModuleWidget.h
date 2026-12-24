@@ -40,7 +40,7 @@ class vtkMRMLAirwayNode;
 class vtkMRMLScalarVolumeDisplayNode;
 class vtkPolyData;
 
-#include <map>
+#include <vector>
 
 /// \ingroup Slicer_QtModules_AirwayInspector
 class Q_SLICER_QTMODULES_AIRWAYINSPECTOR_EXPORT qSlicerAirwayInspectorModuleWidget :
@@ -62,8 +62,6 @@ public:
 
 public slots:
   virtual void setMRMLScene(vtkMRMLScene *newScene);
-  //void onNodeAddedEvent(vtkObject* scene, vtkObject* node);
-  //void onNodeRemovedEvent(vtkObject* scene, vtkObject* node);
   void onLayoutChanged(int);
 
 protected:
@@ -75,7 +73,13 @@ protected:
   void updateReport(vtkMRMLAirwayNode* airwayNode);
   void updateViewer(vtkMRMLAirwayNode* airwayNode);
   void createColorImage(vtkImageData *image, vtkImageData *colorImage);
-  void saveAirwayImage(vtkMRMLAirwayNode* airwayNode, char *filename = 0, vtkImageData *img = 0);
+  void saveAirwayImage(vtkMRMLAirwayNode* airwayNode);
+  /// Measure the wall with the method of the node, or with all of them.
+  /// Return false if the method of the node has no results.
+  bool analyzeAirway(vtkMRMLAirwayNode* airwayNode);
+  /// Draw a contour of the wall on the image of the airway
+  void addContour(vtkPolyData *contour, double shift, double r, double g, double b);
+  void showWarning(const QString& message);
   void updateWidgetFromMRML(vtkMRMLAirwayNode* airwayNode);
   void updateMRMLFromWidget(vtkMRMLAirwayNode* airwayNode);
   void updateAirwaySlice();
@@ -89,14 +93,19 @@ protected slots:
   void writeCSV();
   void onThresholdChanged(double);
   void onToggled(bool);
-  void onDrawCahnged(bool);
+  void onDrawChanged(bool);
   void onMethodChanged(int);
   void onWindowLevelChanged();
 
 protected:
   QScopedPointer<qSlicerAirwayInspectorModuleWidgetPrivate> d_ptr;
 
-  std::map<vtkRenderWindowInteractor*, vtkMRMLSliceNode*>   interactors;
+  struct SliceInteractor
+  {
+    vtkWeakPointer<vtkRenderWindowInteractor> Interactor;
+    vtkWeakPointer<vtkMRMLSliceNode> SliceNode;
+  };
+  std::vector<SliceInteractor>              interactors;
   vtkSmartPointer<vtkCallbackCommand>       interactorCallBackCommand;
   vtkSmartPointer<vtkRenderer> Renderer;
   vtkWeakPointer<vtkMRMLScalarVolumeDisplayNode> VolumeDisplayNode;
