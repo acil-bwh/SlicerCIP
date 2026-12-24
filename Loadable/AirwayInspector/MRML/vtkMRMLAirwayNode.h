@@ -32,6 +32,9 @@
 #include <vtkSmartPointer.h>
 #include <vtkDoubleArray.h>
 
+// STD includes
+#include <map>
+
 class  VTK_SLICER_AIRWAYINSPECTOR_MODULE_MRML_EXPORT vtkMRMLAirwayNode : public vtkMRMLNode
 {
 public:
@@ -54,25 +57,19 @@ public:
   /// Write this node's information to a MRML file in XML format.
   virtual void WriteXML(ostream& of, int indent) override;
 
-  /// Write this node's information to a vector of strings for passing to a CLI,
-  /// precede each datum with the prefix if not an empty string
-  /// coordinateSystemFlag = 0 for RAS, 1 for LPS
-  /// multipleFlag = 1 for the whole list, 1 for the first selected markup
-  virtual void WriteCLI(std::vector<std::string>& commandLine,
-                        std::string prefix, int coordinateSystem = 0,
-                        int multipleFlag = 1);
-
-  /// Copy the node's attributes to this object
-  virtual void Copy(vtkMRMLNode *node) override;
+  /// Copy the parameters of the node to this object.
+  /// The image and the results of the analysis are not copied.
+  vtkMRMLCopyContentMacro(vtkMRMLAirwayNode);
 
   ///
   /// Get node XML tag name (like Volume, Model)
   virtual const char* GetNodeTagName() override {return "Airway";};
 
   /// Description:
-  /// String ID of the volume MRML node
-  vtkSetStringMacro(VolumeNodeID);
-  vtkGetStringMacro(VolumeNodeID);
+  /// ID of the volume MRML node, stored as a node reference
+  static const char* GetVolumeNodeReferenceRole() {return "inputVolume";};
+  void SetVolumeNodeID(const char* volumeNodeID);
+  const char* GetVolumeNodeID();
 
   ///
   /// Get/Set for user picked point
@@ -96,6 +93,7 @@ public:
   vtkGetVectorMacro(ZAxis,double,3);
 
   /// Get/Set Threshold
+  // KNOWN ISSUE (see Docs/KnownIssues.md): the decimals of the threshold are dropped
   vtkSetMacro(Threshold, int);
   vtkGetMacro(Threshold, int);
 
@@ -185,6 +183,8 @@ public:
   vtkGetObjectMacro(OuterContour, vtkPolyData);
   vtkSetObjectMacro(OuterContour, vtkPolyData);
 
+  /// Results of each method, NULL if the method has no result for this airway.
+  /// Use NULL to remove a result.
   vtkDoubleArray* GetMean(int methodName);
   vtkDoubleArray* GetStd(int methodName);
   vtkDoubleArray* GetMin(int methodName);
@@ -201,6 +201,9 @@ public:
   vtkEllipseFitting* GetEllipseOutside(int methodName);
   void SetEllipseOutside(int methodName,vtkEllipseFitting* value);
   void SetEllipseInside(int methodName,vtkEllipseFitting* value);
+
+  /// Remove all the results of a method
+  void RemoveResults(int methodName);
 
   enum AxisMode { HESSIAN, POLYDATA, VECTOR};
   enum ReconstructionMode {SMOOTH, SHARP};
@@ -220,7 +223,6 @@ private:
   double YAxis[3];
   double ZAxis[3];
   double Threshold;
-  char *VolumeNodeID;
 
   double Resolution;
   int    Reformat;
@@ -238,14 +240,14 @@ private:
   vtkImageData *AirwayImage;
   vtkPolyData  *InnerContour;
   vtkPolyData  *OuterContour;
-  std::map<int, vtkDoubleArray*> Mean;
-  std::map<int, vtkDoubleArray*> Std;
-  std::map<int, vtkDoubleArray*> Min;
-  std::map<int, vtkDoubleArray*> Max;
+  std::map<int, vtkSmartPointer<vtkDoubleArray> > Mean;
+  std::map<int, vtkSmartPointer<vtkDoubleArray> > Std;
+  std::map<int, vtkSmartPointer<vtkDoubleArray> > Min;
+  std::map<int, vtkSmartPointer<vtkDoubleArray> > Max;
   vtkDoubleArray *Ellipse;
 
-  std::map<int, vtkEllipseFitting*> EllipseInside;
-  std::map<int, vtkEllipseFitting*> EllipseOutside;
+  std::map<int, vtkSmartPointer<vtkEllipseFitting> > EllipseInside;
+  std::map<int, vtkSmartPointer<vtkEllipseFitting> > EllipseOutside;
 };
 
 #endif

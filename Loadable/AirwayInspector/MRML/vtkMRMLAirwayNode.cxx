@@ -23,7 +23,6 @@
 #include "vtkMRMLScalarVolumeNode.h"
 
 // VTK includes
-//#include <vtkNew.h>
 #include <vtkObjectFactory.h>
 #include <vtkSmartPointer.h>
 #include <vtkPointData.h>
@@ -33,10 +32,28 @@
 
 // STD includes
 #include <sstream>
-#include <algorithm>
 
 //----------------------------------------------------------------------------
-//vtkCxxSetReferenceStringMacro(vtkMRMLAirwayNode, VolumeNodeID);
+namespace
+{
+template <class T> void SetResult(std::map<int, vtkSmartPointer<T> >& results, int methodName, T* value)
+{
+  if (value)
+    {
+    results[methodName] = value;
+    }
+  else
+    {
+    results.erase(methodName);
+    }
+}
+
+template <class T> T* GetResult(std::map<int, vtkSmartPointer<T> >& results, int methodName)
+{
+  typename std::map<int, vtkSmartPointer<T> >::iterator it = results.find(methodName);
+  return (it == results.end()) ? 0 : it->second.GetPointer();
+}
+}
 
 vtkMRMLNodeNewMacro(vtkMRMLAirwayNode);
 
@@ -52,8 +69,12 @@ vtkMRMLAirwayNode::vtkMRMLAirwayNode()
   XAxis[0] = 0;
   XAxis[1] = 0;
   XAxis[2] = 0;
-  Threshold = -850;
-  VolumeNodeID = 0;
+  YAxis[0] = 0;
+  YAxis[1] = 0;
+  YAxis[2] = 0;
+  ZAxis[0] = 0;
+  ZAxis[1] = 0;
+  ZAxis[2] = 0;
 
   this->Ellipse = vtkDoubleArray::New();
 
@@ -82,39 +103,10 @@ vtkMRMLAirwayNode::vtkMRMLAirwayNode()
 //----------------------------------------------------------------------------
 vtkMRMLAirwayNode::~vtkMRMLAirwayNode()
 {
-  if (this->VolumeNodeID)
-    {
-    delete [] this->VolumeNodeID;
-    this->VolumeNodeID = NULL;
-    }
-  std::map<int, vtkDoubleArray*>::iterator it;
-  for (it=this->Mean.begin(); it != this->Mean.end(); it++)
-    {
-    it->second->Delete();
-    }
-  for (it=this->Std.begin(); it != this->Std.end(); it++)
-    {
-    it->second->Delete();
-    }
-  for (it=this->Min.begin(); it != this->Min.end(); it++)
-    {
-    it->second->Delete();
-    }
-  for (it=this->Max.begin(); it != this->Max.end(); it++)
-    {
-    it->second->Delete();
-    }
-
-  std::map<int, vtkEllipseFitting*>::iterator it1;
-  for (it1=this->EllipseInside.begin(); it1 != this->EllipseInside.end(); it1++)
-    {
-    it1->second->Delete();
-    }
-  for (it1=this->EllipseOutside.begin(); it1 != this->EllipseOutside.end(); it1++)
-    {
-    it1->second->Delete();
-    }
-
+  this->SetAirwayImagePrefix(NULL);
+  this->SetAirwayImage(NULL);
+  this->SetInnerContour(NULL);
+  this->SetOuterContour(NULL);
   this->Ellipse->Delete();
 }
 
@@ -123,231 +115,83 @@ void vtkMRMLAirwayNode::WriteXML(ostream& of, int nIndent)
 {
   Superclass::WriteXML(of,nIndent);
 
-  vtkIndent indent(nIndent);
-
-  of << indent << " volumeNodeID=\"" << this->VolumeNodeID << "\"";
-  of << indent << " threshold=\"" << this->Threshold << "\"";
-  of << indent << " xyz=\"" << this->XYZ[0] << " "
-                            << this->XYZ[1] << " "
-                            << this->XYZ[2] << "\"";
-  of << indent << " centerxyz=\"" << this->CenterXYZ[0] << " "
-                            << this->CenterXYZ[1] << " "
-                            << this->CenterXYZ[2] << "\"";
-  of << indent << " xaxis=\"" << this->XAxis[0] << " "
-                            << this->XAxis[1] << " "
-                            << this->XAxis[2] << "\"";
-
-  of << indent << " yaxis=\"" << this->YAxis[0] << " "
-                            << this->YAxis[1] << " "
-                            << this->ZAxis[2] << "\"";
-
-  of << indent << " zaxis=\"" << this->ZAxis[0] << " "
-                            << this->ZAxis[1] << " "
-                            << this->ZAxis[2] << "\"";
-
-  of << indent << " method=\"" << this->Method << "\"";
-  of << indent << " axisMode=\"" << this->AxisMode << "\"";
-  of << indent << " reformat=\"" << this->Reformat << "\"";
-  of << indent << " computeCenter=\"" << this->ComputeCenter << "\"";
-  of << indent << " refineCenter=\"" << this->RefineCenter << "\"";
-  of << indent << " airBaselineIntensity=\"" << this->AirBaselineIntensity << "\"";
-  of << indent << " segmentPercentage=\"" << this->SegmentPercentage << "\"";
-  of << indent << " resolution=\"" << this->Resolution << "\"";
-  of << indent << " reconstruction=\"" << this->Reconstruction << "\"";
-  if (this->AirwayImagePrefix)
-    {
-    of << indent << " airwayImagePrefix=\"" << this->AirwayImagePrefix << "\"";
-    }
-  of << indent << " saveAirwayImage=\"" << this->SaveAirwayImage << "\"";
+  vtkMRMLWriteXMLBeginMacro(of);
+  vtkMRMLWriteXMLFloatMacro(threshold, Threshold);
+  vtkMRMLWriteXMLVectorMacro(xyz, XYZ, double, 3);
+  vtkMRMLWriteXMLVectorMacro(centerxyz, CenterXYZ, double, 3);
+  vtkMRMLWriteXMLVectorMacro(xaxis, XAxis, double, 3);
+  vtkMRMLWriteXMLVectorMacro(yaxis, YAxis, double, 3);
+  vtkMRMLWriteXMLVectorMacro(zaxis, ZAxis, double, 3);
+  vtkMRMLWriteXMLIntMacro(method, Method);
+  vtkMRMLWriteXMLIntMacro(axisMode, AxisMode);
+  vtkMRMLWriteXMLIntMacro(reformat, Reformat);
+  vtkMRMLWriteXMLIntMacro(computeCenter, ComputeCenter);
+  vtkMRMLWriteXMLIntMacro(refineCenter, RefineCenter);
+  vtkMRMLWriteXMLFloatMacro(airBaselineIntensity, AirBaselineIntensity);
+  vtkMRMLWriteXMLFloatMacro(segmentPercentage, SegmentPercentage);
+  vtkMRMLWriteXMLFloatMacro(resolution, Resolution);
+  vtkMRMLWriteXMLIntMacro(reconstruction, Reconstruction);
+  vtkMRMLWriteXMLStringMacro(airwayImagePrefix, AirwayImagePrefix);
+  vtkMRMLWriteXMLIntMacro(saveAirwayImage, SaveAirwayImage);
+  vtkMRMLWriteXMLEndMacro();
 }
 
 //----------------------------------------------------------------------------
 void vtkMRMLAirwayNode::ReadXMLAttributes(const char** atts)
 {
-  int disabledModify = this->StartModify();
+  MRMLNodeModifyBlocker blocker(this);
 
   Superclass::ReadXMLAttributes(atts);
-  const char* attName;
-  const char* attValue;
 
-  while (*atts != NULL)
-    {
-    attName = *(atts++);
-    attValue = *(atts++);
-
-    if (!strcmp(attName, "xyz"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> XYZ[0];
-      ss >> XYZ[1];
-      ss >> XYZ[2];
-      }
-    if (!strcmp(attName, "centerxyz"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> CenterXYZ[0];
-      ss >> CenterXYZ[1];
-      ss >> CenterXYZ[2];
-      }
-    else if (!strcmp(attName, "xaxis"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> XAxis[0];
-      ss >> XAxis[1];
-      ss >> XAxis[2];
-      }
-    else if (!strcmp(attName, "yaxis"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> YAxis[0];
-      ss >> YAxis[1];
-      ss >> YAxis[2];
-      }
-    else if (!strcmp(attName, "zaxis"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> ZAxis[0];
-      ss >> ZAxis[1];
-      ss >> ZAxis[2];
-      }
-    else if (!strcmp(attName, "threshold"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> Threshold;
-      }
-    else if (!strcmp(attName, "min"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      //ss >> Min;
-      }
-    else if (!strcmp(attName, "max"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      //ss >> Max;
-      }
-    else if (!strcmp(attName, "mean"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      //ss >> Mean;
-      }
-    else if (!strcmp(attName, "std"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      //ss >> Std;
-      }
-    else if (!strcmp(attName, "volumeNodeID"))
-      {
-      this->SetVolumeNodeID(attValue);
-      }
-    else if (!strcmp(attName, "method"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> Method;
-      }
-    else if (!strcmp(attName, "axisMode"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> AxisMode;
-      }
-    else if (!strcmp(attName, "reformat"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> Reformat;
-      }
-    else if (!strcmp(attName, "computeCenter"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> ComputeCenter;
-      }
-    else if (!strcmp(attName, "refineCenter"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> RefineCenter;
-      }
-    else if (!strcmp(attName, "airBaselineIntensity"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> AirBaselineIntensity;
-      }
-    else if (!strcmp(attName, "segmentPercentage"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> SegmentPercentage;
-      }
-    else if (!strcmp(attName, "resolution"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> Resolution;
-      }
-    else if (!strcmp(attName, "reconstruction"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> Reconstruction;
-      }
-    else if (!strcmp(attName, "airwayImagePrefix"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> AirwayImagePrefix;
-      }
-    else if (!strcmp(attName, "saveAirwayImage"))
-      {
-      std::stringstream ss;
-      ss << attValue;
-      ss >> SaveAirwayImage ;
-      }
-    }
-  this->EndModify(disabledModify);
+  vtkMRMLReadXMLBeginMacro(atts);
+  vtkMRMLReadXMLFloatMacro(threshold, Threshold);
+  vtkMRMLReadXMLVectorMacro(xyz, XYZ, double, 3);
+  vtkMRMLReadXMLVectorMacro(centerxyz, CenterXYZ, double, 3);
+  vtkMRMLReadXMLVectorMacro(xaxis, XAxis, double, 3);
+  vtkMRMLReadXMLVectorMacro(yaxis, YAxis, double, 3);
+  vtkMRMLReadXMLVectorMacro(zaxis, ZAxis, double, 3);
+  vtkMRMLReadXMLIntMacro(method, Method);
+  vtkMRMLReadXMLIntMacro(axisMode, AxisMode);
+  vtkMRMLReadXMLIntMacro(reformat, Reformat);
+  vtkMRMLReadXMLIntMacro(computeCenter, ComputeCenter);
+  vtkMRMLReadXMLIntMacro(refineCenter, RefineCenter);
+  vtkMRMLReadXMLFloatMacro(airBaselineIntensity, AirBaselineIntensity);
+  vtkMRMLReadXMLFloatMacro(segmentPercentage, SegmentPercentage);
+  vtkMRMLReadXMLFloatMacro(resolution, Resolution);
+  vtkMRMLReadXMLIntMacro(reconstruction, Reconstruction);
+  vtkMRMLReadXMLStringMacro(airwayImagePrefix, AirwayImagePrefix);
+  vtkMRMLReadXMLIntMacro(saveAirwayImage, SaveAirwayImage);
+  // Scenes of old versions have the ID of the volume in an attribute
+  vtkMRMLReadXMLStringMacro(volumeNodeID, VolumeNodeID);
+  vtkMRMLReadXMLEndMacro();
 }
 
 //----------------------------------------------------------------------------
-void vtkMRMLAirwayNode::Copy(vtkMRMLNode *anode)
+void vtkMRMLAirwayNode::CopyContent(vtkMRMLNode *anode, bool deepCopy/*=true*/)
 {
-  Superclass::Copy(anode);
+  MRMLNodeModifyBlocker blocker(this);
 
-  vtkMRMLAirwayNode *node = (vtkMRMLAirwayNode *) anode;
-  if (!node)
-    {
-    return;
-    }
+  Superclass::CopyContent(anode, deepCopy);
 
-  this->SetVolumeNodeID(node->GetVolumeNodeID());
-  this->SetXYZ(node->GetXYZ());
-  this->SetCenterXYZ(node->GetCenterXYZ());
-  this->SetXAxis(node->GetXAxis());
-  this->SetYAxis(node->GetYAxis());
-  this->SetZAxis(node->GetZAxis());
-  this->SetThreshold(node->GetThreshold());
-  this->SetMethod(node->GetMethod());
-  this->SetAxisMode(node->GetAxisMode());
-  this->SetReformat(node->GetReformat());
-  this->SetComputeCenter(node->GetComputeCenter());
-  this->SetRefineCenter(node->GetRefineCenter());
-  this->SetAirBaselineIntensity(node->GetAirBaselineIntensity());
-  this->SetSegmentPercentage(node->GetSegmentPercentage());
-  this->SetResolution(node->GetResolution());
-  this->SetReconstruction(node->GetReconstruction());
-  this->SetAirwayImagePrefix(node->GetAirwayImagePrefix());
-  this->SetSaveAirwayImage(node->GetSaveAirwayImage());
+  vtkMRMLCopyBeginMacro(anode);
+  vtkMRMLCopyFloatMacro(Threshold);
+  vtkMRMLCopyVectorMacro(XYZ, double, 3);
+  vtkMRMLCopyVectorMacro(CenterXYZ, double, 3);
+  vtkMRMLCopyVectorMacro(XAxis, double, 3);
+  vtkMRMLCopyVectorMacro(YAxis, double, 3);
+  vtkMRMLCopyVectorMacro(ZAxis, double, 3);
+  vtkMRMLCopyIntMacro(Method);
+  vtkMRMLCopyIntMacro(AxisMode);
+  vtkMRMLCopyIntMacro(Reformat);
+  vtkMRMLCopyIntMacro(ComputeCenter);
+  vtkMRMLCopyIntMacro(RefineCenter);
+  vtkMRMLCopyFloatMacro(AirBaselineIntensity);
+  vtkMRMLCopyFloatMacro(SegmentPercentage);
+  vtkMRMLCopyFloatMacro(Resolution);
+  vtkMRMLCopyIntMacro(Reconstruction);
+  vtkMRMLCopyStringMacro(AirwayImagePrefix);
+  vtkMRMLCopyIntMacro(SaveAirwayImage);
+  vtkMRMLCopyEndMacro();
 }
 
 //----------------------------------------------------------------------------
@@ -355,133 +199,109 @@ void vtkMRMLAirwayNode::PrintSelf(ostream& os, vtkIndent indent)
 {
   Superclass::PrintSelf(os,indent);
 
-  os << indent << "VolumeNodeID: " << this->VolumeNodeID << "\n";
-  os << indent << "XYZ: " << this->XYZ << "\n";
-  os << indent << "CenterXYZ: " << this->CenterXYZ << "\n";
-  os << indent << "XAxis: " << this->XAxis << "\n";
-  os << indent << "YAxis: " << this->YAxis << "\n";
-  os << indent << "ZAxis: " << this->ZAxis << "\n";
-  os << indent << "Threshold: " << this->Threshold << "\n";
-  os << indent << "Method: " << this->Method << "\n";
-  os << indent << "AxisMode: " << this->AxisMode << "\n";
-  os << indent << "Reformat: " << this->Reformat << "\n";
-  os << indent << "ComputeCenter: " << this->ComputeCenter << "\n";
-  os << indent << "RefineCenter: " << this->RefineCenter << "\n";
-  os << indent << "AirBaselineIntensity: " << this->AirBaselineIntensity << "\n";
-  os << indent << "SegmentPercentage: " << this->SegmentPercentage << "\n";
-  os << indent << "Resolution: " << this->Resolution << "\n";
-  os << indent << "Reconstruction: " << this->Reconstruction << "\n";
-  os << indent << "AirwayImagePrefix: " << this->AirwayImagePrefix << "\n";
-  os << indent << "SaveAirwayImage: " << this->SaveAirwayImage << "\n";
-  //os << indent << "Min: " << this->Min << "\n";
-  //os << indent << "Max: " << this->Max << "\n";
-  //os << indent << "Mean: " << this->Mean << "\n";
-  //os << indent << "Std: " << this->Std << "\n";
+  vtkMRMLPrintBeginMacro(os, indent);
+  vtkMRMLPrintStringMacro(VolumeNodeID);
+  vtkMRMLPrintFloatMacro(Threshold);
+  vtkMRMLPrintVectorMacro(XYZ, double, 3);
+  vtkMRMLPrintVectorMacro(CenterXYZ, double, 3);
+  vtkMRMLPrintVectorMacro(XAxis, double, 3);
+  vtkMRMLPrintVectorMacro(YAxis, double, 3);
+  vtkMRMLPrintVectorMacro(ZAxis, double, 3);
+  vtkMRMLPrintIntMacro(Method);
+  vtkMRMLPrintIntMacro(AxisMode);
+  vtkMRMLPrintIntMacro(Reformat);
+  vtkMRMLPrintIntMacro(ComputeCenter);
+  vtkMRMLPrintIntMacro(RefineCenter);
+  vtkMRMLPrintFloatMacro(AirBaselineIntensity);
+  vtkMRMLPrintFloatMacro(SegmentPercentage);
+  vtkMRMLPrintFloatMacro(Resolution);
+  vtkMRMLPrintIntMacro(Reconstruction);
+  vtkMRMLPrintStringMacro(AirwayImagePrefix);
+  vtkMRMLPrintIntMacro(SaveAirwayImage);
+  vtkMRMLPrintEndMacro();
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLAirwayNode::SetVolumeNodeID(const char* volumeNodeID)
+{
+  this->SetNodeReferenceID(this->GetVolumeNodeReferenceRole(), volumeNodeID);
+}
+
+//----------------------------------------------------------------------------
+const char* vtkMRMLAirwayNode::GetVolumeNodeID()
+{
+  return this->GetNodeReferenceID(this->GetVolumeNodeReferenceRole());
+}
+
+//----------------------------------------------------------------------------
+void vtkMRMLAirwayNode::RemoveResults(int methodName)
+{
+  this->Mean.erase(methodName);
+  this->Std.erase(methodName);
+  this->Min.erase(methodName);
+  this->Max.erase(methodName);
+  this->EllipseInside.erase(methodName);
+  this->EllipseOutside.erase(methodName);
 }
 
 void vtkMRMLAirwayNode::SetEllipseInside(int methodName, vtkEllipseFitting* value)
 {
-  this->EllipseInside[methodName] = value;
+  SetResult<vtkEllipseFitting>(this->EllipseInside, methodName, value);
 }
 
 void vtkMRMLAirwayNode::SetEllipseOutside(int methodName, vtkEllipseFitting* value)
 {
-  this->EllipseOutside[methodName] = value;
+  SetResult<vtkEllipseFitting>(this->EllipseOutside, methodName, value);
 }
 
 vtkEllipseFitting*
 vtkMRMLAirwayNode::GetEllipseInside(int methodName)
 {
-  std::map<int, vtkEllipseFitting*>::iterator it =
-    this->EllipseInside.find(methodName);
-  return (it == this->EllipseInside.end()) ? 0 : it->second;
+  return GetResult<vtkEllipseFitting>(this->EllipseInside, methodName);
 }
 
 vtkEllipseFitting*
 vtkMRMLAirwayNode::GetEllipseOutside(int methodName)
 {
-  std::map<int, vtkEllipseFitting*>::iterator it =
-    this->EllipseOutside.find(methodName);
-  return (it == this->EllipseOutside.end()) ? 0 : it->second;
+  return GetResult<vtkEllipseFitting>(this->EllipseOutside, methodName);
 }
 
 vtkDoubleArray*
 vtkMRMLAirwayNode::GetMean(int methodName)
 {
-  std::map<int, vtkDoubleArray*>::iterator it =
-    this->Mean.find(methodName);
-  return (it == this->Mean.end()) ? 0 : it->second;
+  return GetResult<vtkDoubleArray>(this->Mean, methodName);
 }
 vtkDoubleArray*
 vtkMRMLAirwayNode::GetStd(int methodName)
 {
-  std::map<int, vtkDoubleArray*>::iterator it =
-    this->Std.find(methodName);
-  return (it == this->Std.end()) ? 0 : it->second;
+  return GetResult<vtkDoubleArray>(this->Std, methodName);
 }
 vtkDoubleArray*
 vtkMRMLAirwayNode::GetMin(int methodName)
 {
-  std::map<int, vtkDoubleArray*>::iterator it =
-    this->Min.find(methodName);
-  return (it == this->Min.end()) ? 0 : it->second;
+  return GetResult<vtkDoubleArray>(this->Min, methodName);
 }
 vtkDoubleArray*
 vtkMRMLAirwayNode::GetMax(int methodName)
 {
-  std::map<int, vtkDoubleArray*>::iterator it =
-    this->Max.find(methodName);
-  return (it == this->Max.end()) ? 0 : it->second;
+  return GetResult<vtkDoubleArray>(this->Max, methodName);
 }
 
 void vtkMRMLAirwayNode::SetMean(int methodName, vtkDoubleArray* values)
 {
-  this->Mean[methodName] = values;
+  SetResult<vtkDoubleArray>(this->Mean, methodName, values);
 }
 
 void vtkMRMLAirwayNode::SetStd(int methodName, vtkDoubleArray* values)
 {
-  this->Std[methodName] = values;
+  SetResult<vtkDoubleArray>(this->Std, methodName, values);
 }
 
 void vtkMRMLAirwayNode::SetMin(int methodName, vtkDoubleArray* values)
 {
-  this->Min[methodName] = values;
+  SetResult<vtkDoubleArray>(this->Min, methodName, values);
 }
 void vtkMRMLAirwayNode::SetMax(int methodName, vtkDoubleArray* values)
 {
-  this->Max[methodName] = values;
-}
-
-//---------------------------------------------------------------------------
-void vtkMRMLAirwayNode::
-WriteCLI(std::vector<std::string>& commandLine, std::string prefix,
-         int coordinateSystem, int multipleFlag)
-{
-/**
-  // check if the coordinate system flag is set to LPS, otherwise assume RAS
-  bool useLPS = false;
-  if (coordinateSystem == 1)
-    {
-    useLPS = true;
-    }
-
-    if (prefix.compare("") != 0)
-      {
-      commandLine.push_back(prefix);
-      }
-      // avoid scientific notation
-      //ss.precision(5);
-      //ss << std::fixed << point[0] << "," <<  point[1] << "," <<  point[2] ;
-      ss << XYZ[0] << "," <<  XYZ[1] << "," <<  XYZ[2];
-      commandLine.push_back(ss.str());
-      }
-    if (multipleFlag == 0)
-      {
-      // only print out one markup, but print out all the points in that markup
-      // (if have a ruler, need to do 2 points)
-      break;
-      }
-    }
-  **/
+  SetResult<vtkDoubleArray>(this->Max, methodName, values);
 }

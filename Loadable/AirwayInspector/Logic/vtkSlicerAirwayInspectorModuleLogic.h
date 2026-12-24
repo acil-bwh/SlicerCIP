@@ -27,7 +27,7 @@ public:
   vtkTypeMacro(vtkSlicerAirwayInspectorModuleLogic,vtkSlicerModuleLogic);
   virtual void PrintSelf(ostream& os, vtkIndent indent) override;
 
-  vtkMRMLAirwayNode* AddAirwayNode(char *volumeNodeID,
+  vtkMRMLAirwayNode* AddAirwayNode(const char *volumeNodeID,
                                    double x, double y, double z);
 
   void ComputeCenter(vtkMRMLAirwayNode* node);
@@ -46,6 +46,8 @@ public:
   vtkGetObjectMacro (WallSolver, vtkComputeAirwayWall);
 
 protected:
+
+  virtual void RegisterNodes() override;
 
   vtkSlicerAirwayInspectorModuleLogic();
   vtkSlicerAirwayInspectorModuleLogic(const vtkSlicerAirwayInspectorModuleLogic&); // Not implemented

@@ -1,8 +1,6 @@
 // Annotation includes
 #include "vtkSlicerAirwayInspectorModuleLogic.h"
 
-#include <vtkPNGWriter.h>
-
 // MRML includes
 #include <vtkMRMLScene.h>
 #include <vtkMRMLAirwayNode.h>
@@ -11,8 +9,8 @@
 
 // VTK includes
 #include <vtkImageData.h>
+#include <vtkNew.h>
 #include <vtkObjectFactory.h>
-#include <vtkVersion.h>
 #include <vtkImageEllipsoidSource.h>
 #include <vtkImageCast.h>
 #include <vtkImageMapToColors.h>
@@ -21,7 +19,6 @@
 #include <vtkMatrix4x4.h>
 #include <vtkImageThreshold.h>
 #include <vtkImageReslice.h>
-#include <vtkImageThreshold.h>
 #include <vtkImageSeedConnectivity.h>
 #include <vtkComputeCentroid.h>
 
@@ -29,14 +26,36 @@
 #include <vtkComputeAirwayWall.h>
 
 // STD includes
-#include <algorithm>
+#include <cmath>
 #include <string>
-#include <iostream>
 #include <sstream>
 
-#ifdef WIN32
-#define round(x) floor((x)+0.5)
-#endif
+//-----------------------------------------------------------------------------
+namespace
+{
+/// Volume of the airway, NULL if it is not in the scene or if it has no voxels
+vtkMRMLScalarVolumeNode* GetInputVolume(vtkMRMLScene* scene, vtkMRMLAirwayNode* node)
+{
+  if (!scene || !node)
+    {
+    return 0;
+    }
+  vtkMRMLScalarVolumeNode *volumeNode = vtkMRMLScalarVolumeNode::SafeDownCast(
+    scene->GetNodeByID(node->GetVolumeNodeID()));
+  if (!volumeNode || !volumeNode->GetImageData() || !volumeNode->GetImageData()->GetScalarPointer())
+    {
+    return 0;
+    }
+  return volumeNode;
+}
+
+std::string GetResultName(int method, const char* statistic)
+{
+  std::stringstream name;
+  name << "airwaymetrics-" << method << "-" << statistic;
+  return name.str();
+}
+}
 
 //-----------------------------------------------------------------------------
 vtkStandardNewMacro(vtkSlicerAirwayInspectorModuleLogic)
@@ -71,11 +90,22 @@ void vtkSlicerAirwayInspectorModuleLogic::PrintSelf(ostream& os, vtkIndent inden
   Superclass::PrintSelf(os, indent);
 }
 
-vtkMRMLAirwayNode* vtkSlicerAirwayInspectorModuleLogic::AddAirwayNode(char *volumeNodeID,
+//-----------------------------------------------------------------------------
+void vtkSlicerAirwayInspectorModuleLogic::RegisterNodes()
+{
+  if (!this->GetMRMLScene())
+    {
+    return;
+    }
+  this->GetMRMLScene()->RegisterNodeClass(vtkNew<vtkMRMLAirwayNode>());
+}
+
+//-----------------------------------------------------------------------------
+vtkMRMLAirwayNode* vtkSlicerAirwayInspectorModuleLogic::AddAirwayNode(const char *volumeNodeID,
                                                                       double x, double y, double z)
 {
   vtkMRMLAirwayNode *airwayNode = 0;
-  if (volumeNodeID)
+  if (volumeNodeID && this->GetMRMLScene())
   {
     airwayNode = vtkMRMLAirwayNode::New();
 
@@ -92,8 +122,7 @@ vtkMRMLAirwayNode* vtkSlicerAirwayInspectorModuleLogic::AddAirwayNode(char *volu
 ////////////////////////////
 vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirwayNode *node)
 {
-  vtkMRMLScalarVolumeNode *volumeNode = vtkMRMLScalarVolumeNode::SafeDownCast(
-    this->GetMRMLScene()->GetNodeByID(node->GetVolumeNodeID()));
+  vtkMRMLScalarVolumeNode *volumeNode = GetInputVolume(this->GetMRMLScene(), node);
   if (volumeNode == 0)
     {
     return 0;
@@ -107,13 +136,10 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
     this->ComputeCenter(node);
     }
 
-  double orig[3];
-  int dim[3];
-  double sp[3], p[3],ijk[3];
-  inputImage->GetOrigin(orig);
-  inputImage->GetSpacing(sp);
-  inputImage->GetDimensions(dim);
+  double p[3],ijk[3];
 
+  // KNOWN ISSUE (see Docs/KnownIssues.md): the image of a volume node has spacing 1, so the
+  // resolution of the slice and all the lengths measured on it are in voxels, not in mm.
   double resolution = node->GetResolution();
   this->Reslicer->SetInPlane(!node->GetReformat());
   this->Reslicer->SetInputData(inputImage);
@@ -126,7 +152,7 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
   // In RAS
   node->GetCenterXYZ(p);
 
-  vtkMatrix4x4 *rasToIJK = vtkMatrix4x4::New();
+  vtkNew<vtkMatrix4x4> rasToIJK;
   volumeNode->GetRASToIJKMatrix(rasToIJK);
   double xyz[4];
   xyz[0] = p[0];
@@ -139,13 +165,6 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
   ijk[1] = tmp[1];
   ijk[2] = tmp[2];
 
-  //this->Reslicer->SetCenter(0.5+(p[0]+orig[0])/sp[0],511-((p[1]+orig[1])/sp[1])+0.5,(p[2]-orig[2])/sp[2]);
-  //ijk[0]=(p[0]-orig[0])/sp[0] ;
-  //ijk[1]= (dim[1]-1) - (p[1]-orig[1])/sp[1];  // j coordinate has to be reflected (vtk origin is lower left and DICOM origing is upper left).
-  //ijk[2]=(p[2]-orig[2])/sp[2];
-
-  //std::cout <<"Center Ijk: "<<ijk[0]<<" "<<ijk[1]<<" "<<ijk[2]<<std::endl;
-
   this->Reslicer->SetCenter(ijk[0],ijk[1],ijk[2]);
 
   this->Reslicer->Update();
@@ -153,7 +172,6 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
   node->SetXAxis(this->Reslicer->GetXAxis());
   node->SetYAxis(this->Reslicer->GetYAxis());
   node->SetZAxis(this->Reslicer->GetZAxis());
-  //node->SetAirwayImage(his->Reslicer->GetOutput());
 
   vtkImageData *image = vtkImageData::New();
   image->DeepCopy(this->Reslicer->GetOutput());
@@ -166,9 +184,8 @@ vtkImageData* vtkSlicerAirwayInspectorModuleLogic::CreateAirwaySlice(vtkMRMLAirw
 ////////////////////////////
 void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceImage, vtkMRMLAirwayNode *node, int method)
 {
-  vtkMRMLScalarVolumeNode *volumeNode = vtkMRMLScalarVolumeNode::SafeDownCast(
-    this->GetMRMLScene()->GetNodeByID(node->GetVolumeNodeID()));
-  if (volumeNode == 0)
+  vtkMRMLScalarVolumeNode *volumeNode = GetInputVolume(this->GetMRMLScene(), node);
+  if (volumeNode == 0 || sliceImage == 0)
     {
     return;
     }
@@ -177,83 +194,47 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
   this->WallSolver->SetDelta(0.5);
   this->WallSolver->SetWallThreshold(node->GetThreshold());
 
-  std::string methodTag;
-
-  if (this->WallSolver->GetMethod() == 0)
-  {
-    methodTag = "FWHM";
-  }
-  else if (this->WallSolver->GetMethod() == 1)
-  {
-    methodTag = "Zero Crossing";
-  }
-  else if (this->WallSolver->GetMethod() == 2)
-  {
-    methodTag = "PC-Single Kernel";
-  }
-  else if (this->WallSolver->GetMethod() == 3)
-  {
-    methodTag = "PC-Multiple Kernels";
-  }
-
+  if (!node->GetEllipseInside(method))
+    {
+    node->SetEllipseInside(method, vtkNew<vtkEllipseFitting>());
+    }
   vtkEllipseFitting* ellipseInside = node->GetEllipseInside(method);
-  if (!ellipseInside)
-    {
-    ellipseInside = vtkEllipseFitting::New();
-    node->SetEllipseInside(method, ellipseInside);
-    }
 
+  if (!node->GetEllipseOutside(method))
+    {
+    node->SetEllipseOutside(method, vtkNew<vtkEllipseFitting>());
+    }
   vtkEllipseFitting* ellipseOutside = node->GetEllipseOutside(method);
-  if (!ellipseOutside)
-    {
-    ellipseOutside = vtkEllipseFitting::New();
-    node->SetEllipseOutside(method, ellipseOutside);
-    }
 
-  vtkDoubleArray *mean = node->GetMean(method);
-  if (!mean)
+  if (!node->GetMean(method))
     {
-    mean = vtkDoubleArray::New();
-    node->SetMean(method, mean);
+    node->SetMean(method, vtkNew<vtkDoubleArray>());
+    }
+  vtkDoubleArray *mean = node->GetMean(method);
+
+  if (!node->GetStd(method))
+    {
+    node->SetStd(method, vtkNew<vtkDoubleArray>());
     }
   vtkDoubleArray *std = node->GetStd(method);
-  if (!std)
+
+  if (!node->GetMin(method))
     {
-    std = vtkDoubleArray::New();
-    node->SetStd(method, std);
+    node->SetMin(method, vtkNew<vtkDoubleArray>());
     }
   vtkDoubleArray *min = node->GetMin(method);
-  if (!min)
+
+  if (!node->GetMax(method))
     {
-    min = vtkDoubleArray::New();
-    node->SetMin(method, min);
+    node->SetMax(method, vtkNew<vtkDoubleArray>());
     }
   vtkDoubleArray *max = node->GetMax(method);
-  if (!max)
-    {
-    max = vtkDoubleArray::New();
-    node->SetMax(method, max);
-    }
 
-  std::stringstream name;
-  name << "airwaymetrics-" << method << "-mean";
-  mean->SetName(name.str().c_str());
-
-  name.clear();
-  name << "airwaymetrics-" << method << "-std";
-  std->SetName(name.str().c_str());
-
-  name.clear();
-  name << "airwaymetrics-" << method << "-min";
-  min->SetName(name.str().c_str());
-
-  name.clear();
-  name << "airwaymetrics-" << method << "-max";
-  max->SetName(name.str().c_str());
-
-  name.clear();
-  name << "airwaymetrics-" << method << "-ellips";
-  node->GetEllipse()->SetName(name.str().c_str());
+  mean->SetName(GetResultName(method, "mean").c_str());
+  std->SetName(GetResultName(method, "std").c_str());
+  min->SetName(GetResultName(method, "min").c_str());
+  max->SetName(GetResultName(method, "max").c_str());
+  node->GetEllipse()->SetName(GetResultName(method, "ellips").c_str());
 
   int nc = this->WallSolver->GetNumberOfQuantities();
   int np = 1;
@@ -271,13 +252,14 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
 
   this->WallSolver->SetInputData(sliceImage);
 
-   //this->WallSolver->SetInputData(this->Reslicer->GetOutput());
    //Maybe we have to update the threshold depending on the center value.
    if (this->WallSolver->GetMethod()==2)
    {
      // Use self tune phase congruency
      vtkComputeAirwayWall *tmp = vtkComputeAirwayWall::New();
      this->SetWallSolver(this->WallSolver,tmp);
+     // KNOWN ISSUE (see Docs/KnownIssues.md): this is the last airway that was resliced, which
+     // is not the airway of the node if several airways are analyzed one after the other.
      tmp->SetInputData(this->Reslicer->GetOutput());
      tmp->ActivateSectorOff();
      tmp->SetBandwidth(1.577154);
@@ -298,39 +280,29 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
      tmp->Delete();
      weights->Delete();
      double ml;
-     double *factors;
-     switch (node->GetReconstruction())
+     double *factors = this->SelfTuneModelSmooth;
+     if (node->GetReconstruction() == vtkMRMLAirwayNode::SHARP)
      {
-       case vtkMRMLAirwayNode::SMOOTH:
-         factors = this->SelfTuneModelSmooth;
-         break;
-       case vtkMRMLAirwayNode::SHARP:
-         factors = this->SelfTuneModelSharp;
-         break;
+       factors = this->SelfTuneModelSharp;
      }
      ml = exp(factors[0]*pow(log(wt*factors[1]),factors[2]));
      this->WallSolver->SetMultiplicativeFactor(ml);
    }
 
-   //cout<<"Update solver"<<endl;
    this->WallSolver->Update();
-   //cout<<"Done solver"<<endl;
 
-   //cout<<"Ellipse fitting 1: "<<this->WallSolver->GetInnerContour()->GetNumberOfPoints()<<endl;
    if (this->WallSolver->GetInnerContour()->GetNumberOfPoints() >= 3)
    {
      ellipseInside->SetInputData(this->WallSolver->GetInnerContour());
      ellipseInside->Update();
    }
-   //cout<<"Ellipse fitting 2: "<<this->WallSolver->GetOuterContour()->GetNumberOfPoints()<<endl;
     if (this->WallSolver->GetOuterContour()->GetNumberOfPoints() >= 3)
     {
       ellipseOutside->SetInputData(this->WallSolver->GetOuterContour());
       ellipseOutside->Update();
     }
-   //cout<<"Done ellipse fitting"<<endl;
 
-   // Collect results and assign them to polydata
+   // Collect results and assign them to the node
    for (int c = 0; c < this->WallSolver->GetNumberOfQuantities();c++)
    {
      mean->SetComponent(0,c,this->WallSolver->GetStatsMean()->GetComponent(c,0));
@@ -360,13 +332,9 @@ void vtkSlicerAirwayInspectorModuleLogic::CreateColorImage(vtkImageData *reslice
   rgbFilter->SetInputData(resliceCT);
   rgbFilter->SetOutputFormatToRGB();
 
-  double *range = resliceCT->GetScalarRange();
-
   lut->SetSaturationRange(0,0);
   lut->SetHueRange(0,0);
   lut->SetValueRange(0,1);
-  //lut->SetTableRange(-150,1500);
-  lut->SetTableRange(range[0], range[1]);
   lut->SetTableRange(-1000, -500);
   lut->Build();
   rgbFilter->SetLookupTable(lut);
@@ -385,7 +353,7 @@ void vtkSlicerAirwayInspectorModuleLogic::AddEllipsesToImage(vtkImageData *slice
                                                              vtkMRMLAirwayNode *node,
                                                              vtkImageData *rgbImage)
 {
-  if (sliceRGBImage == NULL || rgbImage == NULL)
+  if (sliceRGBImage == NULL || rgbImage == NULL || node == NULL)
   {
     return;
   }
@@ -407,6 +375,7 @@ void vtkSlicerAirwayInspectorModuleLogic::AddEllipsesToImage(vtkImageData *slice
     float centerX = (node->GetEllipseInside(node->GetMethod())->GetCenter()[0] + node->GetEllipseOutside(node->GetMethod())->GetCenter()[0])/2.0;
     float centerY = (node->GetEllipseInside(node->GetMethod())->GetCenter()[1] + node->GetEllipseOutside(node->GetMethod())->GetCenter()[1])/2.0;
 
+    int *extent = rgbImage->GetExtent();
     int colorChannel[2];
     colorChannel[0]=0;
     colorChannel[1]=1;
@@ -422,6 +391,13 @@ void vtkSlicerAirwayInspectorModuleLogic::AddEllipsesToImage(vtkImageData *slice
         float py = centerY + eFit->GetMajorAxisLength() *cos(t) * sin(angle) +
                              eFit->GetMinorAxisLength() * sin(t) * cos(angle);
 
+        // Skip the points of the ellipse that are not in the image
+        if (!(std::round(px) >= extent[0] && std::round(px) <= extent[1] &&
+              std::round(py) >= extent[2] && std::round(py) <= extent[3]))
+          {
+          continue;
+          }
+
         //Set Image Value with antialiasing
         //rx= floor(px);
         //ry= floor(py);
@@ -430,10 +406,10 @@ void vtkSlicerAirwayInspectorModuleLogic::AddEllipsesToImage(vtkImageData *slice
         // Simple NN
         for (int cc=0;cc<rgbImage->GetNumberOfScalarComponents();cc++)
           {
-	        rgbImage->SetScalarComponentFromFloat(round(px),round(py),0,cc,0);
+          rgbImage->SetScalarComponentFromFloat(std::round(px),std::round(py),0,cc,0);
           }
 
-        rgbImage->SetScalarComponentFromFloat(round(px),round(py),0,colorChannel[ii],255);
+        rgbImage->SetScalarComponentFromFloat(std::round(px),std::round(py),0,colorChannel[ii],255);
         }
       }
     }
@@ -456,26 +432,27 @@ void vtkSlicerAirwayInspectorModuleLogic::SetWallSolver(vtkComputeAirwayWall *re
   out->SetDelta(ref->GetDelta());
   out->SetScale(ref->GetScale());
   out->SetNumberOfThetaSamples(ref->GetNumberOfThetaSamples());
-  out->SetAlpha(out->GetAlpha());
-  out->SetT(out->GetT());
+  out->SetAlpha(ref->GetAlpha());
+  out->SetT(ref->GetT());
   out->SetActivateSector(ref->GetActivateSector());
 }
 
 /////////////////////////////////
 void vtkSlicerAirwayInspectorModuleLogic::ComputeCenter(vtkMRMLAirwayNode* node)
 {
-  vtkMRMLScalarVolumeNode *volumeNode = vtkMRMLScalarVolumeNode::SafeDownCast(
-    this->GetMRMLScene()->GetNodeByID(node->GetVolumeNodeID()));
+  vtkMRMLScalarVolumeNode *volumeNode = GetInputVolume(this->GetMRMLScene(), node);
   if (volumeNode == 0)
     {
     return;
     }
 
-  vtkImageData *inputImage = volumeNode->GetImageData();
+  // Work on a copy that has the spacing of the volume and shares its voxels
+  vtkNew<vtkImageData> inputImage;
+  inputImage->ShallowCopy(volumeNode->GetImageData());
   double *p = node->GetXYZ();
 
   // convert RAS to IJK
-  vtkMatrix4x4 *rasToIJK = vtkMatrix4x4::New();
+  vtkNew<vtkMatrix4x4> rasToIJK;
   volumeNode->GetRASToIJKMatrix(rasToIJK);
   double xyz[4];
   xyz[0] = p[0];
@@ -498,14 +475,11 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeCenter(vtkMRMLAirwayNode* node)
   outsp[1] = 0.25;
   outsp[2] = 0.25;
 
-  double unitsp[3];
   double insp[3];
 
   inputImage->GetOrigin(orig);
 
   volumeNode->GetSpacing(insp);
-  inputImage->GetSpacing(unitsp);
-
   inputImage->SetSpacing(insp);
 
   double pixelshift = 0.5;
@@ -564,6 +538,8 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeCenter(vtkMRMLAirwayNode* node)
   double *centroid = ccen->GetCentroid();
 
   // delta IJK
+  // KNOWN ISSUE (see Docs/KnownIssues.md): the displacement of the centroid is in pixels of
+  // 0.25 mm and it is added to an index of the volume.
   double wcp[4];
   for (int k=0; k<3; k++)
     {
@@ -582,8 +558,6 @@ void vtkSlicerAirwayInspectorModuleLogic::ComputeCenter(vtkMRMLAirwayNode* node)
     {
     node->SetCenterXYZ(wcp);
     }
-
-  inputImage->SetSpacing(unitsp);
 
   rFind->Delete();
   th->Delete();
