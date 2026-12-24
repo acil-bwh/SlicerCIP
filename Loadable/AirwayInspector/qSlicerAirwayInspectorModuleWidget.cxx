@@ -622,9 +622,11 @@ void qSlicerAirwayInspectorModuleWidget::analyzeAll()
 void qSlicerAirwayInspectorModuleWidget::updateReport(vtkMRMLAirwayNode* airwayNode)
 {
   Q_D(qSlicerAirwayInspectorModuleWidget);
+  // Do not keep the results of other airway or other method
+  d->ReportTable->clearContents();
+  d->ReportTable->setRowCount(0);
   if (airwayNode == 0)
     {
-    d->ReportTable->clear();
     return;
     }
 
