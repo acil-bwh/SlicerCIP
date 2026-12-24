@@ -15,10 +15,7 @@ set(MODULE_PYTHON_SCRIPTS
   CIP/logic/timer.py
   CIP/logic/Util.py
   CIP/ui/__init__.py
-  CIP/ui/AutoUpdateWidget.py
   CIP/ui/CaseReportsWidget.py
-  CIP/ui/CIP_EditBox.py
-  CIP/ui/CIP_EditorWidget.py
   CIP/ui/CollapsibleMultilineText.py
   CIP/ui/MIPViewerWidget.py
   CIP/ui/PdfReporter.py
