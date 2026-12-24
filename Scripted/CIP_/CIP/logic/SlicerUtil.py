@@ -528,9 +528,8 @@ class SlicerUtil:
         expr = r"^(.*)(_\d+)$"
         m = re.search(expr, name)
         if m:
-            # There is suffix. Remove
-            suffix = m.groups(0)[1]
-            return name.replace(suffix, "")
+            # There is suffix. Remove it (only at the end of the name)
+            return m.group(1)
         # No suffix
         return name
 

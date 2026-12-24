@@ -53,8 +53,7 @@ class Util:
         @return: case name
         """
         if labelmap_name:
-            ext = labelmap_name.split("_")[-1]
-            return labelmap_name.replace("_" + ext, "")
+            return labelmap_name.rsplit("_", 1)[0]
 
     @staticmethod
     def get_dimensions(vtk_mrml_volume_node):
