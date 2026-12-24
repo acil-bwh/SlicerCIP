@@ -42,11 +42,14 @@ public:
   void setParticlesDisplayLogic(vtkSlicerParticlesDisplayLogic* particlesDisplayLogic);
   vtkSlicerParticlesDisplayLogic* particlesDisplayLogic()const;
 
-  virtual QString description()const;
-  virtual IOFileType fileType()const;
-  virtual QStringList extensions()const;
+  virtual QString description()const override;
+  virtual IOFileType fileType()const override;
+  virtual QStringList extensions()const override;
 
-  virtual bool load(const IOProperties& properties);
+  /// Lower than the confidence of any other reader of the file types: a mesh is loaded as particles only on request.
+  virtual double canLoadFileConfidence(const QString& file)const override;
+
+  virtual bool load(const IOProperties& properties) override;
 
 protected:
   QScopedPointer<qSlicerParticlesReaderPrivate> d_ptr;

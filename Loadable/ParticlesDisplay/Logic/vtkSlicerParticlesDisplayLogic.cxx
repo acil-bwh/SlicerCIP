@@ -15,43 +15,24 @@
 
 ==============================================================================*/
 
-// MyParticlesDisplay Logic includes
+// ParticlesDisplay Logic includes
 #include "vtkSlicerParticlesDisplayLogic.h"
 
-// MRML includes
-#include <cipChestConventions.h>
-
+// ParticlesDisplay MRML includes
 #include <vtkMRMLParticlesNode.h>
 #include <vtkMRMLParticlesDisplayNode.h>
+
+// MRML includes
+#include <vtkMRMLMessageCollection.h>
 #include <vtkMRMLModelStorageNode.h>
 #include <vtkMRMLScene.h>
 
 // VTK includes
-#include <vtkObjectFactory.h>
 #include <vtkNew.h>
-#include <vtkImageData.h>
-#include <vtkImageThreshold.h>
-#include <vtkSmartPointer.h>
-#include <vtkWeakPointer.h>
+#include <vtkObjectFactory.h>
 
-// STD includes
+// ITK includes
 #include <itksys/SystemTools.hxx>
-#include <itksys/Directory.hxx>
-
-#include <cassert>
-#include <iostream>
-
-//----------------------------------------------------------------------------
-class vtkSlicerParticlesDisplayLogic::vtkInternal
-{
-public:
-  vtkInternal();
-};
-
-//----------------------------------------------------------------------------
-vtkSlicerParticlesDisplayLogic::vtkInternal::vtkInternal()
-{
-}
 
 //----------------------------------------------------------------------------
 vtkStandardNewMacro(vtkSlicerParticlesDisplayLogic);
@@ -59,13 +40,11 @@ vtkStandardNewMacro(vtkSlicerParticlesDisplayLogic);
 //----------------------------------------------------------------------------
 vtkSlicerParticlesDisplayLogic::vtkSlicerParticlesDisplayLogic()
 {
-  this->Internal = new vtkInternal;
 }
 
 //----------------------------------------------------------------------------
 vtkSlicerParticlesDisplayLogic::~vtkSlicerParticlesDisplayLogic()
 {
-  delete this->Internal;
 }
 
 //----------------------------------------------------------------------------
@@ -75,16 +54,6 @@ void vtkSlicerParticlesDisplayLogic::PrintSelf(ostream& os, vtkIndent indent)
   os << indent << "vtkSlicerParticlesDisplayLogic:             " << this->GetClassName() << "\n";
 }
 
-//---------------------------------------------------------------------------
-void vtkSlicerParticlesDisplayLogic::SetMRMLSceneInternal(vtkMRMLScene * newScene)
-{
-  vtkNew<vtkIntArray> events;
-  events->InsertNextValue(vtkMRMLScene::NodeAddedEvent);
-  events->InsertNextValue(vtkMRMLScene::NodeRemovedEvent);
-  events->InsertNextValue(vtkMRMLScene::EndBatchProcessEvent);
-  this->SetAndObserveMRMLSceneEventsInternal(newScene, events.GetPointer());
-}
-
 //-----------------------------------------------------------------------------
 void vtkSlicerParticlesDisplayLogic::RegisterNodes()
 {
@@ -92,72 +61,42 @@ void vtkSlicerParticlesDisplayLogic::RegisterNodes()
   {
     return;
   }
-  this->GetMRMLScene()->RegisterNodeClass(vtkSmartPointer<vtkMRMLParticlesNode>::New());
-  this->GetMRMLScene()->RegisterNodeClass(vtkSmartPointer<vtkMRMLParticlesDisplayNode>::New());
-}
-
-//---------------------------------------------------------------------------
-void vtkSlicerParticlesDisplayLogic::UpdateFromMRMLScene()
-{
-  assert(this->GetMRMLScene() != 0);
-}
-
-//---------------------------------------------------------------------------
-void vtkSlicerParticlesDisplayLogic
-::OnMRMLSceneNodeAdded(vtkMRMLNode* vtkNotUsed(node))
-{
-}
-
-//---------------------------------------------------------------------------
-void vtkSlicerParticlesDisplayLogic
-::OnMRMLSceneNodeRemoved(vtkMRMLNode* vtkNotUsed(node))
-{
+  this->GetMRMLScene()->RegisterNodeClass(vtkNew<vtkMRMLParticlesNode>().GetPointer());
+  this->GetMRMLScene()->RegisterNodeClass(vtkNew<vtkMRMLParticlesDisplayNode>().GetPointer());
 }
 
 //----------------------------------------------------------------------------
-vtkMRMLParticlesNode* vtkSlicerParticlesDisplayLogic::AddParticlesNode (const char* filename)
+vtkMRMLParticlesNode* vtkSlicerParticlesDisplayLogic::AddParticlesNode (const char* filename, vtkMRMLMessageCollection* userMessages)
 {
-  vtkDebugMacro("Adding particles from filename " << filename);
+  vtkMRMLScene* scene = this->GetMRMLScene();
+  if (!scene || !filename)
+    {
+    vtkErrorMacro("AddParticlesNode failed: invalid scene or file name");
+    return 0;
+    }
 
+  // Read the file before adding anything to the scene
   vtkNew<vtkMRMLParticlesNode> particlesNode;
-  vtkNew<vtkMRMLParticlesDisplayNode> particlesDisplayNode;
   vtkNew<vtkMRMLModelStorageNode> storageNode;
-
   storageNode->SetFileName(filename);
-  if (storageNode->ReadData(particlesNode.GetPointer()) != 0)
+  const int read = storageNode->ReadData(particlesNode.GetPointer());
+  if (userMessages)
     {
-    const std::string fname(filename);
-    std::string name = itksys::SystemTools::GetFilenameWithoutExtension(fname);
-    std::string uname( this->GetMRMLScene()->GetUniqueNameByString(name.c_str()));
-    particlesNode->SetName(uname.c_str());
-
-    particlesDisplayNode->SetVisibility(1);
-    particlesNode->SetScene(this->GetMRMLScene());
-    storageNode->SetScene(this->GetMRMLScene());
-    particlesDisplayNode->SetScene(this->GetMRMLScene());
-
-    std::vector<std::string> scalars;
-    particlesNode->GetAvailableScalarNames(scalars);
-    if (scalars.size())
-      {
-      particlesDisplayNode->SetParticlesColorBy(scalars[0].c_str());
-      }
-
-    this->GetMRMLScene()->SaveStateForUndo();
-
-    this->GetMRMLScene()->AddNode(storageNode.GetPointer());
-    this->GetMRMLScene()->AddNode(particlesDisplayNode.GetPointer());
-
-    particlesNode->SetAndObserveStorageNodeID(storageNode->GetID());
-
-    particlesNode->SetAndObserveDisplayNodeID(particlesDisplayNode->GetID());
-
-    this->GetMRMLScene()->AddNode(particlesNode.GetPointer());
-    return particlesNode.GetPointer();
+    userMessages->AddMessages(storageNode->GetUserMessages());
     }
-  else
+  if (!read || !particlesNode->GetPolyData())
     {
-    vtkErrorMacro("Couldn't read file, returning null particles node: " << filename);
+    vtkErrorMacro("Couldn't read particles from file: " << filename);
+    return 0;
     }
-  return 0;
+
+  std::string name = itksys::SystemTools::GetFilenameWithoutExtension(filename);
+  particlesNode->SetName(scene->GetUniqueNameByString(name.c_str()));
+
+  scene->SaveStateForUndo();
+  scene->AddNode(storageNode.GetPointer());
+  scene->AddNode(particlesNode.GetPointer());
+  particlesNode->SetAndObserveStorageNodeID(storageNode->GetID());
+  particlesNode->CreateDefaultDisplayNodes();
+  return particlesNode.GetPointer();
 }

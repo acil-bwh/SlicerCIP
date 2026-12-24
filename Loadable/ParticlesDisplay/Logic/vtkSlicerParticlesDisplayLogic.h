@@ -15,10 +15,9 @@
 
 ==============================================================================*/
 
-// .NAME vtkSlicerParticlesDisplayLogic - slicer logic class for volumes manipulation
+// .NAME vtkSlicerParticlesDisplayLogic - slicer logic class of the ParticlesDisplay module
 // .SECTION Description
-// This class manages the logic associated with reading, saving,
-// and changing propertied of the volumes
+// This class registers the MRML nodes of the module and reads the files with particles
 
 #ifndef __vtkSlicerParticlesDisplayLogic_h
 #define __vtkSlicerParticlesDisplayLogic_h
@@ -26,18 +25,10 @@
 // Slicer includes
 #include "vtkSlicerModuleLogic.h"
 
-// MRML includes
-#include "vtkMRML.h"
-#include "vtkMRMLVolumeNode.h"
-
-// STD includes
-#include <cstdlib>
-
 #include "vtkSlicerParticlesDisplayModuleLogicExport.h"
 
-class vtkSlicerVolumesLogic;
+class vtkMRMLMessageCollection;
 class vtkMRMLParticlesNode;
-class vtkMRMLParticlesDisplayNode;
 
 /// \ingroup Slicer_QtModules_ExtensionTemplate
 class VTK_SLICER_PARTICLESDISPLAY_MODULE_LOGIC_EXPORT vtkSlicerParticlesDisplayLogic :
@@ -50,26 +41,22 @@ public:
   void PrintSelf(ostream& os, vtkIndent indent) override;
 
   // Description:
-  // Create new mrml fiber bundle node and read its polydata from a specified file.
-  // Also create the logic object for its display.
-  vtkMRMLParticlesNode* AddParticlesNode (const char* filename);
+  // Create new mrml particles node and read its polydata from a specified file.
+  // Also create the node for its display.
+  // The errors found while reading are added to userMessages, if it is given.
+  vtkMRMLParticlesNode* AddParticlesNode (const char* filename, vtkMRMLMessageCollection* userMessages = nullptr);
 
 protected:
   vtkSlicerParticlesDisplayLogic();
   virtual ~vtkSlicerParticlesDisplayLogic();
 
-  virtual void SetMRMLSceneInternal(vtkMRMLScene* newScene) override;
   /// Register MRML Node classes to Scene. Gets called automatically when the MRMLScene is attached to this logic class.
   virtual void RegisterNodes() override;
-  virtual void UpdateFromMRMLScene() override;
-  virtual void OnMRMLSceneNodeAdded(vtkMRMLNode* node) override;
-  virtual void OnMRMLSceneNodeRemoved(vtkMRMLNode* node) override;
+
 private:
 
   vtkSlicerParticlesDisplayLogic(const vtkSlicerParticlesDisplayLogic&); // Not implemented
   void operator=(const vtkSlicerParticlesDisplayLogic&);               // Not implemented
-  class vtkInternal;
-  vtkInternal* Internal;
 };
 
 #endif
