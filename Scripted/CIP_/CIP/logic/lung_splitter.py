@@ -41,6 +41,22 @@ class LungSplitter:
         self.ls = sitk.LabelShapeStatisticsImageFilter()
 
     def execute(self, lm):
+        """ Split the lungs in left and right (and in upper, middle and lower thirds if split_thirds=True).
+        :param lm: SimpleITK labelmap. Its direction matrix must be the real one, because the left, right, upper and lower
+            sides depend on it. If it is not set, the image is supposed to be in LPS orientation (inferior to superior)
+        :return: labelmap with the same geometry
+        """
+        # The algorithm needs the X axis in the left-right direction, and the slices sorted from inferior to superior
+        orientation = sitk.DICOMOrientImageFilter.GetOrientationFromDirectionCosines(lm.GetDirection())
+        if orientation[0] in "LR" and orientation[1] in "AP" and orientation[2] == "S":
+            return self.__split__(lm)
+
+        result = sitk.DICOMOrient(self.__split__(sitk.DICOMOrient(lm, "LPS")), orientation)
+        # Avoid the rounding errors in the origin
+        result.CopyInformation(lm)
+        return result
+
+    def __split__(self, lm):
         # Get Region/Type Information
         lm_np = sitk.GetArrayFromImage(lm)
         lm_region_np = lm_np & 255
@@ -114,6 +130,7 @@ class LungSplitter:
 
                 target_vol_left = target_vol_left + slice_vol_left
 
+        # KNOWN ISSUE (see Docs/KnownIssues.md): there is no final step to remove the small isolated components
         # Transfer type labels to output LM
         olm_np[np.logical_not(wl_mask)] = lm_region_np[np.logical_not(wl_mask)]
         olm_np = olm_np + (lm_type_np << 8)
