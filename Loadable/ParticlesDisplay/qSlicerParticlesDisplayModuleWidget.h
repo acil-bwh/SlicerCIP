@@ -22,12 +22,9 @@
 #include "qSlicerAbstractModuleWidget.h"
 
 #include "qSlicerParticlesDisplayModuleExport.h"
-#include <vtkNew.h>
-#include <vtkMRMLScalarVolumeNode.h>
 
 class qSlicerParticlesDisplayModuleWidgetPrivate;
 class vtkMRMLNode;
-class vtkMRMLModelNode;
 class vtkMRMLParticlesDisplayNode;
 
 /// \ingroup Slicer_QtModules_ExtensionTemplate
@@ -35,6 +32,7 @@ class Q_SLICER_QTMODULES_PARTICLESDISPLAY_EXPORT qSlicerParticlesDisplayModuleWi
   public qSlicerAbstractModuleWidget
 {
   Q_OBJECT
+  QVTK_OBJECT
 
 public:
 
@@ -42,24 +40,21 @@ public:
   qSlicerParticlesDisplayModuleWidget(QWidget *parent=0);
   virtual ~qSlicerParticlesDisplayModuleWidget();
 
-public slots:
-
 protected:
   QScopedPointer<qSlicerParticlesDisplayModuleWidgetPrivate> d_ptr;
 
-  virtual void setup();
+  virtual void setup() override;
   vtkMRMLParticlesDisplayNode* getParticlesDisplayNode();
-  void GetAvailableScalarNames(std::vector<std::string> &names);
-  void getAvailableVectorNames(std::vector<std::string> &names);
 
 protected slots:
   void onInputChanged(vtkMRMLNode*);
-  void onRegionChanged(const QString &);
-  void onTypeChanged(const QString &);
-  void onGlyphTypeChanged(const QString &);
-  void onColorByChanged(const QString &);
+  void onTypeChanged(int);
+  void onGlyphTypeChanged(int);
+  void onColorByChanged(int);
   void onScaleChanged(double);
   void onSizeChanged(double);
+  /// Show the properties of the display node of the selected particles
+  void updateWidgetFromMRML();
 
 private:
   Q_DECLARE_PRIVATE(qSlicerParticlesDisplayModuleWidget);

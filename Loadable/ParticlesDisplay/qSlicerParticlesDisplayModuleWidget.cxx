@@ -14,34 +14,17 @@
   limitations under the License.
 
 ==============================================================================*/
-#include <sstream>
-
 // Qt includes
-#include <QDebug>
-#include <QString>
-#include <QByteArray>
-
-// CTK includes
-#include <ctkFlowLayout.h>
+#include <QSignalBlocker>
 
 // SlicerQt includes
 #include "qSlicerParticlesDisplayModuleWidget.h"
 #include "ui_qSlicerParticlesDisplayModuleWidget.h"
 
-#include <vtkSlicerParticlesDisplayLogic.h>
-#include <vtkMRMLScene.h>
-#include <vtkMRMLModelNode.h>
-#include <vtkMRMLModelDisplayNode.h>
+// ParticlesDisplay includes
 #include <vtkMRMLParticlesDisplayNode.h>
 #include <vtkMRMLParticlesNode.h>
-
-#include <cipChestConventions.h>
-
-#include <vtkMatrix4x4.h>
-#include <vtkSmartPointer.h>
-#include <vtkNew.h>
-#include <vtkPointData.h>
-#include <vtkPolyData.h>
+#include <vtkSlicerParticlesDisplayLogic.h>
 
 //-----------------------------------------------------------------------------
 /// \ingroup Slicer_QtModules_ExtensionTemplate
@@ -99,117 +82,110 @@ void qSlicerParticlesDisplayModuleWidget::setup()
   Q_D(qSlicerParticlesDisplayModuleWidget);
   d->setupUi(this);
 
-  //ctkFlowLayout* flowLayout = ctkFlowLayout::replaceLayout(d->InterpolatorWidget);
-  //flowLayout->setPreferredExpandingDirections(Qt::Vertical);
-
   this->Superclass::setup();
-
-  connect( d->InputModelComboBox, SIGNAL( currentNodeChanged(vtkMRMLNode*) ),
-	  this, SLOT( onInputChanged(vtkMRMLNode*) ) );
-
-  connect( d->RegionComboBox, SIGNAL( currentTextChanged(const QString &) ),
-	  this, SLOT( onRegionChanged(const QString &) ) );
-
-  connect( d->TypeComboBox, SIGNAL( currentTextChanged(const QString &) ),
-	  this, SLOT( onTypeChanged(const QString &) ) );
-
-  connect( d->GlyphTypeComboBox, SIGNAL( currentTextChanged(const QString &) ),
-	  this, SLOT( onGlyphTypeChanged(const QString &) ) );
-
-  connect( d->ColorComboBox, SIGNAL( currentTextChanged(const QString &) ),
-	  this, SLOT( onColorByChanged(const QString &) ) );
-
-  connect( d->ParticlesScaleSlider, SIGNAL(valueChanged(double)),
-	  this, SLOT( onScaleChanged(double) ) );
-
-  connect( d->ParticlesSizeSlider, SIGNAL(valueChanged(double)),
-	  this, SLOT( onSizeChanged(double) ) );
 
   d->ParticlesScaleSlider->setDecimals(1);
   d->ParticlesSizeSlider->setDecimals(1);
 
+  // The index of each item is the value of the enum of vtkMRMLParticlesDisplayNode
   d->TypeComboBox->addItem("Airway");
   d->TypeComboBox->addItem("Vessels");
   d->TypeComboBox->addItem("Fissures");
+
+  connect( d->InputModelComboBox, SIGNAL( currentNodeChanged(vtkMRMLNode*) ),
+           this, SLOT( onInputChanged(vtkMRMLNode*) ) );
+  connect( d->TypeComboBox, SIGNAL( currentIndexChanged(int) ), this, SLOT( onTypeChanged(int) ) );
+  connect( d->GlyphTypeComboBox, SIGNAL( currentIndexChanged(int) ), this, SLOT( onGlyphTypeChanged(int) ) );
+  connect( d->ColorComboBox, SIGNAL( currentIndexChanged(int) ), this, SLOT( onColorByChanged(int) ) );
+  connect( d->ParticlesScaleSlider, SIGNAL( valueChanged(double) ), this, SLOT( onScaleChanged(double) ) );
+  connect( d->ParticlesSizeSlider, SIGNAL( valueChanged(double) ), this, SLOT( onSizeChanged(double) ) );
+
+  this->onInputChanged(d->InputModelComboBox->currentNode());
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerParticlesDisplayModuleWidget::onInputChanged(vtkMRMLNode* node)
 {
-  Q_D(qSlicerParticlesDisplayModuleWidget);
-  Q_ASSERT(d->InputModelComboBox);
+  vtkMRMLParticlesNode* particlesNode = vtkMRMLParticlesNode::SafeDownCast(node);
+  this->qvtkReconnect(particlesNode, vtkMRMLDisplayableNode::DisplayModifiedEvent, this, SLOT(updateWidgetFromMRML()));
+  this->updateWidgetFromMRML();
+}
 
-  vtkMRMLParticlesNode *particlesNode = vtkMRMLParticlesNode::SafeDownCast(node);
-  if( particlesNode == 0)
+//-----------------------------------------------------------------------------
+void qSlicerParticlesDisplayModuleWidget::updateWidgetFromMRML()
+{
+  Q_D(qSlicerParticlesDisplayModuleWidget);
+  vtkMRMLParticlesDisplayNode* displayNode = this->getParticlesDisplayNode();
+
+  d->TypeComboBox->setEnabled(displayNode != nullptr);
+  d->GlyphTypeComboBox->setEnabled(displayNode != nullptr);
+  d->ColorComboBox->setEnabled(displayNode != nullptr);
+  d->ParticlesScaleSlider->setEnabled(displayNode != nullptr);
+  d->ParticlesSizeSlider->setEnabled(displayNode != nullptr);
+
+  // Changing the widgets must not change the display node
+  QSignalBlocker blockType(d->TypeComboBox);
+  QSignalBlocker blockGlyph(d->GlyphTypeComboBox);
+  QSignalBlocker blockColor(d->ColorComboBox);
+  QSignalBlocker blockScale(d->ParticlesScaleSlider);
+  QSignalBlocker blockSize(d->ParticlesSizeSlider);
+
+  d->ColorComboBox->clear();
+  if (!displayNode)
     {
     return;
     }
 
   std::vector<std::string> scalars;
-  particlesNode->GetAvailableScalarNames(scalars);
-
-  for (size_t i=0; i< scalars.size(); i++)
+  vtkMRMLParticlesNode::SafeDownCast(d->InputModelComboBox->currentNode())->GetAvailableScalarNames(scalars);
+  for (size_t i = 0; i < scalars.size(); i++)
     {
-    d->ColorComboBox->addItem(QString(scalars[i].c_str()));
+    d->ColorComboBox->addItem(QString::fromStdString(scalars[i]));
     }
-
-  //std::vector<std::string> vectors;
-  //particlesNode->getAvailableVectorNames(vectors);
-
-  d->RegionComboBox->setCurrentIndex(0);
-  d->TypeComboBox->setCurrentIndex(0);
-  if (scalars.size())
-    {
-    this->onColorByChanged(QString(scalars[0].c_str()));
-    }
+  // -1 (nothing selected) if the glyphs are not colored by any of the arrays
+  d->ColorComboBox->setCurrentIndex(d->ColorComboBox->findText(QString::fromUtf8(displayNode->GetParticlesColorBy())));
+  d->TypeComboBox->setCurrentIndex(displayNode->GetParticlesType());
+  d->GlyphTypeComboBox->setCurrentIndex(displayNode->GetGlyphType());
+  d->ParticlesScaleSlider->setValue(displayNode->GetScaleFactor());
+  d->ParticlesSizeSlider->setValue(displayNode->GetParticleSize());
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerParticlesDisplayModuleWidget::onGlyphTypeChanged(const QString & glyph)
+void qSlicerParticlesDisplayModuleWidget::onGlyphTypeChanged(int glyph)
 {
-  Q_UNUSED(glyph);
-  Q_D(qSlicerParticlesDisplayModuleWidget);
   vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
   if (particlesDisplayNode)
     {
-    particlesDisplayNode->SetGlyphType(d->GlyphTypeComboBox->currentIndex());
+    particlesDisplayNode->SetGlyphType(glyph);
     }
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerParticlesDisplayModuleWidget::onColorByChanged(const QString & color)
+void qSlicerParticlesDisplayModuleWidget::onColorByChanged(int index)
 {
-  Q_UNUSED(color);
   Q_D(qSlicerParticlesDisplayModuleWidget);
+  vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
+  if (particlesDisplayNode && index >= 0)
+    {
+    // Copy of the text, because the combo box is filled again when the display node changes
+    const QByteArray name = d->ColorComboBox->itemText(index).toUtf8();
+    particlesDisplayNode->SetParticlesColorBy(name.constData());
+    }
+}
+
+//-----------------------------------------------------------------------------
+void qSlicerParticlesDisplayModuleWidget::onTypeChanged(int type)
+{
   vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
   if (particlesDisplayNode)
     {
-    particlesDisplayNode->SetParticlesColorBy(d->ColorComboBox->currentText().toStdString().c_str());
+    particlesDisplayNode->SetParticlesType(type);
     }
-}
-
-//-----------------------------------------------------------------------------
-void qSlicerParticlesDisplayModuleWidget::onTypeChanged(const QString & type)
-{
-  Q_UNUSED(type);
-  Q_D(qSlicerParticlesDisplayModuleWidget);
-  vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
-  if (particlesDisplayNode)
-    {
-    particlesDisplayNode->SetParticlesType(d->TypeComboBox->currentIndex());
-    }
-}
-
-//-----------------------------------------------------------------------------
-void qSlicerParticlesDisplayModuleWidget::onRegionChanged(const QString & regionName)
-{
-  Q_UNUSED(regionName);
 }
 
 //-----------------------------------------------------------------------------
 void qSlicerParticlesDisplayModuleWidget::onScaleChanged(double value)
 {
-  Q_D(qSlicerParticlesDisplayModuleWidget);
   vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
   if (particlesDisplayNode)
     {
@@ -220,7 +196,6 @@ void qSlicerParticlesDisplayModuleWidget::onScaleChanged(double value)
 //-----------------------------------------------------------------------------
 void qSlicerParticlesDisplayModuleWidget::onSizeChanged(double value)
 {
-  Q_D(qSlicerParticlesDisplayModuleWidget);
   vtkMRMLParticlesDisplayNode* particlesDisplayNode = this->getParticlesDisplayNode();
   if (particlesDisplayNode)
     {
@@ -232,15 +207,6 @@ void qSlicerParticlesDisplayModuleWidget::onSizeChanged(double value)
 vtkMRMLParticlesDisplayNode* qSlicerParticlesDisplayModuleWidget::getParticlesDisplayNode()
 {
   Q_D(qSlicerParticlesDisplayModuleWidget);
-
-  vtkMRMLParticlesDisplayNode *particlesDisplayNode = 0;
-
-  vtkMRMLModelNode *particleNode = vtkMRMLModelNode::SafeDownCast(d->InputModelComboBox->currentNode());
-  if (particleNode)
-    {
-    particlesDisplayNode = vtkMRMLParticlesDisplayNode::SafeDownCast(
-                            particleNode->GetModelDisplayNode());
-    }
-  return particlesDisplayNode;
+  vtkMRMLParticlesNode* particlesNode = vtkMRMLParticlesNode::SafeDownCast(d->InputModelComboBox->currentNode());
+  return particlesNode ? particlesNode->GetParticlesDisplayNode() : nullptr;
 }
-
