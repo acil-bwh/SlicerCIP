@@ -49,8 +49,8 @@ class BodyCompositionParameters(object):
     WINDOW_WIDTH = 7  # Width of the preferred contrast window to segment this label
     WINDOW_LEVEL = 8  # Level of the preferred contrast window to segment this label (the whole window is [Level-Window/2, Level+Window/2]
     PREPROCESSING = 9  # This tissue should have a preprocessing before calculating the analysis (ex: muscle). Numeric value indicating the type of processing (0=no preprocessing, 1=closing)
-    DEFAULT_TOOL = 10  # Default Tool Effect (ex: PaintEffect, RectangleEffect, etc.)
-    DEFAULT_RADIUS = 11  # Default radius for the PaintEffect
+    DEFAULT_TOOL = 10  # Default Tool Effect (PaintEffect or RectangleEffect). The panel selects the equivalent tool of the Segment Editor
+    DEFAULT_RADIUS = 11  # Default radius (mm) for the PaintEffect
 
     allowedCombinations = \
         (("UNDEFINED", "UNDEFINEDTYPE", 0, 0, 0, -INF, INF, -INF, INF, 0, "PaintEffect", 8),

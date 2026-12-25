@@ -1,5 +1,5 @@
 '''Body Composition is a Slicer module that allows to segment different parts of the lungs in a manual or semi-automatic basis
-with the help of a customized Slicer Editor.
+with the help of the Slicer Segment Editor.
 It also performs a set of operations to analyze the different structures of
 the volume based on its label map, like Area, Mean, Std.Dev., etc.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
@@ -8,16 +8,15 @@ import os
 import time
 import numpy as np
 import logging
-from collections import OrderedDict
 
 import qt, vtk, ctk, slicer
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.logic import Util
 from CIP_BodyComposition_logic import BodyCompositionParameters
-from CIP.ui import CaseReportsWidget
-import CIP.ui as CIPUI
+from CIP.ui import CaseReportsWidget, LabelmapSegmentEditor
 
 class CIP_BodyComposition(ScriptedLoadableModule):
     """Module that allows to segment different parts of the lungs in a manual or semi-automatic basis"""
@@ -39,48 +38,26 @@ class CIP_BodyComposition(ScriptedLoadableModule):
 ######################################
 # CIP_BodyCompositionWidget
 #######################################
-class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
-    """GUI object"""
+class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
+    """GUI object.
+    The structures are painted in a segmentation (one segment for each structure), which is copied to a labelmap where the value of
+    each voxel is the CIP code of the structure. The analysis is done with the labelmap"""
 
-    __preventDialogs__ = False
-    # @property
-    # def preventDialogs(self):
-    #     return self.__preventDialogs__
-    #
-    # @preventDialogs.setter
-    # def preventDialogs(self, value):
-    #     print ("Instance: ", self)
-    #     self.__preventDialogs__ = value
+    # The segmentations of this module have this attribute, and a reference to their labelmap
+    SEGMENTATION_ATTRIBUTE = "CIP_BodyComposition"
+    LABELMAP_REFERENCE_ROLE = "CIP_BodyComposition.Labelmap"
+
+    # Tools of the Segment Editor
+    EDITOR_EFFECTS = ["Paint", "Draw", "Erase", "Threshold", "Grow from seeds", "Scissors"]
 
     def __init__(self, parent):
         """Widget constructor (existing module)"""
         ScriptedLoadableModuleWidget.__init__(self, parent)
-        if not parent:
-            self.parent = slicer.qMRMLWidget()
-            self.parent.setLayout(qt.QVBoxLayout())
-            self.parent.setMRMLScene(slicer.mrmlScene)
-        else:
-            self.parent = parent
-        self.layout = self.parent.layout()
-
-        # We have to define here the callback functions in order that we can access the node info in the events.
-        # More info: http://www.slicer.org/slicerWiki/index.php/Documentation/Nightly/Developers/FAQ/Python_Scripting#How_can_I_access_callData_argument_in_a_VTK_object_observer_callback_function
-        from functools import partial
-        def onNodeAdded(self, caller, eventId, callData):
-            """Node added to the Slicer scene"""
-            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode':
-                if SlicerUtil.IsDevelopment:
-                    logging.debug ("DEBUG: New node node added to scene: {0}".format(callData.GetName()))
-                self.checkMasterAndLabelMapNodes()
-
-        self.onNodeAdded = partial(onNodeAdded, self)
-        self.onNodeAdded.CallDataType = vtk.VTK_OBJECT
-        self.nodeObserver = None
+        VTKObservationMixin.__init__(self)
 
         # Fields that are saved in the Reports Widget
         self.storedColumnNames = ["date", "caseId", "regionType", "label", "count", "area",
                                   "min", "max", "mean", "std", "median", "numSlices"]
-
 
     def setup(self):
         """Init the widget """
@@ -89,9 +66,11 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.lastAnalysisResults = None
 
         self.colorTableNode = None
-        self.disableEvents = False
+        self.isActive = False           # The user is in the module
+        self.updatingGUI = False        # The controls are being modified by the program
+        self.isLabelmapOutdated = False # The segmentation was modified after the last time that it was copied to the labelmap
+        self.savedDisplays = {}         # Contrast that the volumes had before the module modified it
         self.labelMapSlices = {}  # Dict. with the slices that contain data for each label in a label map volume
-        self.statistics = {}  # Dictionary with all the statistics calculated for a volume
 
         # Create the appropiate color maps for each type of segmentation
         self.__loadColormapNode__()
@@ -99,6 +78,22 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.iconsPath = SlicerUtil.CIP_ICON_DIR  # Imported from CIP library
 
         self.labelmapNodeNameExtension = Util.get_cip_extension("interactiveBodyCompositionLabelMap", include_file_extension=False)
+
+        ####################
+        # Volumes selection
+        self.volumesCollapsibleButton = ctk.ctkCollapsibleButton()
+        self.volumesCollapsibleButton.text = "Volumes"
+        self.layout.addWidget(self.volumesCollapsibleButton)
+        self.volumesLayout = qt.QFormLayout(self.volumesCollapsibleButton)
+
+        self.volumeSelector = self.__createVolumeSelector__("vtkMRMLScalarVolumeNode", "volumeSelector")
+        self.volumeSelector.setToolTip("Volume to analyze")
+        self.volumesLayout.addRow("CT volume:", self.volumeSelector)
+
+        self.labelmapSelector = self.__createVolumeSelector__("vtkMRMLLabelMapVolumeNode", "labelmapSelector")
+        self.labelmapSelector.noneDisplay = "New labelmap"
+        self.labelmapSelector.setToolTip("Labelmap where the structures are stored. Select an existing one to continue editing it")
+        self.volumesLayout.addRow("Labelmap:", self.labelmapSelector)
 
         ####################
         # Place the main paramteres (region and type selection)
@@ -133,7 +128,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         # Sync labelmaps button
         self.btnRefresh2 = ctk.ctkPushButton()
         self.btnRefresh2.text = "  Sync labelmap info"
-        self.btnRefresh2.toolTip = "Load the labelmap information that has been painted"
+        self.btnRefresh2.toolTip = "Copy the structures that have been painted to the labelmap. It is also done shortly after each change"
         self.btnRefresh2.setIcon(qt.QIcon("{0}/Reload.png".format(self.iconsPath)))
         self.btnRefresh2.setIconSize(qt.QSize(20, 20))
         self.btnRefresh2.setStyleSheet("font-weight:bold; font-size:12px")
@@ -185,7 +180,10 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.analysisButton.setIconSize(qt.QSize(24, 24))
         self.structuresLayout.addWidget(self.analysisButton, 3, 2)
 
-        # Create and embed the Slicer Editor
+        # Create and embed the Segment Editor
+        self.editorCollapsibleButton = ctk.ctkCollapsibleButton()
+        self.editorCollapsibleButton.text = "Edit the structures"
+        self.layout.addWidget(self.editorCollapsibleButton)
         self.__createSegmentEditorWidget__()
 
         # Statistics table
@@ -205,7 +203,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         # Start analysis button (duplicated)
         self.btnAnalysis2 = ctk.ctkPushButton()
         self.btnAnalysis2.text = "Start analysis"
-        self.analysisButton.toolTip = "Calculate the main statistics for each structure in the volume"
+        self.btnAnalysis2.toolTip = "Calculate the main statistics for each structure in the volume"
         self.btnAnalysis2.setStyleSheet("font-weight:bold; font-size:14px")
         self.btnAnalysis2.setIcon(qt.QIcon("{0}/search.png".format(self.iconsPath)))
         self.btnAnalysis2.setIconSize(qt.QSize(24, 24))
@@ -253,33 +251,26 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         # Add vertical spacer
         self.layout.addStretch(1)
 
-        # Check for updates in CIP
-        # autoUpdate = SlicerUtil.settingGetOrSetDefault("CIP_BodyComposition", "AutoUpdate", 1)
-        # uw = CIPUI.AutoUpdateWidget(parent=self.parent, autoUpdate=autoUpdate)
-        # uw.addAutoUpdateCheckObserver(self.onAutoUpdateStateChanged)
-
         SlicerUtil.changeLayoutToAxial()
 
         # Load the correct values for the types combo box
         self.__loadTypesComboBox__(self.logic.getRegionStringCodeItem(self.logic.getAllowedCombinations()[0]))
 
-        # Init state
-        self.resetModuleState()
+        # Buttons that need a volume, and what they do
+        self.volumeButtonsToolTips = dict((button, button.toolTip) for button in (
+            self.btnRefresh2, self.saveLabelmapButton, self.analysisButton, self.btnAnalysis2, self.btnGoToNextStructure,
+            self.btnGoToPreviousStructure))
 
-        self.preventSavingState = False
-        self.saveStateBeforeEnteringModule()
-        self.preventSavingState = True
-
-        # Try to select the default volume
-        self.checkMasterAndLabelMapNodes()
+        # Timers to handle all the changes that are done together only once
+        self.checkTimer = self.__createTimer__(0, self.__onCheckTimer__)
+        self.labelmapTimer = self.__createTimer__(1000, self.updateLabelmap)
 
         # Connections
         # Recall: we are not connecting here typeComboBox because its items will be loaded dynamically in "__loadTypesComboBox__" method
+        self.volumeSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onVolumeSelected)
+        self.labelmapSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onLabelmapSelected)
         self.regionComboBox.connect("currentIndexChanged (int)", self.onCbRegionCurrentIndexChanged)
-        # Listen for new nodes
-        self.nodeObserver = slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.onNodeAdded)
         self.btnRefresh2.connect("clicked()", self.onBtnSyncLabelmapClicked)
-        # self.btnRefresh.connect("clicked()", self.onBtnRefreshClicked)
         self.saveLabelmapButton.connect("clicked()", self.onSaveLabelmapClicked)
         self.analysisButton.connect("clicked()", self.onBtnAnalysisClicked)
         self.btnAnalysis2.connect("clicked()", self.onBtnAnalysisClicked)
@@ -287,208 +278,103 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.btnGoToPreviousStructure.connect("clicked()", self.onBtnPrevClicked)
         self.reportsWidget.addObservable(self.reportsWidget.EVENT_SAVE_BUTTON_CLICKED, self.onSaveReport)
 
-        slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__)
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__)
 
+        self.__linkViews__()
         self.refreshGUI()
 
-        self.__setupCompositeNodes__()
+    def __createVolumeSelector__(self, nodeType, objectName):
+        """Create a combobox to select a volume"""
+        selector = slicer.qMRMLNodeComboBox()
+        selector.objectName = objectName
+        selector.nodeTypes = [nodeType]
+        selector.showChildNodeTypes = False
+        selector.selectNodeUponCreation = False
+        selector.noneEnabled = True
+        selector.addEnabled = False
+        selector.removeEnabled = False
+        selector.renameEnabled = False
+        selector.setMRMLScene(slicer.mrmlScene)
+        return selector
+
+    def __createTimer__(self, milliseconds, callback):
+        """Create a timer that is launched once, "milliseconds" after the last call to start()"""
+        timer = qt.QTimer()
+        timer.setSingleShot(True)
+        timer.setInterval(milliseconds)
+        timer.connect("timeout()", callback)
+        return timer
 
     def enter(self):
         """Method that is invoked when we switch to the module in slicer user interface"""
-        if self.nodeObserver is None:
-            self.nodeObserver = slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.onNodeAdded)
-        self.saveStateBeforeEnteringModule()
-        self.checkMasterAndLabelMapNodes()
+        if self.isActive:
+            return
+        self.isActive = True
+        self.editor.enter()
+        # Listen for new volumes and for changes in the volume that the user is watching
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAdded__)
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndImportEvent, self.__onViewsModified__)
+        for node in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            self.addObserver(node, vtk.vtkCommand.ModifiedEvent, self.__onViewsModified__)
+        self.checkVolumes()
+        self.__setStructureProperties__()
 
     def exit(self):
-        # Remove the nodeAdded observer while we are not in the module
-        slicer.mrmlScene.RemoveObserver(self.nodeObserver)
-
-        # Remove any selected tools in the editor by "clicking in the arrow button"
-        self.editorWidget.resetInterface()
-        # widget = slicer.modules.cip_bodycomposition.widgetRepresentation()
-        # if widget:
-        #     SlicerUtil.findChild(widget=widget, name="DefaultToolToolButton").click()
-
-        # Restore the state that was active when the user entered the module
-        self.restoreStateBeforeExitingModule()
-
-
-    def resetModuleState(self):
-        """ Reset all the module state variables
-        """
-        self.savedVolumeID = None  # Active grayscale volume ID
-        self.savedLabelmapID = None  # Active labelmap node ID
-        self.savedLabelmapOpacity = None  # Labelmap opacity
-        self.savedContrastLevel = (None, None)  # Contrast window/level that the user had when entering the module
-        self.editorWidget.resetInterface()
-
-    def saveStateBeforeEnteringModule(self):
-        """Save the state of the module regarding labelmap, etc. This state will be saved/loaded when
-        exiting/entering the module
-        """
-        SlicerUtil.logDevelop("Saving module state...", includePythonConsole=False)
-        if self.preventSavingState:
-            # Avoid that the first time that the module loads, the state is saved twice
-            self.preventSavingState = False
-            SlicerUtil.logDevelop("State saving cancelled", includePythonConsole=False)
+        """Method that is invoked when the user leaves the module"""
+        if not self.isActive:
             return
+        self.isActive = False
+        self.checkTimer.stop()
+        self.removeObserver(slicer.mrmlScene, slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAdded__)
+        self.removeObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndImportEvent, self.__onViewsModified__)
+        self.removeObservers(self.__onViewsModified__)
+        self.editor.exit()
+        self.__closeSegmentation__()
+        self.__restoreDisplays__()
 
-        # Get the active volume (it it exists)
-        activeVolumeId = SlicerUtil.getFirstActiveVolumeId()
-        SlicerUtil.logDevelop("Active volume: {}".format(activeVolumeId), includePythonConsole=True)
-        if activeVolumeId is None:
-            # Reset state
-            self.resetModuleState()
-        else:
-            # There is a Volume loaded. Save state
-            try:
-                self.savedVolumeID = activeVolumeId
-                displayNode = SlicerUtil.getNode(activeVolumeId).GetDisplayNode()
-                self.savedContrastLevel = (displayNode.GetWindow(), displayNode.GetLevel())
+    def cleanup(self):
+        """The module will not be used any more"""
+        self.exit()
+        self.checkTimer.stop()
+        self.labelmapTimer.stop()
+        self.volumeSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onVolumeSelected)
+        self.labelmapSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onLabelmapSelected)
+        self.removeObservers()
+        self.editor.cleanup()
+        self.reportsWidget.cleanup()
+        self.reportsWidget = None
 
-                activeLabelmapId = SlicerUtil.getFirstActiveLabelmapId()
-                self.savedLabelmapID = activeLabelmapId
-                SlicerUtil.logDevelop("Saved volume {} and labelmap {}".format(self.savedVolumeID, self.savedLabelmapID)
-                                      , includePythonConsole=True)
-                if activeLabelmapId is None:
-                    self.savedLabelmapOpacity = None
-                else:
-                    self.savedLabelmapOpacity = SlicerUtil.getLabelmapOpacity()
-            except:
-                Util.print_last_exception()
-                # Not action really needed
-                pass
+    def __restoreDisplays__(self):
+        """Restore the contrast that the volumes had before the module modified it"""
+        for displayNode, (isAuto, window, level) in self.savedDisplays.items():
+            if displayNode.GetScene() is not None:
+                displayNode.SetAutoWindowLevel(False)
+                displayNode.SetWindowLevel(window, level)
+                displayNode.SetAutoWindowLevel(isAuto)
+        self.savedDisplays = {}
 
-
-    def restoreStateBeforeExitingModule(self):
-        """Load the last state of the module when the user exited (labelmap, opacity, contrast window, etc.)
-        """
-        try:
-            if self.savedVolumeID:
-                # There is a previously saved valid state.
-                SlicerUtil.setActiveVolumeIds(self.savedVolumeID)
-                SlicerUtil.changeContrastWindow(self.savedContrastLevel[0], self.savedContrastLevel[1])
-                if self.savedLabelmapID:
-                    # There was a valid labelmap. Restore it
-                    # SlicerUtil.setActiveVolumeIds(None, self.savedLabelmapID)
-                    # Restore previous labelmap opacity
-                    SlicerUtil.changeLabelmapOpacity(self.savedLabelmapOpacity)
-                # else:
-                #     # Hide labelmap
-                #     SlicerUtil.logDevelop("Hiding labelmap", includePythonConsole=True)
-                #     SlicerUtil.displayLabelmapVolume(None)
-            # else:
-            #     # Hide labelmap
-            #     SlicerUtil.logDevelop("No volume saved. Hiding labelmap", includePythonConsole=True)
-            #     SlicerUtil.displayLabelmapVolume(None)
-
-            # Always hide labelmap. Slicer seems to display a labelmap even without noone saying it!
-            # Maybe it's related with the Editor behavior, but just in case we force it and leave the other modules
-            # to activate their own labelmaps when needed
-            # SlicerUtil.displayLabelmapVolume(None)
-        except:
-            Util.print_last_exception()
-            pass
-
-
-
-    def __setupCompositeNodes__(self):
-        """Init the CompositeNodes so that the first one (typically Red) listen to events when the node is modified,
-        and all the nodes are linked by default"""
-        nodes = slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode")
-        for node in nodes:
-            # Listen for Modified event (it will be launched several times, but still better than NodeAddedEvent)
-            # compositeNode.AddObserver(vtk.vtkCommand.ModifiedEvent, self.onCompositeNodeModified)
-            #     #slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.onCompositeNodeModified)    This one is not triggered when applied to a node
-
-            # Link the nodes by default
+    def __linkViews__(self):
+        """Link all the 2D views by default"""
+        for node in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
             node.SetLinkedControl(True)
 
-        slicer.app.applicationLogic().PropagateVolumeSelection(0)
-
     def __createSegmentEditorWidget__(self):
-        """Create and initialize a customize Slicer Editor which contains just some the tools that we need for the segmentation"""
-        
-        import qSlicerSegmentationsModuleWidgetsPythonQt
-        self.segmentEditorWidget = qSlicerSegmentationsModuleWidgetsPythonQt.qMRMLSegmentEditorWidget()
-        self.segmentEditorWidget.setMaximumNumberOfUndoStates(10)
-        self.segmentEditorWidget.setMRMLScene(slicer.mrmlScene)
-        self.segmentEditorWidget.unorderedEffectsVisible = False
-        self.segmentEditorWidget.setEffectNameOrder(['Paint', 'Draw', 'Erase', 'Threshold', 'Grow from seeds',  'Scissors'])
-        self.layout.addWidget(self.segmentEditorWidget)       
-
-        # Hide label selector by default
-        #self.editorWidget.toolsColor.frame.visible = False
-        # Uncollapse Volumes selector by default
-        #self.editorWidget.volumes.collapsed = False
-        #self.editorWidget.changePaintEffectRadius(5)
-
-        # Refresh labelmap info button
-        # self.btnRefresh = ctk.ctkPushButton()
-        # self.btnRefresh.text = "  Refresh labelmap info"
-        # self.btnRefresh.toolTip = "Load the labelmap information that has been painted"
-        # self.btnRefresh.setIcon(qt.QIcon("{0}/Reload.png".format(self.iconsPath)))
-        # self.btnRefresh.setIconSize(qt.QSize(20, 20))
-        # self.btnRefresh.setStyleSheet("font-weight:bold; font-size:12px")
-        # self.btnRefresh.setFixedWidth(200)
-
-        # Remove structures frame ("Per-Structure Volumes section)
-        #self.editorWidget.helper.structuresFrame.visible = False
-        # self.editorWidget.helper.masterSelectorFrame.layout().addWidget(self.btnRefresh)
-        # Remove current listeners for helper box and override them
-        #self.editorWidget.helper.masterSelector.disconnect("currentNodeChanged(vtkMRMLNode*)")
-        # Force to select always a node. It is important to do this at this point, when the events are disconnected,
-        # because otherwise the editor would display the color selector (just noisy for the user)
-        #self.editorWidget.helper.masterSelector.noneEnabled = False
-        # Listen to the event when there is a Master Node selected in the HelperBox
-        #self.editorWidget.helper.masterSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onMasterNodeSelect)
-
-    def __collapseEditorWidget__(self, collapsed=True):
-        """Collapse/expand the items in EditorWidget"""
-        self.editorWidget.volumes.collapsed = collapsed
-        self.editorWidget.editLabelMapsFrame.collapsed = collapsed
-
-    # def __createColorNodes__(self):
-    #     """Create a color map from the main params structure (if it does not exist yet)"""
-    #     colorNodes = slicer.mrmlScene.GetNodesByName("BodyCompositionColorMap")
-    #     if colorNodes.GetNumberOfItems() == 0:
-    #         # Create the blank structure
-    #         storageNode = slicer.mrmlScene.CreateNodeByClass('vtkMRMLColorTableStorageNode')
-    #         colorTableNode = slicer.mrmlScene.CreateNodeByClass('vtkMRMLColorTableNode')
-    #         slicer.mrmlScene.AddNode(colorTableNode)
-    #         slicer.mrmlScene.AddNode(storageNode)
-    #         colorTableNode.SetName("BodyCompositionColorMap")
-    #         colorTableNode.AddAndObserveStorageNodeID(storageNode.GetID())
-    #         storageNode.SetFileName(
-    #             "{0}/{1}".format(SlicerUtil.CIP_RESOURCES_DIR, "BodyCompositionColorMap.ctbl"))  # Blank file
-    #         storageNode.ReadData(colorTableNode)
-    #
-    #         # Reserve all the possible combinations (11111111 11111111 = 65535)
-    #         #             colorTableNode.SetNumberOfColors(65535)
-    #         #
-    #         #             # Set colors where it is required
-    #         #             for item in self.logic.getAllowedCombinations():
-    #         #                 code = self.logic.getIntCodeItem(item)
-    #         #                 r = self.logic.getRedItem(item)
-    #         #                 g = self.logic.getGreenItem(item)
-    #         #                 b = self.logic.getBlueItem(item)
-    #         #                 chestRegLabel = self.logic.getRegionStringCodeItem(item)
-    #         #                 chestTypeLabel = self.logic.getTypeStringCodeItem(item)
-    #         #                 label = "{0}-{1}".format(chestRegLabel, chestTypeLabel)
-    #         #                 colorTableNode.SetColor(code, label, r, g, b)
-    #         #
-    #         #             # Special case: Undefined label will have no opacity
-    #         #             colorTableNode.SetOpacity(0,0)
-    #
-    #         self.colorTableNode = colorTableNode
-    #     else:
-    #         # Node already exists (just in development mode)
-    #         self.colorTableNode = SlicerUtil.getNode("BodyCompositionColorMap")
+        """Create the Segment Editor with just the tools that we need for the segmentation"""
+        self.editor = LabelmapSegmentEditor(self.editorCollapsibleButton, "CIP_BodyComposition", self.EDITOR_EFFECTS)
+        # The segments are created when the structure is selected in the comboboxes
+        self.editor.widget.setAddRemoveSegmentButtonsVisible(False)
+        self.editor.widget.setSwitchToSegmentationsButtonVisible(False)
+        self.editor.widget.setSpecifyGeometryButtonVisible(False)
+        # The user can paint each structure just in the voxels that have the right intensity
+        for item in self.logic.getAllowedCombinations():
+            self.editor.setIntensityRange(self.logic.getIntCodeItem(item), self.logic.getEditableRange(item))
+        self.editor.addObservable(self.editor.EVENT_LABEL_SELECTED, self.onLabelSelected)
 
     def __loadColormapNode__(self):
         """ Load the colormap node for the bodycomposition structures and set the value to the self.colorTableNode property
         """
+        if self.colorTableNode is not None and self.colorTableNode.GetScene() is not None:
+            return
         colorTableNodes = slicer.util.getNodes("CIP_BodyComposition_ColorMap*")
 
         if len(colorTableNodes) == 0:
@@ -498,121 +384,166 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         else:
             self.colorTableNode = list(colorTableNodes.values())[0]
 
+    #############################################
+    # Volumes
+    #############################################
+    def getCurrentGrayscaleNode(self):
+        """Get the grayscale node that is currently active in the widget"""
+        return self.editor.sourceVolume
 
+    def getCurrentSegmentationNode(self):
+        """Get the segmentation that is being edited, or None"""
+        return self.editor.segmentationNode if self.editor.sourceVolume is not None else None
 
-    def checkMasterAndLabelMapNodes(self, forceSlicesReload=False):
-        """Set an appropiate MasterNode LabelMapNode to the Editor.
-        The options are:
-            - There is no masterNode node => try to load the one that the user is watching right now, and go on if so.
-            - There is masterNode node and there is no label map => create a default label map node with the name "MasterNodeName_bodyComposition" and set the BodyCompositionColorMap
-            - There is masterNode node and there is label map => check if the name of the label map is "MasterNodeName_bodyComposition".
-                - If so: set this one
-                - Otherwise: create a new labelmap with the name 'MasterNodeName_bodyComposition' """
+    def getCurrentLabelMapNode(self):
+        """Get the labelmap node that is currently active in the widget. None if nothing has been painted yet in a new labelmap"""
+        segmentationNode = self.getCurrentSegmentationNode()
+        return segmentationNode.GetNodeReference(self.LABELMAP_REFERENCE_ROLE) if segmentationNode is not None else None
 
-        # if self.disableEvents: return     # To avoid infinite loops
-
-        self.__loadColormapNode__()  # Recreate color map node when necessary (for example if the user closed the scene)
-        # if SlicerUtil.IsDevelopment: print ("DEBUG: Entering checkMasterAndLabelMapNodes")
-
-        if self.editorWidget.masterVolume:
-            masterNode = self.editorWidget.masterVolume
-            # if SlicerUtil.IsDevelopment: print ("DEBUG: Master node in Editor = " + masterNode.GetName())
-        else:
-            # if SlicerUtil.IsDevelopment: print ("DEBUG: No master node in Editor. Retrieving from scene...")
-            masterNode = self.getCurrentMasterNodeFromGUI()
-
-        if not masterNode:
-            # if SlicerUtil.IsDevelopment: print ("DEBUG: Still not master node. Exit")
-            # There is no any volume node that the user is watching
-            return
-
-        self.disableEvents = True
-
-        labelmapName = "{0}{1}".format(masterNode.GetName(), self.labelmapNodeNameExtension)
-        labelMapNode = self.editorWidget.labelmapVolume
-        if labelMapNode and labelMapNode.GetName() == labelmapName:
-            SlicerUtil.logDevelop("DEBUG: changing to labelmap " + labelmapName, includePythonConsole=True)
-        else:
-            # First, try to search for an exact pattern "MASTER_bodycomposition"
-            # nodes = slicer.util.getNodes(ext)
-            # # If not found, search for a label map with a pattern "MASTER_bodycomposition[X]"
-            # if len(nodes) == 0:
-            #     nodes = slicer.util.getNodes("{0}*".format(ext))
-            # if len(nodes) > 0:
-            #     labelMapNode = nodes.values()[0]
-            # else:
-            # Create new label map
-            labelMapNode = slicer.modules.volumes.logic().CreateAndAddLabelVolume(slicer.mrmlScene, masterNode, labelmapName)
-            # Make sure the name of the labelmap is correct
-            labelMapNode.SetName(labelmapName)
-            # Make sure the labelmap is the active one
-            SlicerUtil.setActiveVolumeIds(masterNode.GetID(), labelMapNode.GetID())
-
-        # Collapse the labelmaps panel and expand the editor tools
-        self.editorWidget.volumes.collapsed = True
-        self.editorWidget.editLabelMapsFrame.collapsed = False
-
-        displayNode = labelMapNode.GetDisplayNode()
-        if displayNode:
-            # if SlicerUtil.IsDevelopment: print "Setting color for display node: " + displayNode.GetName()
-            displayNode.SetAndObserveColorNodeID(self.colorTableNode.GetID())
-            SlicerUtil.changeLabelmapOpacity(0.5)
-        else:
-            SlicerUtil.logDevelop("There is no DisplayNode for label map " + labelMapNode.GetName(), includePythonConsole=True)
-            return
-
-        # slicer.app.applicationLogic().PropagateVolumeSelection(0)
-
-
-        # self.editorWidget.helper.setVolumes(masterNode, labelMapNode)
-        self.setCurrentGrayscaleNode(masterNode)
-        self.setCurrentLabelMapNode(labelMapNode)
-        self.editorWidget.helper.setVolumes(masterNode, labelMapNode)
-
-
-        # Required operations to have Editor working
-        # The first paragraph is needed to enable "painting" in the volume
-        #         selectionNode = slicer.app.applicationLogic().GetSelectionNode()
-        #         selectionNode.SetReferenceActiveVolumeID( masterNode.GetID() )
-        #         selectionNode.SetReferenceActiveLabelVolumeID( labelMapNode.GetID() )
-        #         self.editorWidget.helper.editUtil.getParameterNode().Modified()
-        #
-        #         parameterNode = self.editorWidget.helper.editUtil.getParameterNode()
-        #         mode = parameterNode.GetParameter("propagationMode")
-        #         if mode != str(slicer.vtkMRMLApplicationLogic.AllLayers):
-        #             mode = str(slicer.vtkMRMLApplicationLogic.AllLayers)
-        #             parameterNode.SetParameter( "propagationMode", mode )
-        #             slicer.app.applicationLogic().PropagateVolumeSelection(mode, 0)
-        #
-
-
-        # Calculate the slices that contain data for each label map (when neccesary)
-        self.__sliceChecking__(labelMapNode, forceSlicesReload)
-
-        # Set the appropiate default values for the editor
-        self.__setStructureProperties__()
-
-        slicer.app.applicationLogic().FitSliceToAll()
-        self.disableEvents = False
+    def checkVolumes(self):
+        """Work with the volume that the user is watching. If it does not have a labelmap yet, look for it in the scene"""
+        volumeNode = self.__getDisplayedVolume__()
+        currentNode = self.getCurrentGrayscaleNode()
+        if volumeNode is not None and volumeNode != currentNode:
+            self.setCurrentGrayscaleNode(volumeNode)
+        elif currentNode is not None and self.getCurrentSegmentationNode() is None:
+            # The segmentation was removed when the user left the module, or in another module
+            self.setCurrentGrayscaleNode(currentNode)
+        elif currentNode is not None and self.getCurrentLabelMapNode() is None and not self.isLabelmapOutdated:
+            labelmapNode = self.__findLabelmap__(currentNode)
+            if labelmapNode is not None:
+                self.setCurrentLabelMapNode(labelmapNode)
         self.refreshGUI()
 
-    def getCurrentMasterNodeFromGUI(self):
-        """Try to get the node that the user is watching right now in the GUI"""
-        scene = slicer.mrmlScene
-        masterNode = None
-
-        try:
-            # Get CompositeNode for the first slice (usually "Red" one)
-            compositeNode = scene.GetNthNodeByClass(0, "vtkMRMLSliceCompositeNode")
-            bgID = compositeNode.GetBackgroundVolumeID()
-            if bgID:
-                # There is a master volume loaded
-                masterNode = slicer.mrmlScene.GetNodeByID(bgID)
-                return masterNode
-        except Exception as ex:
-            print("Default node could not be loaded")
-            print(ex)
+    def __getDisplayedVolume__(self):
+        """Get the volume that the user is watching right now, or None"""
+        volumeID = SlicerUtil.getFirstActiveVolumeId()
+        node = slicer.mrmlScene.GetNodeByID(volumeID) if volumeID else None
+        if node is None or node.GetClassName() != "vtkMRMLScalarVolumeNode" or node.GetImageData() is None:
             return None
+        return node
+
+    def __findSegmentation__(self, volumeNode):
+        """Get the segmentation of a volume that was created by this module, or None"""
+        for node in slicer.util.getNodesByClass("vtkMRMLSegmentationNode"):
+            if node.GetAttribute(self.SEGMENTATION_ATTRIBUTE) \
+                    and node.GetNodeReference(node.GetReferenceImageGeometryReferenceRole()) == volumeNode:
+                return node
+        return None
+
+    def __findLabelmap__(self, volumeNode):
+        """Get the labelmap of a volume that was loaded from disk, or None. The only link between them is the name of the file, so
+        the labelmap is not used if there is any doubt. In that case, the user has to select it"""
+        if sum(node.GetName() == volumeNode.GetName() for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")) > 1:
+            return None
+        name = volumeNode.GetName() + self.labelmapNodeNameExtension
+        nodes = [node for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode") if node.GetName() == name]
+        if len(nodes) != 1 or slicer.modules.volumes.logic().CheckForLabelVolumeValidity(volumeNode, nodes[0]):
+            return None
+        return nodes[0]
+
+    def setCurrentGrayscaleNode(self, node):
+        """Work with a volume, using its labelmap if there is any. The current labelmap is updated before.
+        :param node: vtkMRMLScalarVolumeNode or None"""
+        self.__closeSegmentation__()
+        self.__loadColormapNode__()  # Recreate color map node when necessary (for example if the user closed the scene)
+        self.editor.setColorNode(self.colorTableNode)
+        self.editor.setSourceVolume(node)
+        if node is None:
+            self.editor.widget.setSegmentationNode(None)
+        else:
+            segmentationNode = self.__findSegmentation__(node)
+            if segmentationNode is None:
+                self.setCurrentLabelMapNode(self.__findLabelmap__(node))
+            else:
+                self.editor.widget.setSegmentationNode(segmentationNode)
+                self.editor.widget.setSourceVolumeNode(node)
+                self.__initSegmentation__()
+                # It could have been modified in another module
+                self.isLabelmapOutdated = True
+                self.labelmapTimer.start()
+            self.editor.segmentationNode.GetDisplayNode().SetVisibility(True)
+            if self.__getDisplayedVolume__() != node:
+                SlicerUtil.displayBackgroundVolume(node.GetID())
+            slicer.app.applicationLogic().FitSliceToAll()
+        self.refreshGUI()
+
+    def setCurrentLabelMapNode(self, node):
+        """Edit the structures of a labelmap in the current volume. The current labelmap is updated before.
+        :param node: vtkMRMLLabelMapVolumeNode, or None to start a new one
+        :return: False if the labelmap does not have the same geometry as the volume"""
+        self.updateLabelmap()
+        try:
+            self.editor.loadLabelmap(node, self.getCurrentSegmentationNode())
+        except ValueError as ex:
+            slicer.util.errorDisplay(str(ex), windowTitle="Labelmap not valid")
+            self.refreshGUI()
+            return False
+        self.editor.segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, node.GetID() if node is not None else None)
+        self.__initSegmentation__()
+        if node is not None:
+            # The segmentation is displayed instead of the labelmap
+            for compositeNode in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
+                if compositeNode.GetLabelVolumeID() == node.GetID():
+                    compositeNode.SetLabelVolumeID(None)
+        self.refreshGUI()
+        return True
+
+    def __initSegmentation__(self):
+        """There is a new segmentation in the editor"""
+        segmentationNode = self.editor.segmentationNode
+        segmentationNode.SetAttribute(self.SEGMENTATION_ATTRIBUTE, "1")
+        self.isLabelmapOutdated = False
+        self.labelMapSlices = {}
+        self.removeObservers(self.__onSegmentationModified__)
+        for event in (slicer.vtkSegmentation.SourceRepresentationModified, slicer.vtkSegmentation.SegmentRemoved):
+            self.addObserver(segmentationNode.GetSegmentation(), event, self.__onSegmentationModified__)
+        self.__setStructureProperties__()
+
+    def __closeSegmentation__(self):
+        """Finish the edition of the current segmentation"""
+        self.updateLabelmap()
+        self.labelmapTimer.stop()
+        self.removeObservers(self.__onSegmentationModified__)
+        segmentationNode = self.getCurrentSegmentationNode()
+        if segmentationNode is not None:
+            if self.getCurrentLabelMapNode() is None:
+                # Nothing was painted
+                self.editor.widget.setSegmentationNode(None)
+                slicer.mrmlScene.RemoveNode(segmentationNode)
+            elif self.isActive:
+                # The user is going to work with another volume
+                segmentationNode.GetDisplayNode().SetVisibility(False)
+
+    def updateLabelmap(self):
+        """Copy the segmentation to the labelmap if it was modified
+        :return: labelmap node (None if nothing has been painted)"""
+        self.labelmapTimer.stop()
+        segmentationNode = self.getCurrentSegmentationNode()
+        if segmentationNode is None:
+            return None
+        labelmapNode = self.getCurrentLabelMapNode()
+        if self.isLabelmapOutdated:
+            try:
+                exportedNode = self.editor.exportLabelmap(labelmapNode)
+            except ValueError as ex:
+                # Segments that were added in another module
+                self.isLabelmapOutdated = False
+                slicer.util.errorDisplay("The labelmap was not updated. {}".format(ex), windowTitle="Labelmap not updated")
+                return labelmapNode
+            self.isLabelmapOutdated = False
+            self.labelMapSlices = {}
+            if labelmapNode is None:
+                labelmapNode = exportedNode
+                labelmapNode.SetName(slicer.mrmlScene.GenerateUniqueName(
+                    self.getCurrentGrayscaleNode().GetName() + self.labelmapNodeNameExtension))
+                segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, labelmapNode.GetID())
+                self.refreshGUI()
+        return labelmapNode
+
+    #############################################
+    # Structures
+    #############################################
 
     def __loadTypesComboBox__(self, regionCode):
         """Load the combobox with allowed types for a selected region"""
@@ -637,36 +568,38 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
             self.typeComboBox.currentIndex = self.previouslySelectedTypeIndex
 
         self.typeComboBox.connect("currentIndexChanged (int)", self.onCbTypeCurrentIndexChanged)
-        self.__setStructureProperties__()
+
+    def getCurrentStructure(self):
+        """Region and type that are selected in the comboboxes"""
+        return self.regionComboBox.itemData(self.regionComboBox.currentIndex), self.typeComboBox.itemData(self.typeComboBox.currentIndex)
 
     def __setStructureProperties__(self):
-        """Set the current label color, threshold and window for the selected combination Region-Type"""
-        # masterNode = self.editorWidget.masterVolume
-        masterNode = self.getCurrentGrayscaleNode()
-        if not masterNode:
+        """Select the segment, the tool and the contrast window for the selected combination Region-Type"""
+        volumeNode = self.getCurrentGrayscaleNode()
+        if not self.isActive or self.updatingGUI or volumeNode is None or self.getCurrentSegmentationNode() is None:
             return
+        region, ctype = self.getCurrentStructure()
+        label = self.logic.getIntCodeItem(self.logic.getItem(region, ctype))
 
-        region = self.regionComboBox.itemData(self.regionComboBox.currentIndex)
-        ctype = self.typeComboBox.itemData(self.typeComboBox.currentIndex)
-        label = '{0}-{1}'.format(region, ctype)
-
-        # Get the color id for this value
-        color = self.colorTableNode.GetColorIndexByName(label)
-
-        if color == -1:
-            print("Color not found for label '{0}'. Default label set".format(label))
-            color = 0  # Undefined label if not found
-
-        self.editorWidget.toolsColor.colorSpin.setValue(color)
-
-        # Set the threshold
-        crange = self.logic.getThresholdRange(region, ctype)
-        self.editorWidget.toolsBox.setThresholds(crange[0], crange[1])
+        self.updatingGUI = True
+        try:
+            if label == 0:
+                # Undefined structure. There is nothing to paint
+                self.editor.setActiveEffect(None)
+                self.editor.widget.setCurrentSegmentID("")
+            else:
+                # The range of intensities that can be painted is set by the editor
+                self.editor.selectLabel(label)
+                self.__selectDefaultTool__(region, ctype)
+        finally:
+            self.updatingGUI = False
 
         # Set the window level
         crange = self.logic.getWindowRange(region, ctype)
-        displayNode = masterNode.GetDisplayNode()
+        displayNode = volumeNode.GetDisplayNode()
         if displayNode is not None:
+            if displayNode not in self.savedDisplays:
+                self.savedDisplays[displayNode] = (displayNode.GetAutoWindowLevel(), displayNode.GetWindow(), displayNode.GetLevel())
             if not crange:
                 # Invalid value. Set auto levels
                 displayNode.AutoWindowLevelOn()
@@ -675,52 +608,63 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
                 displayNode.AutoWindowLevelOff()
                 displayNode.SetWindowLevel(crange[0], crange[1])
 
-        # Select the right effect/radius in the editor
-        self.editorWidget.setActiveEffect(self.logic.getDefaultTool(region, ctype))
-        self.editorWidget.changePaintEffectRadius(self.logic.getDefaultRadius(region, ctype))
+    def __selectDefaultTool__(self, region, ctype):
+        """Select the right effect/radius in the editor"""
+        # Radius of the brush in mm
+        effect = self.editor.widget.effectByName("Paint")
+        effect.setCommonParameter("BrushDiameterIsRelative", 0)
+        effect.setCommonParameter("BrushAbsoluteDiameter", 2 * self.logic.getDefaultRadius(region, ctype))
+        if self.logic.getDefaultTool(region, ctype) == "RectangleEffect":
+            # Fill a rectangle in the current slice (by default, the scissors erase a free form in all the slices)
+            effect = self.editor.widget.effectByName("Scissors")
+            effect.setParameter("Operation", "FillInside")
+            effect.setParameter("Shape", "Rectangle")
+            effect.setParameter("SliceCutMode", "Symmetric")
+            effect.setParameter("SliceCutDepthMm", 0)
+            self.editor.setActiveEffect("Scissors")
+        else:
+            self.editor.setActiveEffect("Paint")
 
     def refreshGUI(self):
         """Enable/disable or show/hide GUI components depending on the state of the module"""
-        self.regionComboBox.enabled = self.typeComboBox.enabled = self.getCurrentGrayscaleNode()
-        self.analysisButton.enabled = self.btnAnalysis2.enabled = self.btnGoToNextStructure.enabled = \
-            self.btnGoToPreviousStructure.enabled =  self.reportsWidget.saveButton.enabled = \
-            (self.getCurrentGrayscaleNode() and self.getCurrentLabelMapNode())
+        volumeNode = self.getCurrentGrayscaleNode()
+        self.updatingGUI = True
+        try:
+            self.volumeSelector.setCurrentNode(volumeNode)
+            self.labelmapSelector.setCurrentNode(self.getCurrentLabelMapNode())
+        finally:
+            self.updatingGUI = False
+        hasVolume = volumeNode is not None
+        self.labelmapSelector.enabled = self.regionComboBox.enabled = self.typeComboBox.enabled = self.editorCollapsibleButton.enabled = hasVolume
+        for button, toolTip in self.volumeButtonsToolTips.items():
+            button.enabled = hasVolume
+            button.toolTip = toolTip if hasVolume else "Select a CT volume first"
+        self.__refreshResults__()
 
-        self.tableView.visible = False
+    def __refreshResults__(self):
+        """Display the results if there are any"""
+        hasResults = self.lastAnalysisResults is not None
+        self.tableView.visible = hasResults
+        self.reportsWidget.enableSaveButton(hasResults)
+        self.reportsWidget.saveButton.toolTip = "Save the current table" if hasResults else "There are no results. Start the analysis first"
 
-    def __sliceChecking__(self, labelMapNode, forceRefresh=False):
-        """Calculate the slices that contain the different label maps for a certain labelmap node Id.
-        If forceRefresh == false, it will try to return the value from cache"""
+    def __sliceChecking__(self, labelMapNode):
+        """Get the slices that contain each label in a labelmap, as a dictionary of [labelCode:array of slices]"""
         volumeID = labelMapNode.GetID()
-
-        if volumeID in self.labelMapSlices and not forceRefresh:
-            # The values were already calculated for this volume
-            # if SlicerUtil.IsDevelopment: print("Slices for volume {0} already calculated".format(volumeID))
-            return
-
-        # Calculate the values
-        # if SlicerUtil.IsDevelopment: print("Calculating slices for Volume " + volumeID)
-        self.labelMapSlices[volumeID] = self.logic.getLabelmapSlices(labelMapNode)
-
-    def getCurrentGrayscaleNode(self):
-        """Get the grayscale node that is currently active in the widget"""
-        return self.editorWidget.masterVolume
-
-    def getCurrentLabelMapNode(self):
-        """Get the labelmap node that is currently active in the widget"""
-        return self.editorWidget.labelmapVolume
-
-    def setCurrentGrayscaleNode(self, node):
-        """Get the grayscale node that is currently active in the widget"""
-        self.editorWidget.helper.master = node
-        # self.editorWidget.helper.masterWhenMergeWasSet = node
-
-    def setCurrentLabelMapNode(self, node):
-        """Get the labelmap node that is currently active in the widget"""
-        self.editorWidget.labelmapVolume = node
-        # self.editorWidget.helper.mergeNameLabel.setText( node.GetName() )
+        if volumeID not in self.labelMapSlices:
+            self.labelMapSlices[volumeID] = self.logic.getLabelmapSlices(labelMapNode)
+        return self.labelMapSlices[volumeID]
 
     def populateStatisticsTable(self):
+        volumeNode = self.getCurrentGrayscaleNode()
+        if self.getCurrentSegmentationNode() is None:
+            slicer.util.warningDisplay("Please select a CT volume first", windowTitle="No volume")
+            return
+        labelmapNode = self.updateLabelmap()
+        if labelmapNode is None:
+            slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
+            return
+
         # initialize Bar
         self.progressBar = qt.QProgressDialog(slicer.util.mainWindow())
         self.progressBar.minimumDuration = 0
@@ -729,8 +673,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.progressBar.labelText = "Starting analysis of BodyComposition structures."
         self.progressBar.show()
 
-        # Refresh the calculation of the slices
-        self.__sliceChecking__(self.getCurrentLabelMapNode(), forceRefresh=True)
+        self.lastAnalysisResults = None
         self.statisticsTableModel = qt.QStandardItemModel()
         self.tableView.setModel(self.statisticsTableModel)
         self.tableView.verticalHeader().visible = False
@@ -739,10 +682,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
 
         try:
             # Perform the analysis (the result will be a list of StatsWrapper objects
-            self.lastAnalysisResults = self.logic.calculateStatistics(self.editorWidget.masterVolume,
-                                                                      self.editorWidget.labelmapVolume,
-                                                                      labelmapSlices=self.labelMapSlices[
-                                                                          self.editorWidget.labelmapVolume.GetID()],
+            self.lastAnalysisResults = self.logic.calculateStatistics(volumeNode, labelmapNode,
+                                                                      labelmapSlices=self.logic.getLabelmapSlices(labelmapNode),
                                                                       callbackStepFunction=self.updateProgressBar)
 
             # Load rows
@@ -885,17 +826,16 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
             # Expand the panel and collapse the rest of the widget ones
             self.statisticsCollapsibleButton.collapsed = False
             self.structuresCollapsibleButton.collapsed = True
-            self.__collapseEditorWidget__(False)
-
-            # Make table visible
-            #self.tableView.visible = self.btnExport.visible = True
-            self.tableView.visible = True
-        except StopIteration as ex:
-            print("The process was interrupted by the user")
+        except StopIteration:
+            logging.info("The analysis was interrupted by the user")
+        finally:
+            self.progressBar.close()
+            self.progressBar.deleteLater()
+            self.progressBar = None
+            self.__refreshResults__()
 
     def updateProgressBar(self, text):
         if self.progressBar.wasCanceled:
-            self.progressBar.deleteLater()
             raise StopIteration("Progress cancelled")
 
         v = self.progressBar.value
@@ -904,187 +844,112 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
             self.progressBar.setValue(v)
             self.progressBar.labelText = text
             slicer.app.processEvents()
-        else:
-            # Close the window
-            self.progressBar.close()
 
-    def getCurrentSlicesForCurrentLabel(self):
-        """Get an array with the list of slices where the current label is present in the current labelmap.
-        Return None in case there is any problem or the label is not present"""
-        try:
-            region = self.regionComboBox.itemData(self.regionComboBox.currentIndex)
-            ctype = self.typeComboBox.itemData(self.typeComboBox.currentIndex)
-            item = self.logic.getItem(region, ctype)
-            labelCode = self.logic.getIntCodeItem(item)
 
-            if labelCode == 0:
-                # Empty label
-                return None
-
-            # Get a dictionary of [labelCode:array of slices] for the current labelmap volume
-            slices = self.labelMapSlices[self.getCurrentLabelMapNode().GetID()]
-
-            if labelCode not in slices:
-                # Label not present
-                return None
-            # Return the array with the number of slices
-            return slices[labelCode]
-
-        except:
+    def getCurrentSlicesForCurrentLabel(self, labelmapNode):
+        """Get an array with the list of slices where the current label is present in the labelmap.
+        If the label is not present (or there is none selected), get the slices with any label (None if the labelmap is empty)"""
+        slices = self.__sliceChecking__(labelmapNode)
+        if len(slices) == 0:
             return None
+        labelCode = self.logic.getIntCodeItem(self.logic.getItem(*self.getCurrentStructure()))
+        if labelCode in slices:
+            return slices[labelCode]
+        return np.unique(np.concatenate(list(slices.values())))
 
     def jumpSlice(self, backwards=False):
         """Jump to the next slice for the selected label, being the origin the current visible slice in Red node.
         If backwards==True, we will go to the previous slice.
         The navigation is continuous, so if we get to the beginning/end, we we will start in the other side"""
-        # Get the current slice number (we will assume we are in Red Node)
-        layoutManager = slicer.app.layoutManager()
-        redWidget = layoutManager.sliceWidget('Red')
-        redNodeSliceNode = redWidget.sliceLogic().GetLabelLayer().GetSliceNode()
-        # Get the current slice in RAS coordinates
-        rasSliceOffset = redNodeSliceNode.GetSliceOffset()
-        # Get the RAS to IJK transformation matrix to convert RAS-->IJK coordinates
-        transformationMatrix = vtk.vtkMatrix4x4()
-        self.getCurrentLabelMapNode().GetRASToIJKMatrix(transformationMatrix)
-        # Get the K coordinate (slice number in IJK coordinate)
-        sliceK = transformationMatrix.MultiplyPoint([0, 0, rasSliceOffset, 1])[2]
-
-        slices = self.getCurrentSlicesForCurrentLabel()
+        labelmapNode = self.updateLabelmap()
+        slices = self.getCurrentSlicesForCurrentLabel(labelmapNode) if labelmapNode is not None else None
         if slices is None:
-            # If the label is not present (or there is none selected) take all the slices with any label
-            labelmap = self.getCurrentLabelMapNode()
-            allLabels = self.labelMapSlices[labelmap.GetID()]
-            if len(allLabels) == 0:
-                # Try to sync the labelmaps
-                logging.debug("No values in labelmap. Trying to sync...")
-                self.__sliceChecking__(labelmap, forceRefresh=True)
-                # Retry
-                allLabels = self.labelMapSlices[labelmap.GetID()]
-                if len(allLabels) == 0:
-                    # Still no labels
-                    qt.QMessageBox.warning(slicer.util.mainWindow(), 'Warning',
-                                       'There are no any values in the labelmap. Please press "Refresh labelmap info" button.')
-                    return
-            slices = np.unique(np.concatenate([x for x in list(allLabels.values())]))
+            slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
+            return
 
-        # Get the tolerance as an error factor when converting RAS-IJK. The value will depend on
-        # the transformation matrix for this node
-        transformationMatrix.Invert()
-        tolerance = transformationMatrix.GetElement(2, 2)
+        # Get the current slice number (we will assume we are in Red Node)
+        sliceNode = slicer.app.layoutManager().sliceWidget('Red').mrmlSliceNode()
+        # Position of the center of the first slice, and distance between slices in the axial direction. The image can be tilted
+        ijkToRAS = vtk.vtkMatrix4x4()
+        labelmapNode.GetIJKToRASMatrix(ijkToRAS)
+        dimensions = labelmapNode.GetImageData().GetDimensions()
+        origin = ijkToRAS.MultiplyPoint([(dimensions[0] - 1) / 2.0, (dimensions[1] - 1) / 2.0, 0, 1])[2]
+        distance = ijkToRAS.GetElement(2, 2)
+        sliceK = (sliceNode.GetSliceOffset() - origin) / distance
 
-        if (backwards):
-            # backwards navigation
-            try:
-                # Get the previous slice
-                slice = max(x for x in slices if x < sliceK and abs(sliceK - x) > tolerance)
-            except:
-                # Get the last slice (continuous navigation)
-                slice = max(x for x in slices)
+        # Tolerance as an error factor when converting RAS-IJK
+        tolerance = distance
+        if backwards:
+            # Get the previous slice, or the last one (continuous navigation)
+            candidates = [x for x in slices if x < sliceK - tolerance]
+            nextSlice = max(candidates if candidates else slices)
         else:
-            # Forward navigation
-            try:
-                # Get the next slice
-                slice = min(x for x in slices if x > sliceK and abs(x - sliceK) > tolerance)
-            except:
-                # Get the first slice (continuous navigation)
-                slice = min(x for x in slices)
-
-        # Convert the slice to RAS (reverse transformation)
-        sliceS = transformationMatrix.MultiplyPoint([0, 0, slice, 1])[2]
-        redNodeSliceNode.JumpSlice(0, 0, sliceS)
-
-    def exportTableToCSV(self):
-        """DEPRECATED (controlled by CaseReportsWidget).
-         Export the current statistics table to a CSV file
-         """
-        # Open a filesavedialog in the most recent
-        fileName = qt.QFileDialog.getSaveFileName(self.parent, "Export to CSV file")
-        if fileName:
-            cols = self.statisticsTableModel.columnCount()
-            # Start in column 1 (colors are not exported). Export headers
-            export = ",".join(self.statisticsTableModel.horizontalHeaderItem(i).data(qt.Qt.DisplayRole) \
-                              for i in range(1, cols, 1)) + "\n"
-            # Export data
-            for i in range(self.statisticsTableModel.rowCount()):
-                export += ",".join(str(self.statisticsTableModel.item(i, j).data(qt.Qt.DisplayRole)) \
-                                   for j in range(1, cols, 1)) + "\n"
-            # Save the data to a file
-            with open(fileName, "w") as f:
-                f.write(export)
-                f.close()
-
-    def preventDialogs(self, prevent=True):
-        self.__preventDialogs__ = prevent
-
-    def cleanup(self):
-        self.editorWidget.helper.masterSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onMasterNodeSelect)
-        self.reportsWidget.cleanup()
-        self.reportsWidget = None
+            # Get the next slice, or the first one (continuous navigation)
+            candidates = [x for x in slices if x > sliceK + tolerance]
+            nextSlice = min(candidates if candidates else slices)
+        sliceNode.SetSliceOffset(origin + float(nextSlice) * distance)
 
     #############################################
     # SIGNALS
     #############################################
-    def onMasterNodeSelect(self, node):
-        # print "onMasterNodeSelect. We do nothing"
-        if node:
-            nodeName = node.GetName()
-            if self.getCurrentGrayscaleNode() and self.getCurrentGrayscaleNode().GetName() != nodeName:
-                if SlicerUtil.IsDevelopment: print("There was a selection of a new master node: {0}. Previous: {1}. We will invoke checkMasterAndLabelMapNodes".format(
-                    node.GetName(), self.editorWidget.masterVolume.GetName()))
-                # Update Editor Master node to perform the needed actions.
-                # We don't use "setVolumes" function because the interface must not be refeshed yet (it will be in checkMasterAndLabelMapNodes)
-                self.setCurrentGrayscaleNode(node)
-                # Remove label node to refresh the values properly
-                self.setCurrentLabelMapNode(None)
+    @vtk.calldata_type(vtk.VTK_OBJECT)
+    def __onNodeAdded__(self, caller, event, callData):
+        """Node added to the Slicer scene"""
+        if isinstance(callData, slicer.vtkMRMLScalarVolumeNode):
+            # The volume may not be complete yet
+            self.checkTimer.start()
 
-                self.checkMasterAndLabelMapNodes()
-        else:
-            if SlicerUtil.IsDevelopment: print("No master node selected. Trying to remove label map")
-            # Disable events temporarily to avoid infinte loops
-            # self.disableEvents = True
-            self.editorWidget.helper.setVolumes(None, None)
-            self.refreshGUI()
-            # self.disableEvents = False
+    def __onViewsModified__(self, caller, event):
+        """The user could be watching another volume"""
+        if not self.updatingGUI:
+            self.checkTimer.start()
+
+    def __onCheckTimer__(self):
+        if self.isActive and not slicer.mrmlScene.IsBatchProcessing():
+            self.checkVolumes()
+
+    def __onSegmentationModified__(self, caller, event):
+        """The user painted something. The labelmap will be updated when there are no more changes during a while"""
+        self.isLabelmapOutdated = True
+        self.labelmapTimer.start()
+
+    def onVolumeSelected(self, node):
+        """Event when a CT volume is selected"""
+        if not self.updatingGUI and not slicer.mrmlScene.IsClosing():
+            self.setCurrentGrayscaleNode(node)
+
+    def onLabelmapSelected(self, node):
+        """Event when a labelmap is selected"""
+        if not self.updatingGUI and not slicer.mrmlScene.IsClosing() and self.getCurrentSegmentationNode() is not None \
+                and node != self.getCurrentLabelMapNode():
+            self.setCurrentLabelMapNode(node)
+
+    def onLabelSelected(self, label):
+        """Event when a segment is selected in the editor. Select the same structure in the comboboxes"""
+        if self.updatingGUI or label is None:
+            return
+        for item in self.logic.getAllowedCombinations():
+            if self.logic.getIntCodeItem(item) == label:
+                region = self.logic.getRegionStringCodeItem(item)
+                self.updatingGUI = True
+                try:
+                    self.regionComboBox.currentIndex = self.regionComboBox.findData(region)
+                    self.typeComboBox.currentIndex = self.typeComboBox.findData(self.logic.getTypeStringCodeItem(item))
+                finally:
+                    self.updatingGUI = False
+                self.__setStructureProperties__()
+                return
 
     def onCbRegionCurrentIndexChanged(self, index):
         """Event when Region combobox is changed"""
         # Load just the allowed types
         self.__loadTypesComboBox__(self.regionComboBox.itemData(index))
+        self.__setStructureProperties__()
 
     def onCbTypeCurrentIndexChanged(self, index):
         """Event when Type combobox is changed"""
-        self.__setStructureProperties__()
         self.previouslySelectedTypeIndex = index
-
-    #     def onCompositeNodeModified(self, caller, event):
-    #         """This event is neccesary if we want to react to a volume load through Slicer interface.
-    #         Note: currently not used"""
-    #         if SlicerUtil.IsDevelopment: print "Callback invoked for CompositeNode Modified."
-    #
-    #         # Get the Background Node for the CompositeNode that invoked the event
-    # #         backgroundNodeId = caller.GetBackgroundVolumeID()
-    # #         if backgroundNodeId:
-    # #             backgroundNode = slicer.mrmlScene.GetNodeByID(backgroundNodeId)
-    # #             if    backgroundNode:
-    #                 #if SlicerUtil.IsDevelopment: print "Adding observer for node " + backgroundNode.GetName()
-    #                 #backgroundNode.AddObserver(vtk.vtkCommand.ModifiedEvent, self.onBackgroundNodeModified)
-    #
-    #         self.checkMasterAndLabelMapNodes()
-
-    def onLoadData(self, loadedVolumes, errors):
-        if self.getCurrentMasterNodeFromGUI():
-            # There is already an active volume. Take the first one of the ones loaded recently
-            # loadedVolumes is a dictionary with this structure:
-            # - Fullpath (without extension): [ID Grayscale Volume, ID Labelmap Volume]
-            l = [i for i in loadedVolumes.values() if i[0] != None]
-            if len(l) > 0:
-                # Activate the first volume
-                self.setCurrentGrayscaleNode(slicer.mrmlScene.GetNodeByID(i[0]))
-                # If there is also label map, activate it too
-                if i[1]:
-                    self.setCurrentLabelMapNode(slicer.mrmlScene.GetNodeByID(i[1]))
-
-        self.checkMasterAndLabelMapNodes(forceSlicesReload=True)
+        self.__setStructureProperties__()
 
     def onBtnPrevClicked(self):
         self.jumpSlice(backwards=True)
@@ -1093,12 +958,11 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         self.jumpSlice(backwards=False)
 
     def onBtnSyncLabelmapClicked(self):
-        labelmap = self.getCurrentLabelMapNode()
-        if labelmap is not None:
-            self.__sliceChecking__(labelmap, forceRefresh=True)
+        if self.updateLabelmap() is None:
+            slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
 
     def onSaveLabelmapClicked(self):
-        labelmapNode = self.getCurrentLabelMapNode()
+        labelmapNode = self.updateLabelmap()
         if labelmapNode is not None \
             and qt.QMessageBox.question(slicer.util.mainWindow(), "Upload volume?",
                     "Are you sure you want to save the changes for the volume '{0}'?".format(labelmapNode.GetName()),
@@ -1121,13 +985,6 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
 
     def onBtnAnalysisClicked(self):
         self.populateStatisticsTable()
-
-    # def onBtnRefreshClicked(self):
-    #     self.checkMasterAndLabelMapNodes()
-
-    def onAutoUpdateStateChanged(self, isAutoUpdate):
-        SlicerUtil.setSetting("CIP_BodyComposition", "AutoUpdate", isAutoUpdate)
-
     def onNavigatorLabelmapLoaded(self, labelmapNode, split1, slit2):
         """ Event triggered when a new labelmap is loaded in the navigator
         :param labelmapNode:
@@ -1135,46 +992,50 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget):
         :param slit2:
         :return:
         """
-        self.editorWidget.labelmapVolume = labelmapNode
-        self.checkMasterAndLabelMapNodes(forceSlicesReload=True)
+        self.checkVolumes()
+        if labelmapNode is not None and self.getCurrentSegmentationNode() is not None:
+            self.setCurrentLabelMapNode(labelmapNode)
 
     def onSaveReport(self):
         """ Save the current values in a persistent csv file
         :return:
         """
-        volumeId = self.editorWidget.masterVolume.GetID()
-        if self.lastAnalysisResults is None or volumeId == "":
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Data not existing", "No statistics calculated")
+        volumeNode = self.getCurrentGrayscaleNode()
+        if self.lastAnalysisResults is None or volumeNode is None:
+            slicer.util.warningDisplay("No statistics calculated", windowTitle="Data not existing")
             return
 
-        caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
-        for stat in self.lastAnalysisResults:
-            self.reportsWidget.insertRow(
-                date=time.strftime("%Y/%m/%d %H:%M:%S"),
-                caseId=caseName,
-                regionType=stat.LabelCode,
-                label=stat.LabelDescription,
-                count=stat.Count,
-                area=stat.AreaMm2,
-                min=stat.Min,
-                max=stat.Max,
-                mean=stat.Mean,
-                std=stat.StdDev,
-                median=stat.Median,
-                numSlices=stat.NumSlices
-            )
-        if not self.__preventDialogs__:
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+        caseName = volumeNode.GetName()
+        date = time.strftime("%Y/%m/%d %H:%M:%S")
+        # If there is an error, the widget displays it and nothing is saved
+        self.reportsWidget.insertRows([dict(
+            date=date,
+            caseId=caseName,
+            regionType=stat.LabelCode,
+            label=stat.LabelDescription,
+            count=stat.Count,
+            area=stat.AreaMm2,
+            min=stat.Min,
+            max=stat.Max,
+            mean=stat.Mean,
+            std=stat.StdDev,
+            median=stat.Median,
+            numSlices=stat.NumSlices
+        ) for stat in self.lastAnalysisResults])
+        slicer.util.infoDisplay("The data were saved successfully", windowTitle="Data saved")
 
-    def __onSceneClosed__(self, arg1, arg2):
-        """ Scene closed. Reset currently loaded volumes
-        :param arg1:
-        :param arg2:
-        :return:
-        """
+    def __onSceneClosed__(self, caller, event):
+        """ Scene closed. Reset currently loaded volumes """
+        self.labelmapTimer.stop()
+        self.removeObservers(self.__onSegmentationModified__)
+        self.editor.setSourceVolume(None)
+        self.isLabelmapOutdated = False
+        self.labelMapSlices = {}
+        self.lastAnalysisResults = None
+        self.savedDisplays = {}
         # Reset the region/type comboboxes to be adjusted properly with the next volume
         self.regionComboBox.currentIndex = 0
-        self.resetModuleState()
+        self.refreshGUI()
 
 
 #
@@ -1527,6 +1388,11 @@ class CIP_BodyCompositionLogic(ScriptedLoadableModuleLogic):
         """Returns a tuple (MIN, MAX) with the threshold range for the selected combination"""
         item = self.params.getItem(region, _type)
         return self.params.getThresholdRange(item)
+
+    def getEditableRange(self, item):
+        """Returns a tuple (MIN, MAX) with the intensities that can be painted for an allowed combination, or None if there are no limits"""
+        crange = self.params.getThresholdRange(item)
+        return None if crange == (-self.params.INF, self.params.INF) else crange
 
     def getWindowRange(self, region, _type):
         """Returns a tuple (Window_size, Window_center_level) with the window range for the selected combination"""
