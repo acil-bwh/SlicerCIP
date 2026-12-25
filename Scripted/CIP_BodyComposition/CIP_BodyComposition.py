@@ -454,6 +454,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.editor.setSourceVolume(node)
         if node is None:
             self.editor.widget.setSegmentationNode(None)
+            self.__clearResults__()
         else:
             segmentationNode = self.__findSegmentation__(node)
             if segmentationNode is None:
@@ -494,6 +495,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
 
     def __initSegmentation__(self):
         """There is a new segmentation in the editor"""
+        self.__clearResults__()
         segmentationNode = self.editor.segmentationNode
         segmentationNode.SetAttribute(self.SEGMENTATION_ATTRIBUTE, "1")
         self.isLabelmapOutdated = False
@@ -650,6 +652,12 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.tableView.visible = hasResults
         self.reportsWidget.enableSaveButton(hasResults)
         self.reportsWidget.saveButton.toolTip = "Save the current table" if hasResults else "There are no results. Start the analysis first"
+
+    def __clearResults__(self):
+        """Forget the results. They do not belong to the current volume, or the structures were modified after the analysis"""
+        if self.lastAnalysisResults is not None:
+            self.lastAnalysisResults = None
+            self.__refreshResults__()
 
     def __sliceChecking__(self, labelMapNode):
         """Get the slices that contain each label in a labelmap, as a dictionary of [labelCode:array of slices]"""
@@ -913,6 +921,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
 
     def __onSegmentationModified__(self, caller, event):
         """The user painted something. The labelmap will be updated when there are no more changes during a while"""
+        self.__clearResults__()
         self.isLabelmapOutdated = True
         self.labelmapTimer.start()
 
@@ -1833,6 +1842,41 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         self.assertEqual(int(row["regionType"]), self.LEFT_PECTORALIS_MAJOR)
         self.assertEqual([float(row[column]) for column in ("count", "area", "min", "max", "mean", "std", "median", "numSlices")],
                          [50, 15, 40, 40, 40, 0, 40, 2])
+
+    def test_resultsOfAnotherVolume(self):
+        """ The results are saved only for the volume and the structures that were analyzed """
+        if not self._openModule():
+            return
+        ct1, ct2 = self._createCT("ct1"), self._createCT("ct2")
+        self._showVolume(ct1)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        self.widget.analysisButton.click()
+        self.assertTrue(self.widget.reportsWidget.saveButton.enabled)
+        # Going to other structures or other modules does not modify the results
+        self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+        slicer.util.selectModule("Data")
+        slicer.util.selectModule("CIP_BodyComposition")
+        self.assertIsNotNone(self.widget.lastAnalysisResults)
+
+        # Another volume
+        self.widget.volumeSelector.setCurrentNode(ct2)
+        self.assertIsNone(self.widget.lastAnalysisResults)
+        self.assertFalse(self.widget.reportsWidget.saveButton.enabled)
+        self.assertTrue(self.widget.tableView.isHidden())
+        self.widget.onSaveReport()
+        self.assertEqual(self.widget.reportsWidget.logic.tableNode.GetNumberOfRows(), 0)
+
+        # The structure is modified
+        self.widget.volumeSelector.setCurrentNode(ct1)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        self.widget.analysisButton.click()
+        self.assertIsNotNone(self.widget.lastAnalysisResults)
+        mask[2, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        self.assertIsNone(self.widget.lastAnalysisResults)
 
     def test_changeVolume(self):
         """ Each volume keeps its own structures """
