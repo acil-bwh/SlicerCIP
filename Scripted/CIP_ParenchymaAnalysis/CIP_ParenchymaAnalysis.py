@@ -945,26 +945,27 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         sitkUtils.PushVolumeToSlicer(lung_splitter(split_thirds=True).execute(labelmap), targetNode=labelNode)
 
     @staticmethod
-    def haveSameGeometry(volumeNode1, volumeNode2):
-        """ Check if every voxel has the same position in two volumes
+    def haveSameGeometry(volumeNode, labelmapNode):
+        """ Check if every voxel has the same position in a volume and in a labelmap
         :return: True if they have the same size, and the voxels with the same indexes are at less than half a voxel (the coordinates
-        in the header of a file can be rounded)
+        in the header of a file can be rounded). The transform of the labelmap must be the one of the volume. It can also have none,
+        because the files do not contain it (ex: Slicer adds a transform to the CTs whose slices do not have a regular spacing)
         """
-        dimensions = volumeNode1.GetImageData().GetDimensions()
-        if dimensions != volumeNode2.GetImageData().GetDimensions():
+        dimensions = volumeNode.GetImageData().GetDimensions()
+        if dimensions != labelmapNode.GetImageData().GetDimensions():
             return False
-        if volumeNode1.GetTransformNodeID() != volumeNode2.GetTransformNodeID():
+        if labelmapNode.GetTransformNodeID() and labelmapNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
             return False
         # It is enough to check the corners, because the position is a linear function of the indexes
         corners = np.array([(i, j, k, 1) for i in (0, dimensions[0] - 1) for j in (0, dimensions[1] - 1)
                             for k in (0, dimensions[2] - 1)], float).T
         positions = []
-        for node in (volumeNode1, volumeNode2):
+        for node in (volumeNode, labelmapNode):
             ijkToRAS = vtk.vtkMatrix4x4()
             node.GetIJKToRASMatrix(ijkToRAS)
             positions.append(slicer.util.arrayFromVTKMatrix(ijkToRAS) @ corners)
         distances = np.linalg.norm(positions[0] - positions[1], axis=0)
-        return bool(distances.max() < 0.5 * min(volumeNode1.GetSpacing()))
+        return bool(distances.max() < 0.5 * min(volumeNode.GetSpacing()))
 
     def convertSegmentsToCipLabelmapNode(self, CTNode, segmentationNode):
         colorTableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", "__temp__chest_region_colors_basic")
@@ -1364,17 +1365,35 @@ class CIP_ParenchymaAnalysisTest(ScriptedLoadableModuleTest):
         self.assertFalse(haveSameGeometry(ct, labelmap))
         ct.SetAndObserveTransformNodeID(transform.GetID())
         self.assertTrue(haveSameGeometry(ct, labelmap))
+        otherTransform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        labelmap.SetAndObserveTransformNodeID(otherTransform.GetID())
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        # The labelmap was loaded from a file, that does not contain the transform
+        labelmap.SetAndObserveTransformNodeID(None)
+        self.assertTrue(haveSameGeometry(ct, labelmap))
+        labelmap.SetOrigin(0, 0, 2)
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        labelmap.SetOrigin(0, 0, 0)
         labels = self._getLabels()[:-1]
         self.assertFalse(haveSameGeometry(ct, self._createLabelmap("lm2", labels)))
 
         widget = self._createWidget()
         ct.SetAndObserveTransformNodeID(None)
+        labelmap.SetAndObserveTransformNodeID(transform.GetID())
         widget.CTSelector.setCurrentNode(ct)
         widget.labelSelector.setCurrentNode(labelmap)
         with unittest.mock.patch("slicer.util.warningDisplay") as warning:
             widget.onApply()
         self.assertEqual(warning.call_count, 1)
         self.assertIsNone(widget.logic)
+        # The transform does not change the results
+        transform.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(
+            np.array([[0, -1, 0, 50], [1, 0, 0, 20], [0, 0, 1.1, 7], [0, 0, 0, 1]], float)))
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        for transformID in (None, transform.GetID()):
+            labelmap.SetAndObserveTransformNodeID(transformID)
+            widget.onApply()
+            self._checkStatistics(widget.logic.labelStats)
 
     def test_splitLungs(self):
         """ The sides depend on the direction matrix, not on the order of the voxels """
