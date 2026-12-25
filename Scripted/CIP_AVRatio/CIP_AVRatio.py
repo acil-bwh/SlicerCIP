@@ -851,6 +851,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
             rows = []
+            notSaved = []       # Names of the rulers whose structure does not have the other diameter
             for rr in self.logic.getSets(volumeId):
                 # The values that were not measured are stored empty
                 a1_long = a2_long = v1_long = v2_long = None
@@ -881,6 +882,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     meanVesselDiameter = self.logic.getMeanDiameter(volumeId, self.logic.VESSEL, rr)
                 else:
                     meanVesselDiameter = None
+
+                for mean, rulers in ((meanAirwayDiameter, (longAirwayRuler, shortAirwayRuler)),
+                                     (meanVesselDiameter, (longVesselRuler, shortVesselRuler))):
+                    if mean is None:
+                        notSaved += [ruler.GetName() for ruler in rulers if self.logic.rulers.isComplete(ruler)]
 
                 if meanAirwayDiameter is None and meanVesselDiameter is None:
                     # There is nothing measured in this set
@@ -940,6 +946,9 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             if incomplete > 0:
                 message += '.\n\n{} of the {} sets of rulers saved do not have the four rulers, so their ratio is empty'.format(
                     incomplete, len(rows))
+            if len(notSaved) > 0:
+                message += '.\n\nThese rulers were NOT saved, because the long and the short diameters of the airway or the vessel ' \
+                           'are needed: {}'.format(', '.join(notSaved))
             slicer.util.infoDisplay(message, windowTitle='Data saved')
             # self.removeRulers()
             self.activeRuler = None
@@ -1567,6 +1576,22 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
         self._patch(widget.reportsWidget, "insertRows", insertRows)
         widget.reportsWidget.saveButton.click()
         self.assertEqual([m[0] for m in self.messages], ["errorDisplay"])
+
+    def test_rulersNotSaved(self):
+        """ The user is told which rulers were not saved because their structure is not measured """
+        self._createVolume("ct")
+        widget = self._openWidget()
+        self._addSet([10, 8, 6, 6])
+        widget.reportsWidget.saveButton.click()
+        self.assertEqual(self.messages[-1], ("infoDisplay", "The data were saved successfully"))
+        self._addSet([9, 9, 4, None])       # The set is saved without the vessel
+        self._addSet([12, None, 6, None])   # Nothing is saved
+        widget.reportsWidget.saveButton.click()
+        name, text = self.messages[-1]
+        self.assertEqual(name, "infoDisplay")
+        self.assertIn("1 of the 2 sets", text)
+        self.assertTrue(text.endswith(": VL_1, AL_2, VL_2"), text)
+        self.assertEqual(len(self._getRows()), 3)
 
     def test_twoVolumes(self):
         """ The rulers and the results of each volume are independent """
