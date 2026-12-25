@@ -3,6 +3,8 @@ selected in the panel. It uses the same types as CIP_ParenchymaSubtypeTraining, 
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
 import os, sys
+import shutil
+import tempfile
 
 import numpy as np
 import qt, vtk, ctk, slicer
@@ -710,3 +712,357 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
             if np.any(slicer.util.arrayFromSegmentInternalBinaryLabelmap(segmentationNode, segmentID)):
                 return True
         return False
+
+
+class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
+    def __init__(self, *args, **kwargs):
+        ScriptedLoadableModuleTest.__init__(self, *args, **kwargs)
+        self.skipped = []       # Tests that were not run, and the reason
+
+    def setUp(self):
+        if slicer.util.mainWindow() is not None:
+            # The tests create their own panel, and the one of the user would also react to the new volumes
+            slicer.util.selectModule("Welcome")
+        slicer.mrmlScene.Clear(0)
+        self.folder = tempfile.mkdtemp(prefix="CIP_ParenchymaSubtypeTrainingLabelling")
+        SlicerUtil.setSettingsDataFolderOverride(os.path.join(self.folder, "data"))
+        self.setting = "CIP_ParenchymaSubtypeTrainingLabelling/SaveResultsDirectory"
+        self.resultsSetting = slicer.app.settings().value(self.setting)
+        slicer.app.settings().remove(self.setting)
+        self.representation = None
+        # Answer of the user to the questions
+        self.answer = True
+        self.questions = []
+
+        def confirm(text, *args, **kwargs):
+            self.questions.append(text)
+            return self.answer
+        self.originalConfirm = slicer.util.confirmYesNoDisplay
+        slicer.util.confirmYesNoDisplay = confirm
+
+    def tearDown(self):
+        slicer.util.confirmYesNoDisplay = self.originalConfirm
+        self._closeWidget()
+        SlicerUtil.setSettingsDataFolderOverride(None)
+        slicer.app.settings().remove(self.setting)
+        if self.resultsSetting is not None:
+            slicer.app.settings().setValue(self.setting, self.resultsSetting)
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    ########## Aux methods
+    def _createWidget(self):
+        self.representation = slicer.modules.cip_parenchymasubtypetraininglabelling.createNewWidgetRepresentation()
+        return self.representation.self()
+
+    def _closeWidget(self):
+        if self.representation is not None:
+            self.representation.self().cleanup()
+            self.representation.deleteLater()
+            self.representation = None
+
+    def _createVolume(self, name, shape=(6, 8, 10), nodeClass="vtkMRMLScalarVolumeNode"):
+        """ Volume with an oblique orientation """
+        volumeNode = getattr(slicer, nodeClass)()
+        volumeNode.SetName(name)
+        slicer.util.updateVolumeFromArray(volumeNode, np.full(shape, -850, np.int16))
+        volumeNode.SetSpacing(0.5, 0.75, 2)
+        volumeNode.SetOrigin(10, -20, 30)
+        volumeNode.SetIJKToRASDirections(-0.8, 0.6, 0, -0.6, -0.8, 0, 0, 0, 1)
+        return slicer.mrmlScene.AddNode(volumeNode)
+
+    def _hasViews(self, testName):
+        """ The effects of the Segment Editor cannot be used without the slice views """
+        if slicer.app.layoutManager() is None:
+            self.skipped.append("{} (it needs the main window)".format(testName))
+            return False
+        return True
+
+    @staticmethod
+    def _select(widget, typeId=None, subtypeId=None, regionId=None):
+        for group, value in ((widget.typesRadioButtonGroup, typeId), (widget.subtypesRadioButtonGroup, subtypeId),
+                             (widget.regionsRadioButtonGroup, regionId)):
+            if value is not None:
+                group.button(value).click()
+
+    @staticmethod
+    def _paint(widget, region):
+        """ Paint in the selected segment, in the same way as the effects of the editor
+        :param region: slices of the numpy array
+        """
+        mask = np.zeros(slicer.util.arrayFromVolume(widget.currentVolumeLoaded).shape, np.uint8)
+        mask[region] = 1
+        effect = widget.editor.widget.activeEffect()
+        ijkToRAS = vtk.vtkMatrix4x4()
+        widget.currentVolumeLoaded.GetIJKToRASMatrix(ijkToRAS)
+        image = slicer.vtkOrientedImageData()
+        image.SetDimensions(*reversed(mask.shape))
+        image.SetImageToWorldMatrix(ijkToRAS)
+        image.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+        image.GetPointData().SetScalars(vtk.util.numpy_support.numpy_to_vtk(mask.ravel(), deep=True))
+        effect.modifySelectedSegmentByLabelmap(image, effect.ModificationModeAdd)
+
+    def _readFile(self, filePath):
+        """ Array and matrix of a file, without the module """
+        node = slicer.util.loadLabelVolume(filePath, {"show": False})
+        array = slicer.util.arrayFromVolume(node).copy()
+        matrix = vtk.vtkMatrix4x4()
+        node.GetIJKToRASMatrix(matrix)
+        slicer.mrmlScene.RemoveNode(node)
+        return array, slicer.util.arrayFromVTKMatrix(matrix)
+
+    ########## Tests
+    def test_labels(self):
+        """ Values of the labelmap: type or subtype * 256 + region """
+        logic = CIP_ParenchymaSubtypeTrainingLabellingLogic()
+        for types, label in (((84, 0, 0), 21504), ((84, 6, 4), 1540), ((4, 16, 8), 4104), ((3, 100, 76), 25676), ((1, 0, 0), 256)):
+            self.assertEqual(logic.getLabel(*types), label)
+            self.assertEqual(logic.getTypes(label), types)
+        self.assertIsNone(logic.getTypes(255))
+        self.assertIsNone(logic.getTypes(97 << 8))
+        # Names of the color table
+        colorNode = logic.params.createColormapNode("colors")
+        self.assertEqual([colorNode.GetColorName(label) for label in (0, 21504, 1540, 256)],
+                         ["Background", "ILD", "ILD-Reticular (Ret)-Right Superior Lobe", "Normal parenchyma"])
+
+    def test_workflow(self):
+        """ Label two volumes, save them and continue working with the files """
+        if not self._hasViews("test_workflow"):
+            return
+        widget = self._createWidget()
+        volume1, volume2 = self._createVolume("case_10"), self._createVolume("case_11")
+        widget.enter()
+        widget.volumeSelector.setCurrentNode(volume1)
+        self.assertEqual(widget.currentVolumeLoaded, volume1)
+        folder = widget.saveResultsDirectoryButton.directory
+        self.assertEqual(folder, os.path.join(self.folder, "data", "CIP_ParenchymaSubtypeTrainingLabelling", "results"))
+        self._select(widget, typeId=84)
+        self._select(widget, subtypeId=6, regionId=4)
+        self._paint(widget, np.s_[1:3, 2:4, 3:6])
+        self._select(widget, typeId=4)          # The subtype is "Any" again
+        self._paint(widget, np.s_[2:4, 3:5, 5:8])
+        expected1 = np.zeros((6, 8, 10), np.int16)
+        expected1[1:3, 2:4, 3:6] = 6 * 256 + 4
+        expected1[2:4, 3:5, 5:8] = 4 * 256 + 4      # Each voxel has only one label
+
+        # Each volume has its own labels
+        widget.volumeSelector.setCurrentNode(volume2)
+        self._paint(widget, np.s_[0, 0, 0])
+        expected2 = np.zeros((6, 8, 10), np.int16)
+        expected2[0, 0, 0] = 4 * 256 + 4
+        self.assertTrue(widget.saveResults())
+        widget.volumeSelector.setCurrentNode(volume1)
+        self.assertTrue(widget.saveResults())
+        self.assertEqual((volume1.GetName(), volume2.GetName()), ("case_10", "case_11"))
+        matrix = vtk.vtkMatrix4x4()
+        volume1.GetIJKToRASMatrix(matrix)
+        paths = [os.path.join(folder, "case_1{}_parenchymaTrainingLabelMap.nrrd".format(i)) for i in range(2)]
+        for filePath, expected in zip(paths, (expected1, expected2)):
+            array, fileMatrix = self._readFile(filePath)
+            np.testing.assert_array_equal(array, expected)
+            self.assertEqual(array.dtype, np.int16)
+            np.testing.assert_allclose(fileMatrix, slicer.util.arrayFromVTKMatrix(matrix), atol=1e-6)
+        self.assertEqual(self.questions, [])
+
+        # The changes after saving are in the file when it is saved again
+        self._paint(widget, np.s_[5, 7, 9])
+        expected1[5, 7, 9] = 4 * 256 + 4
+        self.assertTrue(widget.saveResults())
+        np.testing.assert_array_equal(self._readFile(paths[0])[0], expected1)
+
+        # Continue in another session
+        slicer.mrmlScene.Clear(0)
+        self.assertIsNone(widget.currentVolumeLoaded)
+        self.assertFalse(widget.saveResults())
+        volume1 = self._createVolume("case_10")
+        self.assertEqual(widget.currentVolumeLoaded, volume1)
+        self.answer = False
+        self.assertFalse(widget.saveResults())      # Do not replace the previous work with an empty labelmap
+        self.assertEqual(len(self.questions), 1)
+        np.testing.assert_array_equal(self._readFile(paths[0])[0], expected1)
+        self.assertTrue(widget.loadResults(paths[0]))
+        self._select(widget, typeId=3, regionId=0)
+        self._paint(widget, np.s_[0, 0, 0])
+        expected1[0, 0, 0] = 3 * 256
+        self.assertFalse(widget.loadResults(paths[0]))      # There are labels, and the answer is "no"
+        self.assertTrue(widget.saveResults())
+        np.testing.assert_array_equal(self._readFile(paths[0])[0], expected1)
+        self.assertEqual(len(self.questions), 2)
+
+        # Files that are not valid
+        self.answer = True
+        self.assertFalse(widget.loadResults(os.path.join(self.folder, "doesNotExist.nrrd")))
+        other = self._createVolume("other", (3, 4, 5), "vtkMRMLLabelMapVolumeNode")
+        otherPath = os.path.join(self.folder, "other.nrrd")
+        slicer.util.saveNode(other, otherPath)
+        self.assertFalse(widget.loadResults(otherPath))
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected1)
+        # The folder cannot be created
+        fileName = os.path.join(self.folder, "file")
+        open(fileName, "w").close()
+        widget.saveResultsDirectoryButton.directory = os.path.join(fileName, "results")
+        self.assertFalse(widget.saveResults())
+
+    def test_selection(self):
+        """ The panel and the editor always have the same label """
+        if not self._hasViews("test_selection"):
+            return
+        widget = self._createWidget()
+        self._createVolume("case")
+        widget.enter()
+        self.assertEqual(widget.editor.currentLabel, 84 * 256)
+        self._select(widget, typeId=4)
+        self._select(widget, subtypeId=16, regionId=8)
+        self.assertEqual(widget.editor.currentLabel, 16 * 256 + 8)
+        self.assertEqual(widget.editor.widget.activeEffect().name, "Paint")
+        # Select a segment in the table of the editor
+        widget.editor.widget.setCurrentSegmentID(widget.editor.getSegmentID(84 * 256))
+        self.assertEqual(widget.getSelectedLabel(), 84 * 256)
+        widget.editor.widget.setCurrentSegmentID(widget.editor.getSegmentID(16 * 256 + 8))
+        self.assertEqual((widget.typesRadioButtonGroup.checkedId(), widget.subtypesRadioButtonGroup.checkedId(),
+                          widget.regionsRadioButtonGroup.checkedId()), (4, 16, 8))
+        # The ILD nodules and the nodules have the same value
+        self._select(widget, typeId=84, regionId=0)
+        self._select(widget, subtypeId=86)
+        self.assertEqual(widget.editor.currentLabel, 86 * 256)
+        self.assertEqual(widget.typesRadioButtonGroup.checkedId(), 84)
+
+    def test_enterExitScene(self):
+        """ The labels are not lost when the module is closed or when the scene is saved """
+        if not self._hasViews("test_enterExitScene"):
+            return
+        widget = self._createWidget()
+        volumeNode = self._createVolume("case")
+        self._createVolume("other")
+        # A labelmap that the user loaded before
+        labelmapNode = self._createVolume("case_parenchymaTrainingLabelMap", nodeClass="vtkMRMLLabelMapVolumeNode")
+        array = np.zeros((6, 8, 10), np.int16)
+        array[1, 1, 1], array[2, 2, 2] = 1540, 9999
+        slicer.util.updateVolumeFromArray(labelmapNode, array)
+        widget.enter()
+        widget.volumeSelector.setCurrentNode(volumeNode)
+        self._select(widget, typeId=1, regionId=0)
+        self._paint(widget, np.s_[3, 3, 3])
+        array[3, 3, 3] = 256
+        widget.exit()
+        self.assertEqual(widget.logic.getLabelmap(volumeNode), labelmapNode)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), array)
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.ViewTransform)
+        self.assertIsNone(widget.editor.widget.activeEffect())
+
+        # Reload the module
+        logic = widget.logic
+        widget.enter()
+        self._closeWidget()
+        self.assertEqual((widget.observers, logic.Observations), ([], []))
+        widget = self._createWidget()
+        widget.enter()
+        widget.volumeSelector.setCurrentNode(volumeNode)
+        self.assertEqual(widget.editor.segmentationNode, logic.getSegmentation(volumeNode))
+        # The selection of the panel does not change when a segmentation is loaded
+        self.assertEqual((widget.getSelectedLabel(), widget.editor.currentLabel), (84 * 256, 84 * 256))
+        self._select(widget, typeId=1)
+        self._paint(widget, np.s_[4, 4, 4])
+        array[4, 4, 4] = 256
+
+        # The scene is saved without leaving the module
+        scenePath = os.path.join(self.folder, "scene.mrb")
+        self.assertTrue(slicer.util.saveScene(scenePath))
+        slicer.mrmlScene.Clear(0)
+        slicer.util.loadScene(scenePath)
+        volumes = dict((node.GetName(), node) for node in SlicerUtil.getNodesByClass("vtkMRMLScalarVolumeNode"))
+        self.assertEqual(sorted(volumes), ["case", "other"])
+        widget.volumeSelector.setCurrentNode(volumes["other"])
+        widget.volumeSelector.setCurrentNode(volumes["case"])
+        self.assertEqual(len(widget.logic.getSegmentations()), 2)
+        self.assertTrue(widget.editor.segmentationNode.GetDisplayVisibility())
+        self.assertFalse(widget.logic.getSegmentation(volumes["other"]).GetDisplayVisibility())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), array)
+
+        # Remove the volume that is being edited
+        slicer.mrmlScene.RemoveNode(volumes["case"])
+        self.assertEqual(widget.currentVolumeLoaded, volumes["other"])
+        self._paint(widget, np.s_[0, 0, 0])
+        self.assertEqual(np.count_nonzero(slicer.util.arrayFromVolume(widget.updateLabelmap())), 1)
+
+    def test_sameName(self):
+        """ The file of a volume is not replaced with the one of another volume with the same name without asking """
+        widget = self._createWidget()
+        volume1, volume2 = self._createVolume("case"), self._createVolume("case")
+        widget.enter()
+        widget.volumeSelector.setCurrentNode(volume1)
+        self.assertTrue(widget.saveResults())
+        self.assertTrue(widget.saveResults())
+        self.assertEqual(self.questions, [])
+        widget.volumeSelector.setCurrentNode(volume2)
+        self.answer = False
+        self.assertFalse(widget.saveResults())
+        self.assertEqual(len(self.questions), 1)
+
+    def test_transform(self):
+        """ The labels do not move to other voxels when a transform is applied to the volume """
+        if not self._hasViews("test_transform"):
+            return
+        widget = self._createWidget()
+        volumeNode = self._createVolume("case")
+        transformNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        transformNode.SetMatrixTransformToParent(
+            slicer.util.vtkMatrixFromArray(np.array([[0, -1, 0, 500], [1, 0, 0, 20], [0, 0, 1, 7], [0, 0, 0, 1]], float)))
+        expected = np.zeros((6, 8, 10), np.int16)
+        widget.enter()
+        self._select(widget, typeId=1)
+        self._paint(widget, np.s_[1:3, 2:4, 3:6])
+        expected[1:3, 2:4, 3:6] = 256
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
+        for transformID in (transformNode.GetID(), None):
+            volumeNode.SetAndObserveTransformNodeID(transformID)
+            labelmapNode = widget.updateLabelmap()
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), expected)
+            self.assertEqual(labelmapNode.GetTransformNodeID(), transformID)
+            self.assertEqual(widget.editor.segmentationNode.GetTransformNodeID(), transformID)
+
+        # A labelmap with another transform is not valid, and the current labels are kept
+        volumeNode.SetAndObserveTransformNodeID(None)
+        other = self._createVolume("other", nodeClass="vtkMRMLLabelMapVolumeNode")
+        other.SetAndObserveTransformNodeID(transformNode.GetID())
+        self.assertFalse(widget.loadLabelmap(other))
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
+
+        # Load a labelmap for a volume that already has a transform
+        volumeNode.SetAndObserveTransformNodeID(transformNode.GetID())
+        self.assertTrue(widget.saveResults())
+        filePath = os.path.join(widget.saveResultsDirectoryButton.directory, "case_parenchymaTrainingLabelMap.nrrd")
+        self.assertTrue(widget.loadResults(filePath))
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
+        self.assertEqual(volumeNode.GetTransformNodeID(), transformNode.GetID())
+        self.assertEqual(widget.updateLabelmap().GetTransformNodeID(), transformNode.GetID())
+        widget.logic.setModified(widget.editor.segmentationNode, True)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
+
+    def test_mouse(self):
+        """ Paint and erase with the mouse in the axial view """
+        if not self._hasViews("test_mouse"):
+            return
+        SlicerUtil.changeLayoutToFourUp()
+        widget = self._createWidget()
+        self._createVolume("case", (6, 80, 100))
+        widget.enter()
+        SlicerUtil.centerAllVolumes()
+        slicer.app.processEvents()
+        self._select(widget, typeId=4)
+        self._select(widget, subtypeId=16, regionId=8)
+        interactor = slicer.app.layoutManager().sliceWidget("Red").sliceView().interactor()
+        width, height = interactor.GetSize()
+
+        def click():
+            interactor.SetEventInformation(width // 2, height // 2)
+            for event in ("MouseMoveEvent", "LeftButtonPressEvent", "LeftButtonReleaseEvent"):
+                interactor.InvokeEvent(event)
+            slicer.app.processEvents()
+        click()
+        array = slicer.util.arrayFromVolume(widget.updateLabelmap())
+        self.assertEqual(np.unique(array).tolist(), [0, 16 * 256 + 8])
+        self.assertEqual(len(np.unique(np.nonzero(array)[0])), 1)       # Only the slice that is displayed
+        widget.editor.setActiveEffect("Erase")
+        click()
+        self.assertFalse(np.any(slicer.util.arrayFromVolume(widget.updateLabelmap())))
