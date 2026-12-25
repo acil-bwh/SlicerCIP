@@ -5,6 +5,7 @@ First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 import os, sys
 import shutil
 import tempfile
+import time
 import unittest.mock
 
 import numpy as np
@@ -60,6 +61,12 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         """Init the widget """
         # self.firstLoad = True
         ScriptedLoadableModuleWidget.setup(self)
+
+        # Update the labelmap once, a second after the last change
+        self.labelmapTimer = qt.QTimer()
+        self.labelmapTimer.setSingleShot(True)
+        self.labelmapTimer.setInterval(1000)
+        self.labelmapTimer.connect("timeout()", self._tryUpdateLabelmap_)
 
         # Create objects that can be used anywhere in the module. Example: in most cases there should be just one
         # object of the logic class
@@ -238,6 +245,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def _initLogic_(self):
         """Create a new logic object for the plugin"""
         self.logic = CIP_ParenchymaSubtypeTrainingLabellingLogic()
+        self.logic.modifiedCallback = self._onSegmentationModified_
 
     def _createSceneObservers_(self):
         """
@@ -260,7 +268,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         :param volumeNode: volume node or None
         """
         if self.currentVolumeLoaded is not None and volumeNode != self.currentVolumeLoaded:
-            self._updateLabelmapBeforeLeaving_()
+            self._tryUpdateLabelmap_()
         self.currentVolumeLoaded = volumeNode
         for node in self.logic.getSegmentations():
             node.SetDisplayVisibility(self.logic.isLinked(node, volumeNode))
@@ -301,6 +309,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         A ValueError is raised if it is not possible
         :return: labelmap node
         """
+        self.labelmapTimer.stop()
         segmentationNode, volumeNode = self.editor.segmentationNode, self.currentVolumeLoaded
         if segmentationNode is None or self.editor.sourceVolume is None:
             # The volume was removed
@@ -321,8 +330,9 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.logic.setModified(segmentationNode, False)
         return labelmapNode
 
-    def _updateLabelmapBeforeLeaving_(self):
-        """ Update the labelmap when the user goes to another volume or module. If there is an error, the segmentation is kept """
+    def _tryUpdateLabelmap_(self):
+        """ Update the labelmap after the user paints something, or when he goes to another volume or module.
+        If there is an error, the user is told and the segmentation is kept """
         try:
             self.updateLabelmap()
         except ValueError as ex:
@@ -506,7 +516,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def exit(self):
         self.isEntered = False
         # The other modules can use the labelmap
-        self._updateLabelmapBeforeLeaving_()
+        self._tryUpdateLabelmap_()
         self.editor.exit()
 
     def cleanup(self):
@@ -515,8 +525,15 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         for observer in self.observers:
             slicer.mrmlScene.RemoveObserver(observer)
         self.observers = []
+        self.labelmapTimer.stop()
         self.logic.removeObservers()
         self.editor.cleanup()
+
+    def _onSegmentationModified_(self, segmentationNode):
+        """ The user painted something. The labelmap node is updated when there are no more changes during a while, so it can be saved
+        at any moment """
+        if self.isEntered and not self.isLoadingLabels and segmentationNode == self.editor.segmentationNode:
+            self.labelmapTimer.start()
 
     def _onCurrentNodeChanged_(self, volumeNode):
         """ A volume was changed in the main volume selector """
@@ -554,6 +571,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.loadResults(f)
 
     def __onSceneClosed__(self, arg1, arg2):
+        self.labelmapTimer.stop()
         self.currentVolumeLoaded = None
         self.savedFiles = {}
         self.logic.removeObservers()
@@ -579,6 +597,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
         VTKObservationMixin.__init__(self)
         self.params = SubtypingParameters()
         self.modifiedSegmentations = {}     # Segmentation id: False if the labelmap has the same contents
+        self.modifiedCallback = None        # Function that is called with the segmentation node when it is modified
 
     ########## Labels
     def getSubtypes(self, typeId):
@@ -678,6 +697,8 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
         for node in self.getSegmentations():
             if node.GetSegmentation() == segmentation:
                 self.setModified(node, True)
+                if self.modifiedCallback is not None:
+                    self.modifiedCallback(node)
 
     def isModified(self, segmentationNode):
         """ True if the segmentation has changes that are not in the labelmap """
@@ -882,6 +903,38 @@ class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
         open(fileName, "w").close()
         widget.saveResultsDirectoryButton.directory = os.path.join(fileName, "results")
         self.assertFalse(widget.saveResults())
+
+    def _wait(self, condition):
+        """ Wait until a condition is met (10 seconds as maximum) """
+        end = time.time() + 10
+        while not condition() and time.time() < end:
+            slicer.app.processEvents()
+        self.assertTrue(condition())
+
+    def test_updateLabelmapAfterPainting(self):
+        """ The labelmap node is updated without pressing any button, so it can be saved from the menu of Slicer at any moment """
+        if not self._hasViews("test_updateLabelmapAfterPainting"):
+            return
+        widget = self._createWidget()
+        volumeNode = self._createVolume("case")
+        widget.enter()
+        self.assertIsNone(widget.logic.getLabelmap(volumeNode))
+        expected = np.zeros((6, 8, 10), np.int16)
+        for typeId, region in ((1, np.s_[1:3, 2:4, 3:6]), (4, np.s_[4, 4, 4])):
+            self._select(widget, typeId=typeId)
+            self._paint(widget, region)
+            expected[region] = typeId * 256
+            self._wait(lambda: not widget.logic.isModified(widget.editor.segmentationNode))
+            filePath = os.path.join(self.folder, "labelmap.nrrd")
+            self.assertTrue(slicer.util.saveNode(widget.logic.getLabelmap(volumeNode), filePath))
+            np.testing.assert_array_equal(self._readFile(filePath)[0], expected)
+        # The timer does nothing after the module or the scene is closed
+        for action in (widget.exit, lambda: slicer.mrmlScene.Clear(0)):
+            widget.enter()
+            self._paint(widget, np.s_[0, 0, 0])
+            self.assertTrue(widget.labelmapTimer.isActive())
+            action()
+            self.assertFalse(widget.labelmapTimer.isActive())
 
     def test_loadCT(self):
         """ The labels and the file are kept when the user tries to load the file of the CT as the results """
