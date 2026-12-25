@@ -4,7 +4,10 @@ It also performs a set of operations to analyze the different structures of
 the volume based on its label map, like Area, Mean, Std.Dev., etc.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
+import csv
 import os
+import shutil
+import tempfile
 import time
 import numpy as np
 import logging
@@ -1457,108 +1460,381 @@ class StatsWrapper(object):
 
 
 class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
-    @classmethod
-    def setUpClass(cls):
-        """ Executed once for all the tests """
-        slicer.util.selectModule('CIP_BodyComposition')
+    """Self test of the module. It uses synthetic data only"""
+
+    # Codes of the structures (region + 256 * type)
+    LEFT_PECTORALIS_MAJOR = 23 + 256 * 53
+    LEFT_FAT = 23 + 256 * 70
+    PARAVERTEBRAL_MUSCLE = 28 + 256 * 80
+    LIVER = 25
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skipped = []   # Tests that could not be run, and the reason. It is displayed by Testing/run_tests_in_slicer.py
 
     def setUp(self):
         """ Run before every test """
         slicer.mrmlScene.Clear(0)
-        # Layout should be axial by default
-        lm = slicer.app.layoutManager()
-        self.assertTrue(lm.layout == 6)
-        
-        # Get the main objects
-        self.widget = slicer.modules.cip_bodycomposition.widgetRepresentation()
-        self.widgetClass = self.widget.self()
-        self.logic = self.widgetClass.logic
-
-        # Prevent dialogs
-        self.widgetClass.preventDialogs(True)
-
-    def runTest(self):
-        """Run as few or as many tests as needed here.
-        """
-        self.setUp()
-        self.test_CIP_BodyComposition()
-
-    def test_CIP_BodyComposition(self):
-        # Load a sample volume
-        volume = SlicerUtil.downloadVolumeForTests(widget=self.widget, tryUsingACILNavigator=False)
-        self.assertFalse(volume is None)
-        
-        # Actions
-        # Make sure that the right volumes are selected
-        editorMasterVolumeSelector = SlicerUtil.findChildren(widget=self.widget, name='MasterVolumeNodeSelector')[0]
-        currentNode = editorMasterVolumeSelector.currentNode()
-        self.assertFalse(currentNode is None)
-
-        labelmapVolumeSelector = SlicerUtil.findChildren(widget=self.widget, name='MergeVolumeNodeSelector')[0]
-        currentLabelmapNode = labelmapVolumeSelector.currentNode()
-        self.assertTrue(currentNode.GetName() + self.widgetClass.labelmapNodeNameExtension == currentLabelmapNode.GetName(),
-            "Expected: {0}; Real: {1}".format(currentNode.GetName() + self.widgetClass.labelmapNodeNameExtension, currentLabelmapNode.GetName()))
-
-        # Check that the window contrast level changes
-        # Select a region / type (left / pectoralis major)
-        regionComboBox = SlicerUtil.findChildren(widget=self.widget, name='regionComboBox')[0]
-        typeComboBox = SlicerUtil.findChildren(widget=self.widget, name='typeComboBox')[0]
-        regionComboBox.currentIndex = 1
-
-        expectedWindowRange = self.logic.getWindowRange(regionComboBox.itemData(1), typeComboBox.itemData(0))
-        displayNode = currentNode.GetDisplayNode()
-        window = displayNode.GetWindow()
-        level = displayNode.GetLevel()
-        self.assertTrue(window == expectedWindowRange[0] and level==expectedWindowRange[1],
-                        "Unexpected window level range. Current range: {0}-{1}. Expected: {2}-{3}".format(
-                            window, level, expectedWindowRange[0], expectedWindowRange[1]))
-
-        # Draw a big rectangle so that we are sure that we label something
-        # Click the Rectangle Effect in the Editor
-        rectangleEffectButton = SlicerUtil.findChildren(widget=self.widget, name='RectangleEffectToolButton')[0]
-        rectangleEffectButton.click()
-        redWidget = slicer.app.layoutManager().sliceWidget('Red')
-
-        # Check that the labelmap node does not contain data
-        a = slicer.util.array(currentLabelmapNode.GetID())
-        self.assertTrue(a.max() == 0, "Labelmap should be empty as we still didn't label anything")
-        # Paint
-        l = slicer.ScriptedLoadableModule.ScriptedLoadableModuleLogic()
-        l.clickAndDrag(redWidget, start=(0,0), end=(5000, 5000))
-        # Check that the labelmap node does contain data
-        self.assertTrue(a.max() > 0, "Labelmap should not be empty, we draw a region")
-        self.assertTrue(a.min() == 0, "Labelmap should not be totally filled. Thresholding are likely not working")
-
-        # TODO: Undo labeling
-        # IMPORTANT. This will not work using "Reload and test" button. There must be something
-        # in the Editor initialization that prevents the "Undo/Redo" buttons working after Reloading
-        #undoButton = SlicerUtil.findChildren(widget=self.widget, name='PreviousCheckPointToolButton')[0]
-        #undoButton.click()
-        # Check that the labelmap node does not contain data
-        #self.assertTrue(a.max() == 0, "Labelmap should be empty. Undo mechanism didn't work")
-
-        # Paint again
-        # l.clickAndDrag(redWidget, start=(30, 500), end=(330, 330))
-
-        # Run Analysis
-        analysisButton = SlicerUtil.findChildren(widget=self.widget, name='analysisButton')[0]
-        analysisButton.click()
-        # Save the results
-        saveResultsButton = SlicerUtil.findChildren(widget=self.widget, name='reportSaveButton')[0]
-        saveResultsButton.click()
-        # Open the report
-        openReportButton = SlicerUtil.findChildren(widget=self.widget, name='reportOpenButton')[0]
-        openReportButton.click()
-        # Export the results
-        filePath = os.path.join(slicer.app.temporaryPath, "bodyCompositionReport.csv")
-        logging.info("Saving report in " + filePath)
-        self.assertTrue(self.widgetClass.reportsWidget.logic.exportCSV(filePath))
-
-        # Close the reports window
-        #reportWindow = SlicerUtil.findChildren(name='caseReportsWindow')[0]
-        #reportWindow.hide()
-        self.delayDisplay('Test passed!')
+        self.folder = tempfile.mkdtemp(prefix="CIP_BodyCompositionTest")
+        self.widget = None
 
     def tearDown(self):
-        self.widgetClass.preventDialogs(False)
+        if self.widget is not None:
+            slicer.mrmlScene.Clear(0)
+            self.widget.reportsWidget.cleanup()
+            self.widget.reportsWidget = self.reportsWidget
+            self.widget = None
+        shutil.rmtree(self.folder, ignore_errors=True)
 
+    def _openModule(self):
+        """ Open the module, saving the results in a temporary database
+        :return: False if it is not possible because there is not a main window """
+        if slicer.util.mainWindow() is None or slicer.app.layoutManager() is None:
+            reason = "The panel needs the main window"
+            if reason not in self.skipped:
+                self.skipped.append(reason)
+            return False
+        slicer.util.selectModule("CIP_BodyComposition")
+        self.widget = slicer.modules.cip_bodycomposition.widgetRepresentation().self()
+        # Never use the results of the user
+        self.reportsWidget = self.widget.reportsWidget
+        self.reportsFrame = qt.QFrame()
+        self.reportsFrame.setLayout(qt.QVBoxLayout())
+        self.widget.reportsWidget = CaseReportsWidget(
+            "CIP_BodyComposition", CaseReportsWidget.getColumnKeysNormalizedDictionary(self.widget.storedColumnNames),
+            parentWidget=self.reportsFrame, dbFilePath=os.path.join(self.folder, "test.db"))
+        self.widget.reportsWidget.setup()
+        self.widget.reportsWidget.addObservable(CaseReportsWidget.EVENT_SAVE_BUTTON_CLICKED, self.widget.onSaveReport)
+        self.widget.refreshGUI()
+        return True
+
+    def _createVolume(self, array, name, className="vtkMRMLScalarVolumeNode", spacing=(0.5, 0.6, 2.0)):
+        node = slicer.mrmlScene.AddNewNodeByClass(className, name)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.SetSpacing(spacing)
+        node.CreateDefaultDisplayNodes()
+        return node
+
+    def _createCT(self, name="ct"):
+        """ 5 slices of 40 x 40 pixels: muscle (40 HU) in the left half of the image and fat (-100 HU) in the right half """
+        array = np.full((5, 40, 40), 40, np.int16)
+        array[:, :, 20:] = -100
+        return self._createVolume(array, name)
+
+    def _showVolume(self, node):
+        """ Display a volume as Slicer does when the user loads it """
+        slicer.util.setSliceViewerLayers(background=node)
+        slicer.app.processEvents()
+
+    def _selectStructure(self, region, ctype):
+        self.widget.regionComboBox.currentIndex = self.widget.regionComboBox.findData(region)
+        self.widget.typeComboBox.currentIndex = self.widget.typeComboBox.findData(ctype)
+
+    def _addToSegment(self, mask):
+        """ Paint in the current structure, as any tool of the editor does (inside of the range of intensities) """
+        editor = self.widget.editor
+        ct = editor.sourceVolume
+        effect = editor.widget.activeEffect()
+        image = slicer.vtkOrientedImageData()
+        image.SetDimensions(ct.GetImageData().GetDimensions())
+        ijkToRAS = vtk.vtkMatrix4x4()
+        ct.GetIJKToRASMatrix(ijkToRAS)
+        image.SetImageToWorldMatrix(ijkToRAS)
+        image.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+        image.GetPointData().SetScalars(vtk.util.numpy_support.numpy_to_vtk(mask.astype(np.uint8).ravel(), deep=True))
+        effect.modifySelectedSegmentByLabelmap(image, effect.ModificationModeAdd)
+
+    def _getStats(self, stats, label):
+        """ Results of a structure: the original one and "(non lean)" (it does not exist in all the structures) """
+        return [stat for stat in stats if stat.LabelCode == label]
+
+    def _checkStat(self, stat, count, area, minimum, maximum, mean, std, median, numSlices):
+        values = (stat.Count, stat.AreaMm2, stat.Min, stat.Max, stat.Mean, stat.StdDev, stat.Median, stat.NumSlices)
+        for name, value, expected in zip(("count", "area", "min", "max", "mean", "std", "median", "numSlices"), values,
+                                         (count, area, minimum, maximum, mean, std, median, numSlices)):
+            self.assertAlmostEqual(float(value), expected, 6, "{} of {}".format(name, stat.LabelDescription))
+
+    ########## Logic
+    def test_structures(self):
+        """ The code of each structure is the one in the color table, and it has a tool and a range of intensities """
+        logic = CIP_BodyCompositionLogic()
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "Resources", "CIP_BodyComposition_ColorMap.ctbl")
+        colorNode = slicer.modules.colors.logic().LoadColorFile(path)
+        items = logic.getAllowedCombinations()
+        self.assertEqual(len(items), 13)
+        for item in items:
+            name = "{}-{}".format(logic.getRegionStringCodeItem(item), logic.getTypeStringCodeItem(item))
+            self.assertEqual(colorNode.GetColorName(logic.getIntCodeItem(item)), name)
+        self.assertEqual(logic.getValueFromChestRegionAndTypeLabels("LEFT", "PECTORALISMAJOR"), self.LEFT_PECTORALIS_MAJOR)
+        self.assertEqual(logic.getEditableRange(logic.getItem("LEFT", "PECTORALISMAJOR")), (-50, 90))
+        self.assertIsNone(logic.getEditableRange(logic.getItem("LIVER", "UNDEFINEDTYPE")))
+
+    def test_statistics(self):
+        """ Statistics of several structures in one and two slices """
+        intensities = np.full((4, 20, 20), 40, np.int16)
+        labels = np.zeros((4, 20, 20), np.int16)
+        # Square of 5 x 5 pixels with a hole of 1 pixel in one slice
+        labels[1, 5:10, 5:10] = self.LEFT_PECTORALIS_MAJOR
+        labels[1, 7, 7] = 0
+        intensities[1, 7, 7] = -100
+        # The same in two slices. The intensity is 40 in the first one and 60 in the second one
+        labels[1:3, 5:10, 12:17] = self.PARAVERTEBRAL_MUSCLE
+        labels[1:3, 7, 14] = 0
+        intensities[2, 5:10, 12:17] = 60
+        intensities[1:3, 7, 14] = -100
+        # 4 pixels in two slices
+        labels[0, 0, 0:2] = labels[3, 0, 0:2] = self.LIVER
+        intensities[0, 0, 0:2] = (10, 20)
+        intensities[3, 0, 0:2] = (30, 100)
+        stats = CIP_BodyCompositionLogic().calculateStatistics(
+            self._createVolume(intensities, "ct"), self._createVolume(labels, "lm", "vtkMRMLLabelMapVolumeNode"))
+        # 12 structures, and 6 of them have "(non lean)"
+        self.assertEqual(len(stats), 18)
+
+        # The area of a pixel is 0.5 x 0.6 = 0.3 mm2
+        lean, closed = self._getStats(stats, self.LEFT_PECTORALIS_MAJOR)
+        self._checkStat(lean, 24, 7.2, 40, 40, 40, 0, 40, 1)
+        # The hole is filled. Mean = (24 * 40 - 100) / 25 = 34.4; variance = (24 * 5.6^2 + 134.4^2) / 25 = 752.64
+        self.assertEqual(closed.LabelDescription, "Left-Pectoralis Major (non lean)")
+        self._checkStat(closed, 25, 7.5, -100, 40, 34.4, np.sqrt(752.64), 40, 1)
+
+        lean, closed = self._getStats(stats, self.PARAVERTEBRAL_MUSCLE)
+        self._checkStat(lean, 48, 14.4, 40, 60, 50, 10, 50, 2)
+        # Mean = (24 * 40 + 24 * 60 - 200) / 50 = 44; mean of the squares = (24 * 1600 + 24 * 3600 + 2 * 10000) / 50 = 2896
+        self._checkStat(closed, 50, 15, -100, 60, 44, np.sqrt(2896 - 44 ** 2), 40, 2)
+
+        liver, = self._getStats(stats, self.LIVER)
+        # Mean of the squares = (100 + 400 + 900 + 10000) / 4 = 2850
+        self._checkStat(liver, 4, 1.2, 10, 100, 40, np.sqrt(2850 - 1600), 25, 2)
+
+        # The rest of the structures are empty
+        self.assertEqual(sum(stat.Count > 0 for stat in stats), 5)
+
+    ########## Panel
+    def test_editStructures(self):
+        """ Select the structures, paint them with the mouse, and check the labelmap """
+        if not self._openModule():
+            return
+        self.assertFalse(self.widget.analysisButton.enabled)
+        ct = self._createCT()
+        self._showVolume(ct)
+        self.assertEqual(self.widget.volumeSelector.currentNode(), ct)
+        self.assertTrue(self.widget.analysisButton.enabled)
+        self.assertIsNone(self.widget.updateLabelmap())
+
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        editor = self.widget.editor
+        self.assertEqual(editor.currentLabel, self.LEFT_PECTORALIS_MAJOR)
+        self.assertEqual(editor.segmentEditorNode.GetSourceVolumeIntensityMaskRange(), (-50, 90))
+        self.assertEqual(editor.widget.activeEffect().name, "Paint")
+        self.assertEqual(float(editor.widget.activeEffect().parameter("BrushAbsoluteDiameter")), 16)
+        self.assertEqual((ct.GetDisplayNode().GetWindow(), ct.GetDisplayNode().GetLevel()), (140, 20))
+
+        # Go through the center of the image, where there are both muscle and fat. Only the muscle of one slice is painted
+        view = slicer.app.layoutManager().sliceWidget("Red")
+        center = [size // 2 for size in view.mrmlSliceNode().GetDimensions()[:2]]
+        slicer.util.clickAndDrag(view, start=(center[0] - 60, center[1]), end=(center[0] + 60, center[1]), steps=10)
+        labelmap = self.widget.updateLabelmap()
+        self.assertEqual(labelmap.GetName(), "ct_interactiveBodyComposition")
+        self.assertEqual(self.widget.labelmapSelector.currentNode(), labelmap)
+        array = slicer.util.arrayFromVolume(labelmap)
+        self.assertEqual(list(np.unique(array)), [0, self.LEFT_PECTORALIS_MAJOR])
+        self.assertEqual(len(np.unique(np.where(array)[0])), 1)
+        self.assertEqual(slicer.util.arrayFromVolume(ct)[array > 0].min(), 40)
+        # The diameter of the brush is 16 mm
+        self.assertAlmostEqual(0.6 * np.count_nonzero(array.any(axis=(0, 2))), 16, delta=1.2)
+
+        # Rectangle for the fat, only in the current slice
+        self._selectStructure("RIGHT", "SUBCUTANEOUSFAT")
+        effect = editor.widget.activeEffect()
+        self.assertEqual((effect.name, effect.parameter("Operation"), effect.parameter("Shape")), ("Scissors", "FillInside", "Rectangle"))
+        slicer.util.clickAndDrag(view, start=(center[0] - 60, center[1] - 60), end=(center[0] + 60, center[1] + 60), steps=5)
+        fat = slicer.util.arrayFromVolume(self.widget.updateLabelmap()) == 24 + 256 * 70
+        self.assertGreater(np.count_nonzero(fat), 0)
+        self.assertEqual(len(np.unique(np.where(fat)[0])), 1)
+        self.assertEqual(slicer.util.arrayFromVolume(ct)[fat].max(), -100)
+
+        # Selecting a segment in the editor selects the structure
+        editor.selectLabel(self.LEFT_PECTORALIS_MAJOR)
+        self.assertEqual(self.widget.getCurrentStructure(), ("LEFT", "PECTORALISMAJOR"))
+        self._selectStructure("UNDEFINED", "UNDEFINEDTYPE")
+        self.assertIsNone(editor.widget.activeEffect())
+        self.assertIsNone(editor.currentLabel)
+
+    def test_updateLabelmapAfterPainting(self):
+        """ The labelmap is updated without pressing any button, so it can be saved at any moment """
+        if not self._openModule():
+            return
+        self._showVolume(self._createCT())
+        self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[2, 3:5, 6:9] = True
+        self._addToSegment(mask)
+        self.assertTrue(self.widget.isLabelmapOutdated)
+        self.assertTrue(self.widget.labelmapTimer.isActive())
+        end = time.time() + 10
+        while self.widget.isLabelmapOutdated and time.time() < end:
+            slicer.app.processEvents()
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(self.widget.getCurrentLabelMapNode()), mask * self.PARAVERTEBRAL_MUSCLE)
+
+    def test_oldLabelmap(self):
+        """ Continue with a labelmap that was saved by an old version of the module """
+        if not self._openModule():
+            return
+        labels = np.zeros((5, 40, 40), np.uint16)
+        labels[1:4, 5:10, 5:10] = self.LEFT_PECTORALIS_MAJOR
+        labels[2, 20:22, 30:35] = self.LEFT_FAT
+        labels[4, 0, 0] = 7     # It does not belong to the module
+        path = os.path.join(self.folder, "ct_interactiveBodyComposition.nrrd")
+        slicer.util.saveNode(self._createVolume(labels, "saved", "vtkMRMLLabelMapVolumeNode"), path)
+        slicer.mrmlScene.Clear(0)
+
+        ct = self._createCT()
+        self._showVolume(ct)
+        labelmap = slicer.util.loadLabelVolume(path)
+        slicer.app.processEvents()
+        self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+        self.assertEqual(self.widget.editor.getLabels(), [7, self.LEFT_PECTORALIS_MAJOR, self.LEFT_FAT])
+        # It is not modified until something is painted
+        self.assertFalse(self.widget.isLabelmapOutdated)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros(labels.shape, bool)
+        mask[0, 0, 0:30] = True
+        self._addToSegment(mask)
+        labels[0, 0, 0:20] = self.LEFT_PECTORALIS_MAJOR     # The rest is fat
+        self.assertEqual(self.widget.updateLabelmap(), labelmap)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), labels)
+
+        # Labelmap of another volume
+        other = self._createVolume(labels[:3], "other", "vtkMRMLLabelMapVolumeNode")
+        self.widget.labelmapSelector.setCurrentNode(other)
+        self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+        self.assertEqual(self.widget.labelmapSelector.currentNode(), labelmap)
+        # Start again
+        self.widget.labelmapSelector.setCurrentNode(None)
+        self.assertIsNone(self.widget.getCurrentLabelMapNode())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), labels)
+
+    def test_repeatedNames(self):
+        """ The labelmap is not selected by its name if it could belong to another volume """
+        if not self._openModule():
+            return
+        labels = np.zeros((5, 40, 40), np.int16)
+        labels[1, 5:10, 5:10] = self.LIVER
+        self._createCT("ct")
+        labelmap = self._createVolume(labels, "ct_interactiveBodyComposition", "vtkMRMLLabelMapVolumeNode")
+        self._showVolume(self._createCT("ct"))
+        self.assertIsNone(self.widget.getCurrentLabelMapNode())
+        self.widget.labelmapSelector.setCurrentNode(labelmap)
+        self.assertEqual(self.widget.editor.getLabels(), [self.LIVER])
+
+    def test_analysisAndReport(self):
+        """ Analyze what was painted, save it and export it to a CSV file """
+        if not self._openModule():
+            return
+        self.assertFalse(self.widget.reportsWidget.saveButton.enabled)
+        self._showVolume(self._createCT("case1"))
+        # There is nothing painted
+        self.widget.analysisButton.click()
+        self.assertIsNone(self.widget.lastAnalysisResults)
+
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1:3, 10:15, 10:15] = True
+        mask[1:3, 12, 12] = False
+        self._addToSegment(mask)
+        self.widget.analysisButton.click()
+        lean, closed = self._getStats(self.widget.lastAnalysisResults, self.LEFT_PECTORALIS_MAJOR)
+        self._checkStat(lean, 48, 14.4, 40, 40, 40, 0, 40, 2)
+        self._checkStat(closed, 50, 15, 40, 40, 40, 0, 40, 2)
+        model = self.widget.tableView.model()
+        rows = [row for row in range(model.rowCount()) if model.index(row, 1).data() == "Left-Pectoralis Major (non lean)"]
+        self.assertEqual((model.rowCount(), len(rows)), (18, 1))
+        self.assertEqual([model.index(rows[0], column).data() for column in (2, 3, 6, 9)], [50, 15, 40, 2])
+
+        self.assertTrue(self.widget.reportsWidget.saveButton.enabled)
+        self.widget.reportsWidget.saveButton.click()
+        path = os.path.join(self.folder, "report.csv")
+        self.assertTrue(self.widget.reportsWidget.logic.exportCSV(path))
+        with open(path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 18)
+        self.assertEqual(set(row["caseId"] for row in rows), {"case1"})
+        row, = [row for row in rows if row["label"] == "Left-Pectoralis Major (non lean)"]
+        self.assertEqual(int(row["regionType"]), self.LEFT_PECTORALIS_MAJOR)
+        self.assertEqual([float(row[column]) for column in ("count", "area", "min", "max", "mean", "std", "median", "numSlices")],
+                         [50, 15, 40, 40, 40, 0, 40, 2])
+
+    def test_changeVolume(self):
+        """ Each volume keeps its own structures """
+        if not self._openModule():
+            return
+        ct1, ct2 = self._createCT("ct1"), self._createCT("ct2")
+        ct2.GetDisplayNode().AutoWindowLevelOff()
+        ct2.GetDisplayNode().SetWindowLevel(1000, -500)
+        masks = [np.zeros((5, 40, 40), bool) for i in range(2)]
+        masks[0][1, 5:8, 5:8] = True
+        masks[1][3, 1:5, 1:5] = True
+        for ct, mask in zip((ct1, ct2), masks):
+            self._showVolume(ct)
+            self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+            self._addToSegment(mask)
+        # The first one was updated when the volume changed
+        for ct, mask in zip((ct1, ct2), masks):
+            self.widget.volumeSelector.setCurrentNode(ct)
+            slicer.app.processEvents()
+            self.assertEqual(self.widget.editor.sourceVolume, ct)
+            self.assertEqual(slicer.app.layoutManager().sliceWidget("Red").mrmlSliceCompositeNode().GetBackgroundVolumeID(), ct.GetID())
+            labelmap = self.widget.updateLabelmap()
+            self.assertEqual(labelmap.GetName(), ct.GetName() + "_interactiveBodyComposition")
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.PARAVERTEBRAL_MUSCLE)
+            visible = [node for node in slicer.util.getNodesByClass("vtkMRMLSegmentationNode") if node.GetDisplayNode().GetVisibility()]
+            self.assertEqual(visible, [self.widget.editor.segmentationNode])
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 2)
+
+        # The contrast is restored when the user leaves the module
+        self.assertEqual(ct2.GetDisplayNode().GetWindow(), 140)
+        slicer.util.selectModule("Data")
+        self.assertEqual((ct2.GetDisplayNode().GetWindow(), ct2.GetDisplayNode().GetLevel()), (1000, -500))
+        self.assertTrue(ct1.GetDisplayNode().GetAutoWindowLevel())
+        # The module does not react when it is not active, and it continues when the user comes back
+        self._showVolume(ct1)
+        self.assertEqual(self.widget.editor.sourceVolume, ct2)
+        slicer.util.selectModule("CIP_BodyComposition")
+        self.assertEqual(self.widget.editor.sourceVolume, ct1)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 2)
+        # A volume that is removed
+        slicer.mrmlScene.RemoveNode(ct1)
+        slicer.app.processEvents()
+        self.assertNotEqual(self.widget.editor.sourceVolume, ct1)
+
+    def test_scene(self):
+        """ Save, close and load the scene """
+        if not self._openModule():
+            return
+        self._showVolume(self._createCT())
+        self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1, 5:8, 5:8] = True
+        self._addToSegment(mask)
+        self.widget.updateLabelmap()
+        # It is only in the segmentation when the scene is saved
+        mask[3, 1:5, 1:5] = True
+        self._addToSegment(mask)
+        path = os.path.join(self.folder, "scene.mrb")
+        self.assertTrue(slicer.util.saveScene(path))
+
+        slicer.mrmlScene.Clear(0)
+        slicer.app.processEvents()
+        self.assertIsNone(self.widget.getCurrentGrayscaleNode())
+        self.assertFalse(self.widget.labelmapTimer.isActive())
+        self.assertFalse(self.widget.analysisButton.enabled)
+        self.assertIsNone(self.widget.lastAnalysisResults)
+
+        slicer.util.loadScene(path)
+        slicer.app.processEvents()
+        self.assertEqual(self.widget.getCurrentGrayscaleNode(), slicer.util.getNode("ct"))
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 1)
+        labelmap = self.widget.updateLabelmap()
+        self.assertEqual(labelmap, slicer.util.getNode("ct_interactiveBodyComposition"))
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.PARAVERTEBRAL_MUSCLE)
