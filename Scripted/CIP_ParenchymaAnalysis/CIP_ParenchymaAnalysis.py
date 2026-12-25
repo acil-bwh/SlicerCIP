@@ -1259,9 +1259,15 @@ class CIP_ParenchymaAnalysisTest(ScriptedLoadableModuleTest):
         expected = {
             "RightLung": {"LAA%-950": 10, "LAA%-925": 10, "LAA%-910": 10, "LAA%-856": 100, "HAA%-700": 0, "HAA%-250": 0,
                           "Perc10": -870, "Perc15": -860, "Mean": -870, "Std": 30, "Volume": 0.0003,
-                          "Mass": 0.3 * (0.00121 + 130 * slope)},
+                          "Mass": 0.3 * (0.00121 + 130 * slope),
+                          # The distance to the mean is -90 in 30 voxels, and 10 in 270 voxels
+                          "Skewness": (0.1 * -90 ** 3 + 0.9 * 10 ** 3) / 30 ** 3,
+                          "Kurtosis": 300 * 301 / (299 * 298 * 297) * (30 * 90 ** 4 + 270 * 10 ** 4) / 30 ** 4
+                          - 3 * 299 ** 2 / (298 * 297),
+                          # Cubic root of the ratio air / tissue: 960 / 40 in 10 % of the voxels, and 860 / 140 in the rest
+                          "Ventilation Heterogeneity": (0.1 * 0.9) ** 0.5 * (24 ** (1 / 3) - (43 / 7) ** (1 / 3))},
             "LeftLung": {"LAA%-950": 0, "LAA%-856": 0, "HAA%-700": 0, "Perc15": -800, "Mean": -800, "Std": 0, "Volume": 0.0003,
-                         "Mass": 0.3 * (0.00121 + 200 * slope)},
+                         "Skewness": 1, "Kurtosis": 1, "Ventilation Heterogeneity": 0, "Mass": 0.3 * (0.00121 + 200 * slope)},
             "WholeLung": {"LAA%-950": 5, "LAA%-856": 50, "Mean": -835, "Volume": 0.0006,
                           "Mass": 0.3 * (0.00242 + 330 * slope)},
         }
