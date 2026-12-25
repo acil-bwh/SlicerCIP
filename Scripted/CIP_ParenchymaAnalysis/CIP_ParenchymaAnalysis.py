@@ -372,8 +372,10 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
                     qt.QMessageBox.warning(slicer.util.mainWindow(), "Parenchyma Analysis", "Please select a Lung Label Map.")
                     return False
                 return True
-            if self.CTNode.GetImageData().GetDimensions() != self.lungMaskNode.GetImageData().GetDimensions():
-                qt.QMessageBox.warning(slicer.util.mainWindow(), "Parenchyma Analysis", "Input Volumes do not have the same geometry.")
+            if not CIP_ParenchymaAnalysisLogic.haveSameGeometry(self.CTNode, self.lungMaskNode):
+                slicer.util.warningDisplay("{} and {} do not have the same geometry (size, spacing, position, orientation or "
+                                           "transform). Please select the lung mask of this CT."
+                                           .format(self.CTNode.GetName(), self.lungMaskNode.GetName()), windowTitle="Parenchyma Analysis")
                 return False
 
         return True
@@ -940,6 +942,28 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         #colorTableNode.NamesInitialisedOn()
 
         #chartNode.SetProperty(valueToPlot, 'lookupTable', colorTableNode.GetID())
+
+    @staticmethod
+    def haveSameGeometry(volumeNode1, volumeNode2):
+        """ Check if every voxel has the same position in two volumes
+        :return: True if they have the same size, and the voxels with the same indexes are at less than half a voxel (the coordinates
+        in the header of a file can be rounded)
+        """
+        dimensions = volumeNode1.GetImageData().GetDimensions()
+        if dimensions != volumeNode2.GetImageData().GetDimensions():
+            return False
+        if volumeNode1.GetTransformNodeID() != volumeNode2.GetTransformNodeID():
+            return False
+        # It is enough to check the corners, because the position is a linear function of the indexes
+        corners = np.array([(i, j, k, 1) for i in (0, dimensions[0] - 1) for j in (0, dimensions[1] - 1)
+                            for k in (0, dimensions[2] - 1)], float).T
+        positions = []
+        for node in (volumeNode1, volumeNode2):
+            ijkToRAS = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(ijkToRAS)
+            positions.append(slicer.util.arrayFromVTKMatrix(ijkToRAS) @ corners)
+        distances = np.linalg.norm(positions[0] - positions[1], axis=0)
+        return bool(distances.max() < 0.5 * min(volumeNode1.GetSpacing()))
 
     def convertSegmentsToCipLabelmapNode(self, CTNode, segmentationNode):
         colorTableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", "__temp__chest_region_colors_basic")
