@@ -816,15 +816,16 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
         return None
 
     @staticmethod
-    def haveSameGeometry(volume1, volume2):
-        """ True if two volumes have the same voxels in the same positions """
-        if volume1.GetImageData() is None or volume2.GetImageData() is None \
-                or volume1.GetImageData().GetDimensions() != volume2.GetImageData().GetDimensions() \
-                or volume1.GetTransformNodeID() != volume2.GetTransformNodeID():
+    def haveSameGeometry(volumeNode, labelmapNode):
+        """ True if a volume and a labelmap have the same voxels in the same positions. The labelmap can also have no transform when the
+        volume has one, because the files do not contain it """
+        if volumeNode.GetImageData() is None or labelmapNode.GetImageData() is None \
+                or volumeNode.GetImageData().GetDimensions() != labelmapNode.GetImageData().GetDimensions() \
+                or (labelmapNode.GetTransformNodeID() and labelmapNode.GetTransformNodeID() != volumeNode.GetTransformNodeID()):
             return False
         matrices = [vtk.vtkMatrix4x4(), vtk.vtkMatrix4x4()]
-        volume1.GetIJKToRASMatrix(matrices[0])
-        volume2.GetIJKToRASMatrix(matrices[1])
+        volumeNode.GetIJKToRASMatrix(matrices[0])
+        labelmapNode.GetIJKToRASMatrix(matrices[1])
         return all(abs(matrices[0].GetElement(i, j) - matrices[1].GetElement(i, j)) < 0.001 for i in range(4) for j in range(4))
 
     def createCLIPointList(self, node, volume):
@@ -860,16 +861,18 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
             if self.getNumberOfPoints(node) > 0:
                 fiducials[name] = node
 
+        # A labelmap that was loaded from a file does not have the transform of its CT
+        referenceNode = CTNode if self.haveSameGeometry(CTNode, labelVolume) else labelVolume
         temporaryNodes = []
         try:
             for name, node in fiducials.items():
-                parameters[name] = self.createCLIPointList(node, labelVolume)
+                parameters[name] = self.createCLIPointList(node, referenceNode)
                 temporaryNodes.append(parameters[name])
             SlicerUtil.runCLI(self.CLI_NAME, parameters)
         finally:
             for node in temporaryNodes:
                 slicer.mrmlScene.RemoveNode(node)
-        outputVolume.SetAndObserveTransformNodeID(labelVolume.GetTransformNodeID())
+        outputVolume.SetAndObserveTransformNodeID(referenceNode.GetTransformNodeID())
         selectionNode = slicer.app.applicationLogic().GetSelectionNode()
         selectionNode.SetReferenceActiveLabelVolumeID(outputVolume.GetID())
         outputVolume.SetName(CTNode.GetName() + "_interactiveLobeSegmentation")
@@ -1175,6 +1178,16 @@ class CIP_InteractiveLobeSegmentationTest(ScriptedLoadableModuleTest):
         self.assertEqual(self.calls[-1][1], {"leftObliqueFiducials": list(self.LEFT)})
         for node in (self.widget.labelSelector.currentNode(), self.widget.outputSelector.currentNode()):
             self.assertEqual(node.GetTransformNodeID(), transform.GetID())
+
+        # The labelmap was loaded from a file, that does not contain the transform. It is not necessary to confirm it
+        labelmap = self.createLabelmap(ct, "from a file")
+        self.widget.labelSelector.setCurrentNode(labelmap)
+        self.widget.outputSelector.setCurrentNode(None)
+        del self.questions[:]
+        self.apply()
+        self.assertEqual(self.questions, [])
+        self.assertEqual(self.calls[-1], (labelmap, {"leftObliqueFiducials": list(self.LEFT)}))
+        self.assertEqual(self.widget.outputSelector.currentNode().GetTransformNodeID(), transform.GetID())
 
     def test_missingOrFailingPrograms(self):
         """ The user knows why the lobes cannot be segmented, and there are not empty results """
