@@ -725,11 +725,15 @@ class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
                                           [4, 1500, 6, 250, 250]])
         self.assertEqual(self.getTotals(), [0, 0, 0])
         self.assertEqual(len(self.widget.modelNodes), 4)
-        # The first model is around the biggest lesion
-        bounds = [0] * 6
-        self.widget.modelNodes[0].GetRASBounds(bounds)
-        for value, expected in zip(bounds, (24.75, 27.25, 24.75, 27.25, 58.5, 64.5)):
-            self.assertAlmostEqual(value, expected, delta=0.01)
+        # The model of each row is around its lesion
+        for modelNode, expectedBounds in zip(self.widget.modelNodes, ((24.75, 27.25, 24.75, 27.25, 58.5, 64.5),
+                                                                      (20.75, 22.75, 20.75, 22.75, 52.5, 55.5),
+                                                                      (27.25, 28.75, 22.25, 23.75, 70.5, 73.5),
+                                                                      (20.75, 22.75, 20.75, 22.75, 76.5, 79.5))):
+            bounds = [0] * 6
+            modelNode.GetRASBounds(bounds)
+            for value, expected in zip(bounds, expectedBounds):
+                self.assertAlmostEqual(value, expected, delta=0.01)
 
         self.check(0)
         self.check(2)
