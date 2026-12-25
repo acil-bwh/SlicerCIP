@@ -1,8 +1,7 @@
-import os
-import unittest
 import vtk, qt, ctk, slicer
 
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.ui import PreProcessingWidget
@@ -29,11 +28,11 @@ class CIP_InteractiveLobeSegmentation(ScriptedLoadableModule):
 # CIP_InteractiveLobeSegmentationWidget
 #
 
-class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
+class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def __init__(self, parent=None):
         ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
         self.logic = CIP_InteractiveLobeSegmentationLogic()
-        self.observerTags = []
         if not parent:
             self.parent = slicer.qMRMLWidget()
             self.parent.setLayout(qt.QVBoxLayout())
@@ -45,12 +44,10 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
             self.setup()
             self.parent.show()
             
-#    def enter(self):
-#        """Method that is invoked when we switch to the module in slicer user interface"""
-#        if self.nodeObserver is None:
-#            self.nodeObserver = slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.onNodeAdded)
-#        self.checkMasterAndLabelMapNodes()
     def enter(self):
+        if self.CTSelector.currentNode() is None:
+            # By default, work with the CT that is being displayed
+            self.CTSelector.setCurrentNode(self.getDisplayedCT())
         if self.labelSelector.currentNode():
             for color in ['Red', 'Yellow', 'Green']:
                 slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID(self.labelSelector.currentNode().GetID())
@@ -58,7 +55,15 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
     def exit(self):
         for color in ['Red', 'Yellow', 'Green']:
                 slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID('None')
-#        slicer.mrmlScene.RemoveObserver(self.nodeObserver)
+        self.logic.stopPlacement()
+
+    def getDisplayedCT(self):
+        """ First volume that is displayed in the background of the slices, or None """
+        for compositeNode in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
+            node = slicer.mrmlScene.GetNodeByID(compositeNode.GetBackgroundVolumeID() or "")
+            if node is not None and node.GetClassName() == "vtkMRMLScalarVolumeNode" and not node.GetHideFromEditors():
+                return node
+        return None
 
     def setup(self):
         # Instantiate and connect widgets ...
@@ -243,20 +248,23 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
 
         # Add fiducial lists button
         self.AddLeftListButton = qt.QPushButton("Left oblique fissure")
-        self.AddLeftListButton.toolTip = "Create a new fiducial list for the left lung oblique fissure."
+        self.AddLeftListButton.toolTip = "Place points in the left lung oblique fissure. Click again (or right click in the image) to finish."
         self.AddLeftListButton.setFixedHeight(40)
+        self.AddLeftListButton.setCheckable(True)
         self.groupBox.layout().addWidget(self.AddLeftListButton)
 
         # Add fiducial lists button
         self.AddRight1ListButton = qt.QPushButton("Right oblique fissure")
-        self.AddRight1ListButton.toolTip = "Create a new fiducial list for the right lung oblique fissure."
+        self.AddRight1ListButton.toolTip = "Place points in the right lung oblique fissure. Click again (or right click in the image) to finish."
         self.AddRight1ListButton.setFixedHeight(40)
+        self.AddRight1ListButton.setCheckable(True)
         self.groupBox.layout().addWidget(self.AddRight1ListButton)
 
         # Add fiducial lists button
         self.AddRight2ListButton = qt.QPushButton("Right horizontal fissure")
-        self.AddRight2ListButton.toolTip = "Create a new fiducial list for the right lung horizontal fissure."
+        self.AddRight2ListButton.toolTip = "Place points in the right lung horizontal fissure. Click again (or right click in the image) to finish."
         self.AddRight2ListButton.setFixedHeight(40)
+        self.AddRight2ListButton.setCheckable(True)
         self.groupBox.layout().addWidget(self.AddRight2ListButton)
 
         #
@@ -272,12 +280,9 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
         #
         # Show Fiducials
         #
-        fiducialButtonsList = []
-        fiducialButtonsList.append(self.AddLeftListButton)
-        fiducialButtonsList.append(self.AddRight1ListButton)
-        fiducialButtonsList.append(self.AddRight2ListButton)
+        self.fissureButtons = {"LO": self.AddLeftListButton, "RO": self.AddRight1ListButton, "RH": self.AddRight2ListButton}
 
-        self.visualizationWidget = ILSVisualizationWidget(self.logic, self.applyButton, fiducialButtonsList)
+        self.visualizationWidget = ILSVisualizationWidget(self.logic)
         self.fiducialsFormLayout.addRow(self.visualizationWidget.widget)
 
         # connections
@@ -289,15 +294,62 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
         self.AddRight1ListButton.connect('clicked()', self.onAddRight1ListButton)
         self.AddRight2ListButton.connect('clicked()', self.onAddRight2ListButton)
 
-        self.updateList()
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self.addObserver(interactionNode, interactionNode.InteractionModeChangedEvent, self.updateFissureButtons)
+        self.addObserver(slicer.app.applicationLogic().GetSelectionNode(), vtk.vtkCommand.ModifiedEvent, self.updateFissureButtons)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeRemovedEvent, self.updatePoints)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.updatePoints)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.updatePoints)
+
+        self.updatePoints()
 
         # Add vertical spacer
         self.layout.addStretch(1)
 
     def cleanup(self):
-        pass
+        self.CTSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onCTSelect)
+        self.labelSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onSelect)
+        self.outputSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onSelect)
+        self.removeObservers()
+        self.logic.stopPlacement()
+
+    def updatePoints(self, caller=None, event=None):
+        """ Display the points of the current CT, and hide the ones of the other CTs """
+        if slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
+            # This function will be called again at the end
+            return
+        CTNode = self.CTSelector.currentNode()
+        if CTNode is not None:
+            self.logic.adoptOldPointLists(CTNode)
+        self.logic.showOnlyPointLists(CTNode)
+        self.removeObservers(self.onPointsModified)
+        if CTNode is not None:
+            for node in self.logic.getPointLists(CTNode):
+                for event in (node.PointPositionDefinedEvent, node.PointPositionUndefinedEvent, node.PointRemovedEvent):
+                    self.addObserver(node, event, self.onPointsModified)
+        self.visualizationWidget.setCTNode(CTNode)
+        self.updateFissureButtons()
+        self.updateApplyButton()
+
+    def onPointsModified(self, caller, event):
+        self.visualizationWidget.updateTable()
+        self.updateApplyButton()
+
+    def updateFissureButtons(self, caller=None, event=None):
+        """ The button of a fissure is pressed while the user is placing its points """
+        CTNode = self.CTSelector.currentNode()
+        currentFissure = self.logic.getFissureBeingPlaced(CTNode)
+        for fissure, button in self.fissureButtons.items():
+            button.enabled = CTNode is not None
+            button.setChecked(fissure == currentFissure)
+
+    def updateApplyButton(self):
+        self.applyButton.enabled = any(self.logic.getNumberOfPoints(self.logic.getPointList(self.CTSelector.currentNode(), fissure)) > 0
+                                       for fissure in self.logic.FISSURES)
 
     def onCTSelect(self, CTNode):
+        self.logic.stopPlacement()
+        self.updatePoints()
         if CTNode:
             for color in ['Red', 'Yellow', 'Green']:
                 slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(CTNode.GetID())  
@@ -320,69 +372,45 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
                 slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID('None')
 
     def onFourUpButton(self):
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        interactionNode.SwitchToPersistentPlaceMode()
+        # If the user is placing points, it is possible to continue in the new layout
         layoutManager = slicer.app.layoutManager()
         layoutManager.setLayout(3)
 
     def onRedViewButton(self):
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        interactionNode.SwitchToPersistentPlaceMode()
+        # If the user is placing points, it is possible to continue in the new layout
         layoutManager = slicer.app.layoutManager()
         layoutManager.setLayout(6)
 
     def onYellowViewButton(self):
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        interactionNode.SwitchToPersistentPlaceMode()
+        # If the user is placing points, it is possible to continue in the new layout
         layoutManager = slicer.app.layoutManager()
         layoutManager.setLayout(7)
 
     def onGreenViewButton(self):
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        interactionNode.SwitchToPersistentPlaceMode()
+        # If the user is placing points, it is possible to continue in the new layout
         layoutManager = slicer.app.layoutManager()
         layoutManager.setLayout(8)
 
     def onAddLeftListButton(self):
-        # self.applyButton.enabled = self.inputSelector.currentNode() and self.labelSelector.currentNode() and self.outputSelector.currentNode()
-        self.AddLeftListButton.setStyleSheet("background-color: rgb(255,99,71)")
-        self.AddRight1ListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        self.AddRight2ListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        logic = CIP_InteractiveLobeSegmentationLogic()
-        self.logic.name = 'LO'
-        logic.createList('LO')
+        self.onFissureButton("LO")
 
     def onAddRight1ListButton(self):
-        # self.applyButton.enabled = self.inputSelector.currentNode() and self.labelSelector.currentNode() and self.outputSelector.currentNode()
-        self.AddRight1ListButton.setStyleSheet("background-color: rgb(255,99,71)")
-        self.AddLeftListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        self.AddRight2ListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        logic = CIP_InteractiveLobeSegmentationLogic()
-        self.logic.name = 'RO'
-        logic.createList('RO')
+        self.onFissureButton("RO")
 
     def onAddRight2ListButton(self):
-        # self.applyButton.enabled = self.inputSelector.currentNode() and self.labelSelector.currentNode() and self.outputSelector.currentNode()
-        self.AddRight2ListButton.setStyleSheet("background-color: rgb(255,99,71)")
-        self.AddLeftListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        self.AddRight1ListButton.setStyleSheet("background-color: rgb(255,255,255)")
-        logic = CIP_InteractiveLobeSegmentationLogic()
-        self.logic.name = 'RH'
-        logic.createList('RH')
+        self.onFissureButton("RH")
+
+    def onFissureButton(self, fissure):
+        """ Start placing points of a fissure, or stop if the user was already doing it """
+        CTNode = self.CTSelector.currentNode()
+        start = self.logic.getFissureBeingPlaced(CTNode) != fissure
+        self.logic.stopPlacement()
+        if start:
+            self.logic.startPlacement(CTNode, fissure)
+        self.updatePoints()
 
     def onApplyButton(self):
-        red_logic = slicer.app.layoutManager().sliceWidget("Red").sliceLogic()
-        red_cn = red_logic.GetSliceCompositeNode()
-        volumeID = red_cn.GetBackgroundVolumeID()
-        CTNode = SlicerUtil.getNode(volumeID)
+        CTNode = self.CTSelector.currentNode()
         if self.labelSelector.currentNode() == None:
            warning = self.preProcessingWidget.warningMessageForLM()
            if warning == 16384:
@@ -400,15 +428,12 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
                self.applyButton.enabled = True
                return False
            
-        self.visualizationWidget.updateScene()
-        
+        self.logic.stopPlacement()
+
         self.applyButton.text = "Segmenting Lobes..."
         self.applyButton.repaint()
         slicer.app.processEvents()
 
-        logic = CIP_InteractiveLobeSegmentationLogic()
-        
-        self.visualizationWidget.pendingUpdate = True
         outputNode = self.outputSelector.currentNode()
         if not outputNode:
             outputNode = slicer.vtkMRMLLabelMapVolumeNode()
@@ -416,7 +441,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
             
         fissureVolume = None
         try:
-            fissureVolume = logic.run(self.labelSelector.currentNode(), outputNode)
+            fissureVolume = self.logic.run(CTNode, self.labelSelector.currentNode(), outputNode)
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -432,10 +457,6 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
         self.applyButton.repaint()
         slicer.app.processEvents()
         self.applyButton.enabled = True
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        self.visualizationWidget.pendingUpdate = False
 
         for color in ['Red', 'Yellow', 'Green']:
             slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(
@@ -461,64 +482,14 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
         SlicerUtil.changeLabelmapOpacity(0.5)
         self.labelSelector.setCurrentNode(label_node)
 
-    def updateList(self):
-        """Observe the mrml scene for changes that we wish to respond to."""
-
-        tag = slicer.mrmlScene.AddObserver(slicer.mrmlScene.EndCloseEvent, self.clearTable)
-        tag = slicer.mrmlScene.AddObserver(slicer.mrmlScene.NodeAddedEvent,
-                                           self.visualizationWidget.requestNodeAddedUpdate)
-        self.observerTags.append((slicer.mrmlScene, tag))
-
-    def clearTable(self, caller, event):
-        self.onFourUpButton()
-        self.visualizationWidget.tableWidget.clearContents()
-        self.visualizationWidget.tableWidget.setRowCount(0)
-        self.visualizationWidget.leftRow = 0
-        self.visualizationWidget.rightObliqueRow = 0
-        self.visualizationWidget.rightHorizontalRow = 0
-        self.visualizationWidget.updateScene()
-        self.visualizationWidget.fiducialsCollapsibleButton.hide()
-        self.visualizationWidget.removeFiducialObservers()
-
-class ILSpqWidget(object):
+class ILSVisualizationWidget(object):
     """
-    A "QWidget"-like widget class that manages provides some
-    helper functionality (signals, slots...)
+    A "QWidget"-like class that displays the points of the fissures of a CT
     """
 
-    def __init__(self):
-        self.connections = {}  # list of slots per signal
-
-    def connect(self, signal, slot):
-        """pseudo-connect - signal is arbitrary string and slot if callable"""
-        if signal not in self.connections:
-            self.connections[signal] = []
-        self.connections[signal].append(slot)
-
-    def disconnect(self, signal, slot):
-        """pseudo-disconnect - remove the connection if it exists"""
-        if signal in self.connections:
-            if slot in self.connections[signal]:
-                self.connections[signal].remove(slot)
-
-    def emit(self, signal, args):
-        """pseudo-emit - calls any slots connected to signal"""
-        if signal in self.connections:
-            for slot in self.connections[signal]:
-                slot(*args)
-
-
-class ILSVisualizationWidget(ILSpqWidget):
-    """
-    A "QWidget"-like class that manages some of the viewer options
-    used during lobe segmentation
-    """
-
-    def __init__(self, logic, applyButton, buttonsList):
-        super(ILSVisualizationWidget, self).__init__()
+    def __init__(self, logic):
         self.logic = logic
-        self.applyButton = applyButton
-        self.fiducialButtonsList = buttonsList
+        self.CTNode = None
 
         self.widget = qt.QWidget()
         self.layout = qt.QFormLayout(self.widget)
@@ -537,7 +508,6 @@ class ILSVisualizationWidget(ILSpqWidget):
         # Table Widget Definition
         self.tableWidget = qt.QTableWidget()
         self.tableWidget.sortingEnabled = False
-        self.tableWidget.hide()
         self.tableWidget.setColumnCount(3)
         self.tableWidget.setColumnWidth(0, 190)
         self.tableWidget.setColumnWidth(1, 190)
@@ -548,26 +518,16 @@ class ILSVisualizationWidget(ILSpqWidget):
         horizontalBar.hide()
         self.tableWidget.setHorizontalHeaderLabels(
             ["Left Oblique Fiducials", "Right Oblique Fiducials", "Right Horizontal Fiducials"])
-        behavior = qt.QAbstractItemView()
-        self.tableWidget.setSelectionBehavior(behavior.SelectItems)
-        self.tableWidget.setSelectionMode(behavior.SingleSelection)
-        self.tableWidget.setContextMenuPolicy(3)
+        self.tableWidget.setSelectionBehavior(qt.QAbstractItemView.SelectItems)
+        self.tableWidget.setSelectionMode(qt.QAbstractItemView.SingleSelection)
+        self.tableWidget.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self.tableWidget.setContextMenuPolicy(qt.Qt.CustomContextMenu)
         self.tableWidget.customContextMenuRequested.connect(self.onRightClick)
 
         self.groupBox.layout().addWidget(self.tableWidget)
 
         self.fiducialsFormLayout.addWidget(self.groupBox)
         self.boxHolder.layout().addWidget(self.fiducialsCollapsibleButton)
-
-        self.pendingUpdate = False
-        self.updatingFiducials = False
-        self.observerTags = []
-
-        self.leftRow = 0
-        self.rightObliqueRow = 0
-        self.rightHorizontalRow = 0
-
-        self.tableItems = []
 
         self.deletionGroupBox = qt.QFrame()
         self.deletionGroupBox.setLayout(qt.QHBoxLayout())
@@ -578,7 +538,6 @@ class ILSVisualizationWidget(ILSpqWidget):
         #
         self.deleteButton = qt.QPushButton("Delete Selected Fiducial")
         self.deleteButton.toolTip = "Select a fiducial from the table and push this button to delete the selected fiducial from the scene."
-        self.deleteButton.enabled = True
         selectedIcon = qt.QIcon(":/Icons/MarkupsDelete.png")
         self.deleteButton.setIcon(selectedIcon)
         self.deleteButton.setFixedSize(220, 30)
@@ -589,14 +548,35 @@ class ILSVisualizationWidget(ILSpqWidget):
         # Delete All Fiducials Button
         #
         self.deleteAllButton = qt.QPushButton("Delete All Fiducials")
-        self.deleteAllButton.toolTip = "Delete all fiducials in the scene."
-        self.deleteAllButton.enabled = True
+        self.deleteAllButton.toolTip = "Delete all the fissure fiducials of the current CT."
         allIcon = qt.QIcon(":/Icons/MarkupsDeleteAllRows.png")
         self.deleteAllButton.setIcon(allIcon)
         self.deleteAllButton.setFixedSize(220, 30)
         self.deletionGroupBox.layout().addWidget(self.deleteAllButton)
-        # self.fiducialsFormLayout.addRow(self.deleteAllButton)
-        self.deleteAllButton.connect('clicked(bool)', self.dialogBoxFunction)
+        self.deleteAllButton.connect('clicked(bool)', self.onDeleteAllButton)
+
+    def setCTNode(self, CTNode):
+        """ Display the points of a CT
+        :param CTNode: volume node or None
+        """
+        self.CTNode = CTNode
+        self.updateTable()
+
+    def updateTable(self):
+        """ Fill the table with the points that are in the scene: a column for each fissure """
+        self.tableWidget.clearContents()
+        pointLists = [self.logic.getPointList(self.CTNode, fissure) for fissure in self.logic.FISSURES]
+        numberOfPoints = [self.logic.getNumberOfPoints(node) for node in pointLists]
+        self.tableWidget.setRowCount(max(numberOfPoints))
+        for column, node in enumerate(pointLists):
+            for row, index in enumerate(self.logic.getPointIndexes(node)):
+                item = qt.QTableWidgetItem(node.GetNthControlPointLabel(index))
+                item.setToolTip(node.GetName())
+                self.tableWidget.setItem(row, column, item)
+        hasPoints = max(numberOfPoints) > 0
+        self.deleteButton.enabled = hasPoints
+        self.deleteAllButton.enabled = hasPoints
+        self.fiducialsCollapsibleButton.setVisible(hasPoints)
 
     def onDeleteOneFiducialButton(self):
         selectedItem = self.tableWidget.selectedItems()
@@ -605,279 +585,21 @@ class ILSVisualizationWidget(ILSpqWidget):
             return
 
         item = selectedItem[0]
-        column = item.column()
-        row = item.row()
-
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        if not listsInScene:
-            return
-
-        name = None
-        if column == 0:
-            name = 'LO'
-        elif column == 1:
-            name = 'RO'
-        else:
-            name = 'RH'
-
-        selectedList = None
-        for selectedList in list(listsInScene.values()):
-            if selectedList.GetName() == name:
-                selectedList.RemoveMarkup(row)
-                break
-
-        if row == self.tableWidget.rowCount - 1:
-            self.tableWidget.takeItem(row, column)
-        else:
-            count = self.tableWidget.rowCount - row
-            for i in range(1, count):
-                currentRow = row + i
-                moved = self.tableWidget.takeItem(currentRow, column)
-                self.tableWidget.setItem(currentRow - 1, column, moved)
-        if column == 0:
-            self.leftRow -= 1
-        elif column == 1:
-            self.rightObliqueRow -= 1
-        else:
-            self.rightHorizontalRow -= 1
-
-        if self.leftRow >= self.rightObliqueRow and self.leftRow >= self.rightHorizontalRow:
-            self.tableWidget.setRowCount(self.leftRow)
-        elif self.rightObliqueRow >= self.leftRow and self.rightObliqueRow >= self.rightHorizontalRow:
-            self.tableWidget.setRowCount(self.rightObliqueRow)
-        elif self.rightHorizontalRow >= self.leftRow and self.rightHorizontalRow >= self.rightObliqueRow:
-            self.tableWidget.setRowCount(self.rightHorizontalRow)
-        self.updateScene()
-        
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        name = ['LO', 'RO', 'RH']
-
-        if (listsInScene):
-            for fiducialList in list(listsInScene.values()):
-                if fiducialList.GetName() == name[0] and fiducialList.GetNumberOfFiducials() > 0:
-                    self.applyButton.enabled = True
-                elif fiducialList.GetName() == name[1] and fiducialList.GetNumberOfFiducials() > 0:
-                    self.applyButton.enabled = True
-                elif fiducialList.GetName() == name[2] and fiducialList.GetNumberOfFiducials() > 0:
-                    self.applyButton.enabled = True       
+        node = self.logic.getPointList(self.CTNode, self.logic.FISSURES[item.column()])
+        # The table is updated by the observers of the node
+        node.RemoveNthControlPoint(self.logic.getPointIndexes(node)[item.row()])
 
     def onRightClick(self):
         menu = qt.QMenu()
-        position = qt.QCursor.pos()
-        action = qt.QAction("Delete highlighted fiducial(s)", menu)
-        menu.addAction(action)
-        connectObject = qt.QObject()
-        connectObject.connect(action, 'triggered()', self.onDeleteOneFiducialButton)
-        action2 = qt.QAction("Cancel", menu)
-        menu.addAction(action2)
-        connectObject.connect(action2, 'triggered()', menu.hide)
-        menu.exec_(position)
-
-    def dialogBoxFunction(self):
-        self.deleteAllMsgBox = qt.QDialog(slicer.util.mainWindow())
-        # self.deleteAllMsgBox.setWindowTitle("Delete All Fiducials?")
-        self.deleteAllMsgBox.setFixedSize(200, 100)
-        self.deleteAllMsgBox.show()
-        self.deleteAllMsgBox.setLayout(qt.QVBoxLayout())
-
-        messageLabel = qt.QLabel("Delete All Fiducials?")
-        font = qt.QFont()
-        font.setPointSize(10)
-        messageLabel.setFont(font)
-        self.deleteAllMsgBox.layout().addWidget(messageLabel, 0, 4)
-
-        yesNoBox = qt.QFrame()
-        yesNoBox.setLayout(qt.QHBoxLayout())
-        self.deleteAllMsgBox.layout().addWidget(yesNoBox, 0, 4)
-
-        #
-        # OK button
-        #
-        okButton = qt.QPushButton()
-        okButton.setText("YES")
-        okButton.enabled = True
-        okIcon = qt.QIcon(":/Icons/AnnotationOkDone.png")
-        okButton.setIcon(okIcon)
-        yesNoBox.layout().addWidget(okButton)
-
-        #
-        # NO button
-        #
-        noButton = qt.QPushButton()
-        noButton.setText("NO")
-        noButton.enabled = True
-        noIcon = qt.QIcon(":/Icons/AnnotationCancel.png")
-        noButton.setIcon(noIcon)
-        yesNoBox.layout().addWidget(noButton)
-
-        # Connections
-        okButton.connect("clicked()", self.onDeleteAllButton)
-        noButton.connect("clicked()", self.deleteAllMsgBox.hide)
+        action = menu.addAction("Delete highlighted fiducial(s)")
+        action.connect('triggered()', self.onDeleteOneFiducialButton)
+        menu.addAction("Cancel")
+        menu.exec_(qt.QCursor.pos())
 
     def onDeleteAllButton(self):
-        mrmlScene = slicer.mrmlScene
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        if (listsInScene):
-            for oldList in list(listsInScene.values()):
-                oldList.RemoveAllMarkups()
-                mrmlScene.RemoveNode(oldList)
-
-        rowCount = self.tableWidget.rowCount
-        for i in range(rowCount, -1, -1):
-            self.tableWidget.removeRow(i)
-        self.leftRow = 0
-        self.rightObliqueRow = 0
-        self.rightHorizontalRow = 0
-        self.updateScene()
-        self.deleteAllMsgBox.hide()
-
-    def updateScene(self):
-        applicationLogic = slicer.app.applicationLogic()
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.Reset(None)
-        self.applyButton.enabled = False
-        for i in self.fiducialButtonsList:
-            i.setStyleSheet("background-color: rgb(255,255,255)")
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        if (listsInScene):
-            mrmlScene = slicer.mrmlScene
-            for oldList in list(listsInScene.values()):
-                if oldList.GetName() == 'LO':
-                    if self.leftRow == 0:
-                        mrmlScene.RemoveNode(oldList)
-                if oldList.GetName() == 'RO':
-                    if self.rightObliqueRow == 0:
-                        mrmlScene.RemoveNode(oldList)
-                if oldList.GetName() == 'RH':
-                    if self.rightHorizontalRow == 0:
-                        mrmlScene.RemoveNode(oldList)
-        if self.tableWidget.rowCount == 0:
-            self.deleteButton.enabled = False
-            self.deleteAllButton.enabled = False
-
-    def updateFiducialArray(self):
-        """Rebuild the list of buttons based on current landmarks"""
-        fiducialsLogic = slicer.modules.markups.logic()
-        originalActiveListID = fiducialsLogic.GetActiveListID()
-        originalActiveList = SlicerUtil.getNode(originalActiveListID)
-
-        if originalActiveList:
-            if originalActiveList.GetNumberOfFiducials() > 0:
-                self.updateTable()
-                self.applyButton.enabled = True
-        self.addFiducialObservers()
-
-    def addFiducialObservers(self):
-        """Add observers to all fiducialLists in scene
-        so we will know when new markups are added
-        """
-        self.removeFiducialObservers()
-        for fiducialList in list(slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*').values()):
-            tag = fiducialList.AddObserver(fiducialList.PointPositionDefinedEvent, self.requestNodeAddedUpdate)
-            self.observerTags.append((fiducialList, tag))
-
-    def removeFiducialObservers(self):
-        """Remove any existing observers"""
-        for obj, tag in self.observerTags:
-            obj.RemoveObserver(tag)
-        self.observerTags = []
-
-    def updateTable(self):
-        self.fiducialsCollapsibleButton.show()
-        fiducialsLogic = slicer.modules.markups.logic()
-        originalActiveListID = fiducialsLogic.GetActiveListID()
-        originalActiveList = SlicerUtil.getNode(originalActiveListID)
-        self.tableWidget.show()
-        self.deleteButton.enabled = True
-        self.deleteAllButton.enabled = True
-
-        if originalActiveList.GetName() == 'LO':
-
-            if self.tableWidget.rowCount == 0:
-                self.tableWidget.setRowCount(1)
-            elif self.leftRow >= self.rightObliqueRow and self.leftRow >= self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.leftRow + 1)
-            elif self.rightObliqueRow > self.leftRow and self.rightObliqueRow > self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.rightObliqueRow)
-            elif self.rightHorizontalRow > self.leftRow and self.rightHorizontalRow > self.rightObliqueRow:
-                self.tableWidget.setRowCount(self.rightHorizontalRow)
-
-            lastElement = originalActiveList.GetNumberOfFiducials() - 1
-            item = qt.QTableWidgetItem(originalActiveList.GetNthFiducialLabel(lastElement))
-            item.setToolTip(originalActiveList.GetName())
-            self.tableItems.append(item)
-            self.tableWidget.setItem(self.leftRow, 0, item)
-            self.leftRow += 1
-
-        elif originalActiveList.GetName() == 'RO':
-
-            if self.tableWidget.rowCount == 0:
-                self.tableWidget.setRowCount(1)
-            elif self.leftRow > self.rightObliqueRow and self.leftRow > self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.leftRow)
-            elif self.rightObliqueRow >= self.leftRow and self.rightObliqueRow >= self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.rightObliqueRow + 1)
-            elif self.rightHorizontalRow > self.leftRow and self.rightHorizontalRow > self.rightObliqueRow:
-                self.tableWidget.setRowCount(self.rightHorizontalRow)
-
-            lastElement = originalActiveList.GetNumberOfFiducials() - 1
-            item = qt.QTableWidgetItem(originalActiveList.GetNthFiducialLabel(lastElement))
-            item.setToolTip(originalActiveList.GetName())
-            self.tableItems.append(item)
-            self.tableWidget.setItem(self.rightObliqueRow, 1, item)
-            self.rightObliqueRow += 1
-
-        elif originalActiveList.GetName() == 'RH':
-
-            if self.tableWidget.rowCount == 0:
-                self.tableWidget.setRowCount(1)
-            elif self.leftRow > self.rightObliqueRow and self.leftRow > self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.leftRow)
-            elif self.rightObliqueRow > self.leftRow and self.rightObliqueRow > self.rightHorizontalRow:
-                self.tableWidget.setRowCount(self.rightObliqueRow)
-            elif self.rightHorizontalRow >= self.leftRow and self.rightHorizontalRow >= self.rightObliqueRow:
-                self.tableWidget.setRowCount(self.rightHorizontalRow + 1)
-
-            lastElement = originalActiveList.GetNumberOfFiducials() - 1
-            item = qt.QTableWidgetItem(originalActiveList.GetNthFiducialLabel(lastElement))
-            item.setToolTip(originalActiveList.GetName())
-            self.tableItems.append(item)
-            self.tableWidget.setItem(self.rightHorizontalRow, 2, item)
-            self.rightHorizontalRow += 1
-
-    def requestNodeAddedUpdate(self, caller, event):
-        """Start a SingleShot timer that will check the fiducials
-        in the scene and add them to the list"""
-        if not self.pendingUpdate:
-            qt.QTimer.singleShot(0, self.wrappedNodeAddedUpdate)
-            self.pendingUpdate = True
-
-    def wrappedNodeAddedUpdate(self):
-        try:
-            self.nodeAddedUpdate()
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Node Added", 'Exception!\n\n' + str(e) + "\n\nSee Python Console for Stack Trace")
-
-    def nodeAddedUpdate(self):
-        """Perform the update of any new fiducials.
-        First collect from any fiducial lists not associated with one of our
-        lists (like when the process first gets started) and then check for
-        new fiducials added to one of our lists.
-        End result should be one fiducial per list with identical names and
-        correctly assigned associated node ids.
-        Most recently created new fiducial is picked as active landmark.
-        """
-        if self.updatingFiducials:
-            return
-
-        self.updatingFiducials = True
-        self.logic.ModifyList()
-        self.updateFiducialArray()
-        self.pendingUpdate = False
-        self.updatingFiducials = False
+        if slicer.util.confirmYesNoDisplay("Delete all the fissure fiducials of the CT {}?".format(self.CTNode.GetName()),
+                                           windowTitle="Interactive Lobe Segmentation"):
+            self.logic.removePointLists(self.CTNode)
 
 
 #
@@ -890,104 +612,134 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
     should be such that other python code can import
     this class and make use of the functionality without
     requiring an instance of the Widget
+
+    The points of each fissure are in a Markups point list that belongs to a CT. The lists are identified by their attributes, that
+    are saved with the scene. The names ("LO", "RO" and "RH") are repeated in all the CTs, and they are only used to display them.
     """
+    # Left oblique, right oblique and right horizontal
+    FISSURES = ("LO", "RO", "RH")
+    FISSURE_NAMES = {"LO": "left oblique fissure", "RO": "right oblique fissure", "RH": "right horizontal fissure"}
+    FISSURE_ATTRIBUTE = "CIP.Fissure"
+    CT_REFERENCE_ROLE = "CIP.Fissure.CT"
+    POINT_LIST_CLASS = "vtkMRMLMarkupsFiducialNode"
 
-    def __init__(self):
-        self.name = "Fiducial"
-
-    def hasImageData(self, volumeNode):
-        """This is a dummy logic method that
-        returns true if the passed in volume
-        node has valid image data
+    ########## Points
+    def getPointLists(self, CTNode=None):
+        """ Get the point lists that were created by this module
+        :param CTNode: volume node. If it is None, get the lists of all the volumes
+        :return: list of nodes
         """
-        if not volumeNode:
-            print('no volume node')
-            return False
-        if volumeNode.GetImageData() == None:
-            print('no image data')
-            return False
-        return True
+        return [node for node in slicer.util.getNodesByClass(self.POINT_LIST_CLASS) if node.GetAttribute(self.FISSURE_ATTRIBUTE)
+                and (CTNode is None or node.GetNodeReferenceID(self.CT_REFERENCE_ROLE) == CTNode.GetID())]
 
-    def delayDisplay(self, message, msec=1000):
-        #
-        # logic version of delay display
-        #
-        print(message)
-        self.info = qt.QDialog()
-        self.infoLayout = qt.QVBoxLayout()
-        self.info.setLayout(self.infoLayout)
-        self.label = qt.QLabel(message, self.info)
-        self.infoLayout.addWidget(self.label)
-        qt.QTimer.singleShot(msec, self.info.close)
-        self.info.exec_()
-
-    def createList(self, name):
-        """Add an instance of a fiducial to the scene for a given
-        volume node.  Creates a new list if needed.
-        If list already has a fiducial with the given name, then
-        set the position to the passed value.
+    def getPointList(self, CTNode, fissure):
+        """ Get the point list of a fissure of a CT
+        :param CTNode: volume node or None
+        :param fissure: one of FISSURES
+        :return: node, or None if it does not exist
         """
+        if CTNode is None:
+            return None
+        for node in self.getPointLists(CTNode):
+            if node.GetAttribute(self.FISSURE_ATTRIBUTE) == fissure:
+                return node
+        return None
+
+    def getPointIndexes(self, node):
+        """ Indexes of the points of a list that were already placed. While the user is placing points, there is also a temporary
+        one that follows the mouse """
+        if node is None:
+            return []
+        return [i for i in range(node.GetNumberOfControlPoints())
+                if node.GetNthControlPointPositionStatus(i) == node.PositionDefined]
+
+    def getNumberOfPoints(self, node):
+        return len(self.getPointIndexes(node))
+
+    def linkPointList(self, node, CTNode, fissure):
+        node.SetAttribute(self.FISSURE_ATTRIBUTE, fissure)
+        node.SetNodeReferenceID(self.CT_REFERENCE_ROLE, CTNode.GetID())
+
+    def createList(self, CTNode, fissure):
+        """ Get the point list of a fissure. If it does not exist, create an empty one
+        :param CTNode: volume node
+        :param fissure: one of FISSURES
+        :return: node
+        """
+        node = self.getPointList(CTNode, fissure)
+        if node is None:
+            # The labels of the points are "LO-1", "LO-2"...
+            node = slicer.mrmlScene.AddNewNodeByClass(self.POINT_LIST_CLASS, fissure)
+            node.SetControlPointLabelFormat("%N-%d")
+            node.CreateDefaultDisplayNodes()
+            self.linkPointList(node, CTNode, fissure)
+        return node
+
+    def adoptOldPointLists(self, CTNode):
+        """ The previous versions of this module identified the lists only by their name. When a scene of those versions is loaded,
+        link the lists to the CT. Nothing is done if there are several volumes, because the CT of the points is unknown
+        """
+        volumes = [node for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+                   if not node.IsA("vtkMRMLLabelMapVolumeNode") and not node.GetHideFromEditors()]
+        if volumes != [CTNode]:
+            return
+        for node in slicer.util.getNodesByClass(self.POINT_LIST_CLASS):
+            name = node.GetName()
+            if name in self.FISSURES and not node.GetAttribute(self.FISSURE_ATTRIBUTE) and node.GetNumberOfControlPoints() > 0 \
+                    and node.GetNthControlPointLabel(0) == name + "-1" and self.getPointList(CTNode, name) is None:
+                self.linkPointList(node, CTNode, name)
+
+    def showOnlyPointLists(self, CTNode):
+        """ Hide the points of the rest of CTs """
+        for node in self.getPointLists():
+            node.SetDisplayVisibility(CTNode is not None and node.GetNodeReferenceID(self.CT_REFERENCE_ROLE) == CTNode.GetID())
+
+    def removePointLists(self, CTNode):
+        """ Remove all the points of a CT. The rest of the markups of the scene are not modified """
+        self.stopPlacement()
+        for node in self.getPointLists(CTNode):
+            slicer.mrmlScene.RemoveNode(node)
+
+    def startPlacement(self, CTNode, fissure):
+        """ The user will place points of a fissure with the mouse until stopPlacement is called or the mouse mode is changed """
+        node = self.createList(CTNode, fissure)
         applicationLogic = slicer.app.applicationLogic()
         selectionNode = applicationLogic.GetSelectionNode()
-        selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLMarkupsFiducialNode")
+        selectionNode.SetReferenceActivePlaceNodeClassName(self.POINT_LIST_CLASS)
+        selectionNode.SetReferenceActivePlaceNodeID(node.GetID())
+        applicationLogic.GetInteractionNode().SwitchToPersistentPlaceMode()
+        return node
+
+    def getFissureBeingPlaced(self, CTNode):
+        """ Fissure of this CT where the user is placing points, or None """
+        applicationLogic = slicer.app.applicationLogic()
         interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.SwitchToPersistentPlaceMode()
+        if CTNode is not None and interactionNode.GetCurrentInteractionMode() == interactionNode.Place:
+            for node in self.getPointLists(CTNode):
+                if node.GetID() == applicationLogic.GetSelectionNode().GetActivePlaceNodeID():
+                    return node.GetAttribute(self.FISSURE_ATTRIBUTE)
+        return None
 
-        fiducialsLogic = slicer.modules.markups.logic()
+    def stopPlacement(self):
+        """ Go back to the regular mode of the mouse if the user was placing points of this module, and remove the empty lists """
+        applicationLogic = slicer.app.applicationLogic()
+        activePlaceNodeID = applicationLogic.GetSelectionNode().GetActivePlaceNodeID()
+        interactionNode = applicationLogic.GetInteractionNode()
+        for node in self.getPointLists():
+            if node.GetID() == activePlaceNodeID and interactionNode.GetCurrentInteractionMode() == interactionNode.Place:
+                interactionNode.SwitchToViewTransformMode()
+            if self.getNumberOfPoints(node) == 0:
+                slicer.mrmlScene.RemoveNode(node)
 
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        createNewList = True
-        if (listsInScene):
-            for oldList in list(listsInScene.values()):
-                if oldList.GetName() == name:
-                    fiducialsLogic.SetActiveListID(oldList)
-                    createNewList = False
-                    break
-            if (createNewList):
-                fiducialListNodeID = fiducialsLogic.AddNewFiducialNode("Fiducial", slicer.mrmlScene)
-                fiducialList = SlicerUtil.getNode(fiducialListNodeID)
-                fiducialsLogic.SetActiveListID(fiducialList)
-        else:
-            fiducialListNodeID = fiducialsLogic.AddNewFiducialNode("Fiducial", slicer.mrmlScene)
-            fiducialList = SlicerUtil.getNode(fiducialListNodeID)
-            fiducialsLogic.SetActiveListID(fiducialList)
-
-    def ModifyList(self):
-        """Look at each fiducial list in scene and find any fiducials associated
-        with one of our volumes but not in in one of our lists.
-        Add the fiducial as a landmark and delete it from the other list.
-        Return the name of the last added landmark if it exists.
-        """
-        fiducialsLogic = slicer.modules.markups.logic()
-        originalActiveListID = fiducialsLogic.GetActiveListID()  # TODO: naming convention?
-        if (SlicerUtil.getNode(originalActiveListID)):
-            fiducialList = SlicerUtil.getNode(originalActiveListID)
-            fiducialList.SetName(self.name)
-            name = self.name
-            fiducialList.SetNthFiducialLabel(0, name + "-1")
-        else:
-            return
-
-    def run(self, labelVolume, outputVolume):
+    ########## Segmentation
+    def run(self, CTNode, labelVolume, outputVolume):
         """
         Run the actual algorithm
         """
-        listsInScene = slicer.util.getNodes('vtkMRMLMarkupsFiducialNode*')
-        leftObliqueFiducials = None
-        rightObliqueFiducials = None
-        rightHorizontalFiducials = None
+        leftObliqueFiducials, rightObliqueFiducials, rightHorizontalFiducials = [
+            node if self.getNumberOfPoints(node) > 0 else None
+            for node in (self.getPointList(CTNode, fissure) for fissure in self.FISSURES)]
 
-        name = ['LO', 'RO', 'RH']
-
-        if (listsInScene):
-            for fiducialList in list(listsInScene.values()):
-                if fiducialList.GetName() == name[0]:
-                    leftObliqueFiducials = fiducialList
-                elif fiducialList.GetName() == name[1]:
-                    rightObliqueFiducials = fiducialList
-                elif fiducialList.GetName() == name[2]:
-                    rightHorizontalFiducials = fiducialList
-                    
         parameters = {
             "inLabelMapFileName": labelVolume.GetID(),
             "outLabelMapFileName": outputVolume.GetID(),
