@@ -508,9 +508,9 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
                 self.rvTextBox.setText(str(rv))
             if lv is not None:
                 self.lvTextBox.setText(str(lv))
-            if lv is not None and rv is not None and rv != 0:
+            if rv is not None and lv is not None and lv != 0:
                 try:
-                    ratio = lv / rv
+                    ratio = rv / lv
                     self.ratioTextBox.setText(str(ratio))
                     if ratio > 1.0:
                         # Switch colors ("alarm")
