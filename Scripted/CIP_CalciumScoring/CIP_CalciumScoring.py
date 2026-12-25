@@ -6,6 +6,7 @@ import sitkUtils
 
 
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 from CIP.ui import CaseReportsWidget, CaseReportsStorageError
 from CIP.logic.SlicerUtil import SlicerUtil
@@ -34,9 +35,14 @@ class CIP_CalciumScoring(ScriptedLoadableModule):
 # qCIP_CalciumScoringWidget
 #
 
-class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
+class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
+    # Reference from a ROI to its volume. It is saved with the scene
+    ROI_VOLUME_REFERENCE_ROLE = "CIP.CalciumScoring.Volume"
+    ROI_ATTRIBUTE = "CIP.CalciumScoring.ROI"
+
     def __init__(self, parent=None):
         ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
         settings = qt.QSettings()
         self.developerMode = SlicerUtil.IsDevelopment
         if not parent:
@@ -57,6 +63,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.marchingCubes = vtk.vtkDiscreteMarchingCubes()
         self.transformPolyData = vtk.vtkTransformPolyDataFilter()
 
+        self.volumeNode = None
+        self.roiNode = None         # ROI of the current volume
+        self.labelsNode = None      # Labelmap with the lesions
         self.selectedLabelList = []
         self.labelScores = []
         self.modelNodes = []
@@ -202,27 +211,48 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         # ROI
         #
         self.ROIWidget = slicer.qMRMLMarkupsROIWidget()
-        self.roiNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Calcium ROI")
-        self.ROIWidget.setMRMLMarkupsNode(self.roiNode)
+        self.ROIWidget.setMRMLScene(slicer.mrmlScene)
         roiFormLayout.addRow("", self.ROIWidget)
 
         # Add vertical spacer
         self.layout.addStretch(1)
 
-        # Add temp nodes
-        self.croppedNode=slicer.vtkMRMLScalarVolumeNode()
-        self.croppedNode.SetHideFromEditors(1)
-        slicer.mrmlScene.AddNode(self.croppedNode)
-        self.labelsNode=slicer.vtkMRMLLabelMapVolumeNode()
-        slicer.mrmlScene.AddNode(self.labelsNode)
-        
-        if self.inputSelector.currentNode():
-            self.onVolumeChanged(self.inputSelector.currentNode())
-            #self.createModels()
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneChanged)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneChanged)
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.NodeRemovedEvent, self.removeUnusedROIs)
+
+        self.onVolumeChanged(self.inputSelector.currentNode())
+
+    def enter(self):
+        self.updateROI()
+        self.updateStatus()
+
+    def exit(self):
+        if self.roiNode is not None:
+            self.roiNode.SetDisplayVisibility(False)
 
     def cleanup(self):
-        self.reportsWidget.cleanup()
-        self.reportsWidget = None
+        self.inputSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onVolumeChanged)
+        self.removeObservers()
+        self.clearResults()
+        self.ROIWidget.setMRMLMarkupsNode(None)
+        if self.roiNode is not None:
+            # The ROI is not removed. It will be used again if the module is reloaded
+            self.roiNode.SetDisplayVisibility(False)
+            self.roiNode = None
+        if self.reportsWidget is not None:
+            self.reportsWidget.cleanup()
+            self.reportsWidget = None
+
+    def onSceneStartClose(self, caller, event):
+        """ All the nodes are going to be removed """
+        self.clearResults()
+        self.setROINode(None)
+
+    def onSceneChanged(self, caller, event):
+        """ A scene was closed or loaded """
+        self.onVolumeChanged(self.inputSelector.currentNode())
 
     def addLabel(self, row, rgb, values):
         # These changes are not made by the user
@@ -272,6 +302,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         for n in range(0, len(self.selectedLabelList)):
             model = self.modelNodes[n]
             dnode = model.GetDisplayNode()
+            if dnode is None:
+                # The user removed the model
+                continue
             rgb = [1,0,0]
             if self.selectedLabelList[n] == 1:
                 rgb = self.selectedRGB
@@ -283,17 +316,78 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
 
     def onVolumeChanged(self, value):
-        # The lesions that are displayed belong to the previous volume
-        self.clearResults()
-        self.volumeNode = self.inputSelector.currentNode()
-        if self.volumeNode != None: 
+        if value is None or value != self.volumeNode:
+            # The lesions that are displayed belong to the previous volume
+            self.clearResults()
+        self.removeObservers(self.onVolumeModified)
+        self.volumeNode = value
+        if self.volumeNode is not None:
+            self.addObserver(self.volumeNode, self.volumeNode.ImageDataModifiedEvent, self.onVolumeModified)
+            self.addObserver(self.volumeNode, vtk.vtkCommand.ModifiedEvent, self.onVolumeModified)
+            self.addObserver(self.volumeNode, self.volumeNode.TransformModifiedEvent, self.onVolumeModified)
+        self.updateROI()
+        self.updateStatus()
+
+    def onVolumeModified(self, caller, event):
+        if self.roiNode is None:
+            # The volume was empty when it was selected
+            self.updateROI()
+        self.updateStatus()
+
+    def hasVoxels(self):
+        return self.volumeNode is not None and self.volumeNode.GetImageData() is not None \
+            and min(self.volumeNode.GetImageData().GetDimensions()) > 0
+
+    def updateROI(self):
+        """ Display the ROI of the current volume. The first time, create it in the center of the volume """
+        if slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
+            # It will be done at the end (see onSceneChanged)
+            return
+        currentROI = None
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsROINode"):
+            if not node.GetAttribute(self.ROI_ATTRIBUTE):
+                continue
+            if self.volumeNode is not None and node.GetNodeReferenceID(self.ROI_VOLUME_REFERENCE_ROLE) == self.volumeNode.GetID():
+                currentROI = node
+
+        if currentROI is None and self.hasVoxels():
             xyz = [0,0,0]
             c=[0,0,0]
             slicer.vtkMRMLSliceLogic.GetVolumeRASBox(self.volumeNode,xyz,c)
             xyz[:]=[x*0.2 for x in xyz]
-            self.roiNode.SetXYZ(c)
-            self.roiNode.SetRadiusXYZ(xyz)
-        #self.createModels()
+            currentROI = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Calcium ROI")
+            currentROI.SetAttribute(self.ROI_ATTRIBUTE, "1")
+            currentROI.SetNodeReferenceID(self.ROI_VOLUME_REFERENCE_ROLE, self.volumeNode.GetID())
+            currentROI.SetXYZ(c)
+            currentROI.SetRadiusXYZ(xyz)
+            # Do not cover the lesions
+            currentROI.CreateDefaultDisplayNodes()
+            currentROI.GetDisplayNode().SetFillVisibility(False)
+        self.setROINode(currentROI)
+
+    def removeUnusedROIs(self, caller=None, event=None):
+        """ Remove the ROIs of the volumes that were removed from the scene """
+        if slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
+            return
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsROINode"):
+            if node.GetAttribute(self.ROI_ATTRIBUTE) and node.GetNodeReference(self.ROI_VOLUME_REFERENCE_ROLE) is None:
+                if node is self.roiNode:
+                    self.setROINode(None)
+                slicer.mrmlScene.RemoveNode(node)
+
+    def setROINode(self, roiNode):
+        """ Show a ROI and hide the previous one
+        :param roiNode: vtkMRMLMarkupsROINode or None
+        """
+        self.removeObservers(self.updateStatus)
+        if self.roiNode is not None and self.roiNode != roiNode:
+            self.roiNode.SetDisplayVisibility(False)
+        self.roiNode = roiNode
+        self.ROIWidget.setMRMLMarkupsNode(roiNode)
+        if roiNode is not None:
+            roiNode.SetDisplayVisibility(True)
+            for event in (vtk.vtkCommand.ModifiedEvent, roiNode.PointModifiedEvent, roiNode.TransformModifiedEvent):
+                self.addObserver(roiNode, event, self.updateStatus)
 
     def onMinSizeChanged(self, value):
         self.MinimumLesionSize = value
@@ -341,6 +435,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         """ Remove the lesions and the scores that are displayed """
         self.resultsState = None
         self.deleteModels()
+        if self.labelsNode is not None:
+            slicer.mrmlScene.RemoveNode(self.labelsNode)
+            self.labelsNode = None
         self.selectLabels.setRowCount(0)
         self.selectedLabelList = []
         for sr in self.summary_reports:
@@ -363,9 +460,14 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
     def deleteModels(self):
         for m in self.modelNodes:
+            if m.GetScene() is None:
+                # The user removed it
+                continue
             m.SetAndObservePolyData(None)
-            slicer.mrmlScene.RemoveNode(m.GetDisplayNode())
+            dnode = m.GetDisplayNode()
             slicer.mrmlScene.RemoveNode(m)
+            if dnode is not None:
+                slicer.mrmlScene.RemoveNode(dnode)
         self.modelNodes = []
 
     def onSaveReport(self):
@@ -414,8 +516,14 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             if self.getROIExtent() is None:
                 slicer.util.warningDisplay("The ROI does not contain any voxel of the volume.", windowTitle="Calcium Scoring")
                 return
-            slicer.vtkSlicerCropVolumeLogic().CropVoxelBased(self.roiNode, self.volumeNode, self.croppedNode)
-            croppedImage    = sitkUtils.PullVolumeFromSlicer(self.croppedNode)
+            croppedNode = slicer.vtkMRMLScalarVolumeNode()
+            croppedNode.SetHideFromEditors(1)
+            slicer.mrmlScene.AddNode(croppedNode)
+            try:
+                slicer.vtkSlicerCropVolumeLogic().CropVoxelBased(self.roiNode, self.volumeNode, croppedNode)
+                croppedImage    = sitkUtils.PullVolumeFromSlicer(croppedNode)
+            finally:
+                slicer.mrmlScene.RemoveNode(croppedNode)
             thresholdImage  = sitk.BinaryThreshold(croppedImage,self.ThresholdMin, self.ThresholdMax, 1, 0)
             connectedCompImage  =sitk.ConnectedComponent(thresholdImage, True)
             relabelImage  =sitk.RelabelComponent(connectedCompImage)
@@ -423,7 +531,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             labelStatFilter.Execute(croppedImage, relabelImage)
             if relabelImage.GetPixelID() != sitk.sitkInt16:
                 relabelImage = sitk.Cast( relabelImage, sitk.sitkInt16 )
+            self.labelsNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "Calcium lesions")
             sitkUtils.PushVolumeToSlicer(relabelImage, targetNode=self.labelsNode)
+            self.labelsNode.SetAndObserveTransformNodeID(self.volumeNode.GetTransformNodeID())
 
             count = 0
             self.numberOfLargeLesions = 0
@@ -472,8 +582,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 poly = vtk.vtkPolyData()
                 poly.DeepCopy(self.transformPolyData.GetOutput())
                     
-                modelNode = slicer.vtkMRMLModelNode()
-                slicer.mrmlScene.AddNode(modelNode)
+                modelNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Calcium lesion {}".format(count + 1))
+                modelNode.SetAndObserveTransformNodeID(self.volumeNode.GetTransformNodeID())
                 dnode = slicer.vtkMRMLModelDisplayNode()
                 slicer.mrmlScene.AddNode(dnode)
                 modelNode.AddAndObserveDisplayNodeID(dnode.GetID())
