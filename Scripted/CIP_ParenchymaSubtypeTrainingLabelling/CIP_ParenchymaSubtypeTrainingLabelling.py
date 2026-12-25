@@ -1,17 +1,22 @@
-'''Body Composition is a Slicer module that allows to segment different parts of the lungs in a manual or semi-automatic basis
-with the help of a customized Slicer Editor.
-It also performs a set of operations to analyze the different structures of
-the volume based on its label map, like Area, Mean, Std.Dev., etc.
+'''Module to label the parenchyma of a CT: the user paints regions of the image, and each voxel gets the type, subtype and region that are
+selected in the panel. It uses the same types as CIP_ParenchymaSubtypeTraining, but the result is a labelmap.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
+import os, sys
+
+import numpy as np
 import qt, vtk, ctk, slicer
 from slicer.ScriptedLoadableModule import *
-import os
+from slicer.util import VTKObservationMixin
 
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.logic import Util
-import CIP.ui as CIPUI
+from CIP.ui import LabelmapSegmentEditor
 
+# The parameters are in the same folder in the installed extension, but in another one when the module is loaded from the source code
+_trainingPath_ = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "CIP_ParenchymaSubtypeTraining")
+if os.path.isdir(_trainingPath_) and _trainingPath_ not in sys.path:
+    sys.path.insert(0, _trainingPath_)
 from CIP_ParenchymaSubtypeTrainingLogic.SubtypingParameters import SubtypingParameters
 
 
@@ -25,7 +30,8 @@ class CIP_ParenchymaSubtypeTrainingLabelling(ScriptedLoadableModule):
         self.parent.categories = SlicerUtil.CIP_ModulesCategory
         self.parent.dependencies = [SlicerUtil.CIP_ModuleName]
         self.parent.contributors = ["Jorge Onieva (jonieva@bwh.harvard.edu)", "Applied Chest Imaging Laboratory", "Brigham and Women's Hospital"]
-        self.parent.helpText = "Segment and label different structures in the body"
+        self.parent.helpText = """Label the parenchyma of a CT with the help of the Segment Editor.<br>
+        Select a type, a subtype and a region, and paint them in the image. Each voxel of the labelmap that is saved is type * 256 + region"""
         self.parent.acknowledgementText = SlicerUtil.ACIL_AcknowledgementText
 
 ######################################
@@ -36,29 +42,13 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def __init__(self, parent):
         ScriptedLoadableModuleWidget.__init__(self, parent)
 
-        # from functools import partial
-        # def __onNodeAddedObserver__(self, caller, eventId, callData):
-        #     """Node added to the Slicer scene"""
-        #     # if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' \
-        #     #         and slicer.util.mainWindow().moduleSelector().selectedModule == self.moduleName:
-        #     #     self.__onNewVolumeLoaded__(callData)
-        #     #if callData.GetClassName() == 'vtkMRMLLabelMapVolumeNode':
-        #     self._onNewLabelmapLoaded_(callData)
-        #
-        #
-        # self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
-        # self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
-
-        self.firstLoad = True
-        self.activeEditorTools = None
-        self.pendingChangesIdsList = []
-
-    @property
-    def labelmapNodeNameExtension(self):
-        return "parenchymaTrainingLabelMap"
-
-
-
+        self.logic = None
+        self.editor = None
+        self.observers = []
+        self.isEntered = False          # The module is the one that is displayed
+        self.currentVolumeLoaded = None
+        self.isLoadingLabels = False    # The editor selects a segment when it loads a segmentation, but the user did not
+        self.savedFiles = {}            # Files that were saved or loaded in this scene, with the id of their volume
 
     ################
     # Main methods
@@ -97,7 +87,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         self.volumeSelector.setStyleSheet("margin: 15px 0")
         # self.volumeSelector.selectNodeUponCreation = False
         self.mainLayout.addWidget(self.volumeSelector, 0, 1, 1, 2)
-        self.volumeSelector.connect('currentNodeChanged(vtkMRMLNode*)', self._onMainVolumeChanged_)
+        self.volumeSelector.connect('currentNodeChanged(vtkMRMLNode*)', self._onCurrentNodeChanged_)
 
 
         ### Radio buttons frame
@@ -157,22 +147,6 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         self.regionsLayout.addStretch()
         self.regionsRadioButtonGroup.buttons()[0].setChecked(True)
 
-        # Artifact radio buttons (Add them to the same layout as the type)
-        # self.separatorLabel = qt.QLabel("------------")
-        # labelsStyle = "margin: 5px 0 5px 0;"
-        # self.separatorLabel.setStyleSheet(labelsStyle)
-        # self.typesLayout.addWidget(self.separatorLabel)
-        # self.artifactsLabel = qt.QLabel("Select artifact")
-        # labelsStyle = "font-weight: bold; margin: 15px 0 10px 0;"
-        # self.artifactsLabel.setStyleSheet(labelsStyle)
-        # self.typesLayout.addWidget(self.artifactsLabel)
-        # self.artifactsRadioButtonGroup = qt.QButtonGroup()
-        # for artifactId in self.logic.params.artifacts.iterkeys():
-        #     rbitem = qt.QRadioButton(self.logic.params.getArtifactLabel(artifactId))
-        #     self.artifactsRadioButtonGroup.addButton(rbitem, artifactId)
-        #     self.typesLayout.addWidget(rbitem)
-        # self.artifactsRadioButtonGroup.buttons()[0].setChecked(True)
-        #
         self.typesLayout.setAlignment(SlicerUtil.ALIGNMENT_VERTICAL_TOP)
         self.typesLayout.addStretch()
 
@@ -181,9 +155,18 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         self.subtypesRadioButtonGroup.connect("buttonClicked (QAbstractButton*)",
                                               self.__onSecondaryRadioButtonClicked__)
         self.regionsRadioButtonGroup.connect("buttonClicked (QAbstractButton*)", self.__onSecondaryRadioButtonClicked__)
-        # self.artifactsRadioButtonGroup.connect("buttonClicked (QAbstractButton*)", self.__onTypesRadioButtonClicked__)
 
         self.mainLayout.addWidget(self.radioButtonsFrame, 2, 0, 1, 3, SlicerUtil.ALIGNMENT_VERTICAL_TOP)
+
+        # Load results button
+        self.loadResultsButton = ctk.ctkPushButton()
+        self.loadResultsButton.setText("Load results")
+        self.loadResultsButton.toolTip = "Load a labelmap that was saved before for the active volume, to continue working on it"
+        self.loadResultsButton.setIcon(qt.QIcon("{0}/open_file.png".format(SlicerUtil.CIP_ICON_DIR)))
+        self.loadResultsButton.setIconSize(qt.QSize(20, 20))
+        self.loadResultsButton.setFixedWidth(135)
+        self.mainLayout.addWidget(self.loadResultsButton, 3, 0)
+        self.loadResultsButton.connect('clicked()', self._onLoadResultsButtonClicked_)
 
         # Save results button
         self.saveResultsButton = ctk.ctkPushButton()
@@ -196,26 +179,26 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         self.saveResultsButton.connect('clicked()', self._onSaveResultsButtonClicked_)
 
         # Save results directory button
-        defaultPath = os.path.join(SlicerUtil.getSettingsDataFolder(self.moduleName), "results")  # Assign a default path for the results
-        path = SlicerUtil.settingGetOrSetDefault(self.moduleName, "SaveResultsDirectory", defaultPath)
+        path, previousPath = SlicerUtil.getResultsDirectory(self.moduleName)
         self.saveResultsDirectoryButton = ctk.ctkDirectoryButton()
         self.saveResultsDirectoryButton.directory = path
         self.saveResultsDirectoryButton.setMaximumWidth(440)
         self.mainLayout.addWidget(self.saveResultsDirectoryButton, 4, 1, 1, 2)
         self.saveResultsDirectoryButton.connect("directoryChanged (QString)", self._onSaveResultsDirectoryChanged_)
 
-        self._createSegmentEditorWidget_()
+        if previousPath:
+            slicer.util.infoDisplay("The results will be saved in {}.\nThe files saved before are still in {}".format(path, previousPath))
 
-        # MIP viewer (by default it will be hidden)
-        self.mipCollapsibleButton = ctk.ctkCollapsibleButton()
-        self.mipCollapsibleButton.text = "MIP viewer"
-        mipLayout = qt.QVBoxLayout(self.mipCollapsibleButton)
-        self.mainLayout.addWidget(self.mipCollapsibleButton)
-        self.mipViewer = CIPUI.MIPViewerWidget(mipLayout)
-        self.mipCollapsibleButton.setVisible(False)
-        self.mipViewer.setup()
-        self.mipViewer.isCrosshairEnabled = False
-        self.mipCollapsibleButton.collapsed = True
+        # Segment editor
+        self.editorCollapsibleButton = ctk.ctkCollapsibleButton()
+        self.editorCollapsibleButton.text = "Editor"
+        self.layout.addWidget(self.editorCollapsibleButton)
+        self.editor = LabelmapSegmentEditor(self.editorCollapsibleButton, self.moduleName,
+                                            ['Paint', 'Draw', 'Erase', 'Threshold', 'Grow from seeds', 'Scissors'])
+        # The segments are created with the radio buttons, because each one must have the value of a type and a region
+        self.editor.widget.setAddRemoveSegmentButtonsVisible(False)
+        self.editor.widget.setSwitchToSegmentationsButtonVisible(False)
+        self.editor.addObservable(self.editor.EVENT_LABEL_SELECTED, self._onLabelSelected_)
 
         #####
         # Case navigator
@@ -233,7 +216,6 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             # Listen for event in order to save the current labelmap before moving to the next case
             self.caseNavigatorWidget.addObservable(self.caseNavigatorWidget.EVENT_PRE_NEXT, self._checkSaveChanges_)
             self.caseNavigatorWidget.addObservable(self.caseNavigatorWidget.EVENT_PRE_PREVIOUS, self._checkSaveChanges_)
-            self.caseNavigatorWidget.addObservable(self.caseNavigatorWidget.EVENT_PRE_LABELMAP_LOAD, self._onPreNavigatorLabelmapLoaded_)
             self.caseNavigatorWidget.addObservable(self.caseNavigatorWidget.EVENT_LABELMAP_LOADED, self._onNavigatorLabelmapLoaded_)
 
         self.layout.addStretch()
@@ -241,13 +223,14 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         # Extra Connections
         self._createSceneObservers_()
 
-        self.disableEvents = False
         self.setMainTypeGUIProperties()
+        # When the module is reloaded, Slicer does not call "enter" although the module is displayed
+        qt.QTimer.singleShot(0, self._enterIfSelected_)
 
-
-    @property
-    def currentVolumeLoaded(self):
-        return self.volumeSelector.currentNode()
+    def _enterIfSelected_(self):
+        if not self.isEntered and self.observers and slicer.util.mainWindow() is not None \
+                and slicer.util.selectedModule() == self.moduleName:
+            self.enter()
 
     def _initLogic_(self):
         """Create a new logic object for the plugin"""
@@ -257,63 +240,9 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         """
         Create the observers for the scene in this module
         """
-        self.observers = []
-        # self.observers.append(
-        #     slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAddedObserver__))
-        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__))
-
-    def saveResultsCurrentNode(self):
-        """ Get current active node and save the xml fiducials file
-        """
-        try:
-            d = self.saveResultsDirectoryButton.directory
-            if not os.path.isdir(d):
-                # Ask the user if he wants to create the folder
-                if qt.QMessageBox.question(slicer.util.mainWindow(), "Create directory?",
-                                           "The directory '{0}' does not exist. Do you want to create it?".format(d),
-                                           qt.QMessageBox.Yes | qt.QMessageBox.No) == qt.QMessageBox.Yes:
-                    try:
-                        os.makedirs(d)
-                        # Make sure that everybody has write permissions (sometimes there are problems because of umask)
-                        os.chmod(d, 0o777)
-                    except:
-                        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Directory incorrect',
-                                               'The folder "{0}" could not be created. Please select a valid directory'.format(
-                                                   d))
-                        return
-                else:
-                    # Abort process
-                    SlicerUtil.logDevelop("Saving results process aborted", includePythonConsole=True)
-                    return
-                    # self.logic.saveCurrentFiducials(d, self.caseNavigatorWidget, self.uploadFileResult)
-                    # qt.QMessageBox.information(slicer.util.mainWindow(), 'Results saved',
-                    #                            "The results have been saved succesfully")
-            # else:
-            if SlicerUtil.isSlicerACILLoaded():
-                question = qt.QMessageBox.question(slicer.util.mainWindow(), "Save results remotely?",
-                                                   "Your results will be saved locally. Do you also want to save your results in your remote server? (MAD, etc.)",
-                                                   qt.QMessageBox.Yes | qt.QMessageBox.No | qt.QMessageBox.Cancel)
-                if question == qt.QMessageBox.Cancel:
-                    return
-                saveInRemoteRepo = question == qt.QMessageBox.Yes
-            else:
-                saveInRemoteRepo = False
-            self.logic.saveCurrentFiducials(d, caseNavigatorWidget=self.caseNavigatorWidget,
-                                            callbackFunction=self.uploadFileResult, saveInRemoteRepo=saveInRemoteRepo)
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Results saved',
-                                       "The results have been saved succesfully")
-        except:
-            Util.print_last_exception()
-            qt.QMessageBox.critical(slicer.util.mainWindow(), "Error when saving the results",
-                                    "Error when saving the results. Please review the console for additional info")
-
-    def uploadFileResult(self, result):
-        """Callback method that will be invoked by the CaseNavigator after uploading a file remotely"""
-        if result != Util.OK:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Error when uploading fiducials",
-                                   "There was an error when uploading the fiducials file. This doesn't mean that your file wasn't saved locally!\n" +
-                                   "Please review the console for more information")
-
+        for event, callback in ((slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__),
+                                (slicer.vtkMRMLScene.EndImportEvent, self.__onSceneImported__)):
+            self.observers.append(slicer.mrmlScene.AddObserver(event, callback))
 
     @property
     def colorNode(self):
@@ -323,87 +252,146 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             colorTableNode = self.logic.params.createColormapNode(nodeName)
         return colorTableNode
 
-    def setMIPViewerVisible(self, show):
-        self.mipCollapsibleButton.setVisible(show)
-
-    def checkMasterAndLabelMapNodes(self):
-        """Set an appropiate MasterNode LabelMapNode to the Editor.
-        The options are:
-            - There is no masterNode => try to load the one that the user is watching right now, and go on if so.
-            - There is masterNode and there is no label map => create a default label map node with the name "MasterNodeName_structuresDetection" and set the StructuresDetectionColorMap
-            - There is masterNode and there is label map => check if the name of the label map is "MasterNodeName_structuresDetection".
-                - If so: set this one
-                - Otherwise: create a new labelmap with the name 'MasterNodeName_structureslabelMap' """
-        if self.disableEvents: return  # To avoid infinite loops
-
-        if self.editorWidget.masterVolume:
-            masterNode = self.editorWidget.masterVolume
-            SlicerUtil.logDevelop("Master node in Editor = " + masterNode.GetName(), True)
-        else:
-            SlicerUtil.logDevelop("No master node in Editor. Retrieving it from the selector...", False)
-            masterNode = self.getCurrentGrayscaleNode()
-
-        if not masterNode:
-            # There is no any volume node that the user is watching
-            SlicerUtil.logDevelop("Still not master node. Exit", False)
+    def setCurrentVolume(self, volumeNode):
+        """ Edit the segmentation of a volume. The segmentations of the other volumes are kept in the scene, but they are hidden
+        :param volumeNode: volume node or None
+        """
+        if self.currentVolumeLoaded is not None and volumeNode != self.currentVolumeLoaded:
+            self.updateLabelmap()
+        self.currentVolumeLoaded = volumeNode
+        for node in self.logic.getSegmentations():
+            node.SetDisplayVisibility(self.logic.isLinked(node, volumeNode))
+        self.editor.setColorNode(self.colorNode)
+        self.editor.setSourceVolume(volumeNode)
+        if volumeNode is None:
             return
+        SlicerUtil.setActiveVolumeIds(volumeNode.GetID())
+        self.isLoadingLabels = True
+        try:
+            self._editSegmentation_(volumeNode)
+        finally:
+            self.isLoadingLabels = False
+        self.logic.observeSegmentation(self.editor.segmentationNode)
+        self.selectCurrentLabel()
 
-        labelmapNode = self.getOrCreateLabelmap(masterNode)
-        displayNode = labelmapNode.GetDisplayNode()
-
-        if displayNode:
-            displayNode.SetAndObserveColorNodeID(self.colorNode.GetID())
+    def _editSegmentation_(self, volumeNode):
+        """ Use the segmentation of a volume in the editor, creating it if necessary """
+        segmentationNode = self.logic.getSegmentation(volumeNode)
+        if segmentationNode is None:
+            segmentationNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode")
+            self.logic.linkSegmentation(segmentationNode, volumeNode)
+            labelmapNode = self.logic.findLabelmap(volumeNode)
+            try:
+                self._loadInEditor_(labelmapNode, segmentationNode)
+                if labelmapNode is not None:
+                    self.logic.linkLabelmap(labelmapNode, volumeNode)
+            except ValueError as ex:
+                slicer.util.errorDisplay("The labelmap will not be used. {}".format(ex))
+                self._loadInEditor_(None, segmentationNode)
         else:
-            SlicerUtil.logDevelop("There is no DisplayNode for label map " + labelmapNode.GetName(), True)
+            self.logic.followVolumeTransform(segmentationNode, volumeNode)
+            self.editor.widget.setSegmentationNode(segmentationNode)
+            self.editor.widget.setSourceVolumeNode(volumeNode)
 
-        slicer.app.applicationLogic().PropagateVolumeSelection(0)
-        SlicerUtil.changeLabelmapOpacity(0.5)
+    def _loadInEditor_(self, labelmapNode, segmentationNode):
+        """ Start editing a labelmap of the current volume. The voxels must be the same, without taking the transforms into account:
+        the files do not have them, and Slicer always reports a mismatch when the volumes have one, although it is the same.
+        If the labelmap is not valid it raises a ValueError, and nothing is modified
+        :param labelmapNode: labelmap node, or None to start with an empty segmentation
+        :param segmentationNode: segmentation of the current volume
+        """
+        transformID = self.currentVolumeLoaded.GetTransformNodeID()
+        labelmapTransformID = None if labelmapNode is None else labelmapNode.GetTransformNodeID()
+        if labelmapTransformID not in (None, transformID):
+            raise ValueError("The transform of the labelmap {} is not the one of the volume {}".format(
+                labelmapNode.GetName(), self.currentVolumeLoaded.GetName()))
+        self.currentVolumeLoaded.SetAndObserveTransformNodeID(None)
+        if labelmapNode is not None:
+            labelmapNode.SetAndObserveTransformNodeID(None)
+        try:
+            self.editor.loadLabelmap(labelmapNode, segmentationNode)
+            labelmapTransformID = transformID
+        finally:
+            self.currentVolumeLoaded.SetAndObserveTransformNodeID(transformID)
+            if labelmapNode is not None:
+                labelmapNode.SetAndObserveTransformNodeID(labelmapTransformID)
 
-        # Set the right volumes
-        self.disableEvents = True
-        #self.editorWidget.masterVolume = masterNode
-        #self.editorWidget.labelmapVolume = labelmapNode
-        # trigger editor events
-        self.editorWidget.helper.setVolumes(masterNode, labelmapNode)
-        self.disableEvents = False
-
-        slicer.app.applicationLogic().FitSliceToAll()
-
-    def getOrCreateLabelmap(self, masterNode):
-        labelmapName = "{0}_{1}".format(masterNode.GetName(), self.labelmapNodeNameExtension)
-        labelmapNode = SlicerUtil.getNode(labelmapName)
-        if labelmapNode is None:
-            # Create a labelmap for this scalar
-            labelmapNode = slicer.modules.volumes.logic().CreateAndAddLabelVolume(slicer.mrmlScene, masterNode, labelmapName)
-            # Make sure that the labelmap has this name (no suffixes)
-            labelmapNode.SetName(labelmapName)
-            # Register the labelmap in the case navigator so that it is removed when moving to another case
-            if SlicerUtil.isSlicerACILLoaded():
-                self.caseNavigatorWidget.registerVolumeId(labelmapNode.GetID())
-            SlicerUtil.logDevelop("New label map node created: " + labelmapName, includePythonConsole=True)
-        else:
-            SlicerUtil.logDevelop("Labelmap loaded", includePythonConsole=True)
+    def updateLabelmap(self):
+        """ Copy the segmentation to the labelmap node of the current volume, if there are changes
+        :return: labelmap node
+        """
+        segmentationNode, volumeNode = self.editor.segmentationNode, self.currentVolumeLoaded
+        if segmentationNode is None or self.editor.sourceVolume is None:
+            # The volume was removed
+            return None
+        labelmapNode = self.logic.getLabelmap(volumeNode)
+        if labelmapNode is None or self.logic.isModified(segmentationNode):
+            isNew = labelmapNode is None
+            slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
+            try:
+                labelmapNode = self.editor.exportLabelmap(labelmapNode)
+            finally:
+                slicer.app.restoreOverrideCursor()
+            if isNew:
+                self.logic.linkLabelmap(labelmapNode, volumeNode)
+                # Register the labelmap in the case navigator so that it is removed when moving to another case
+                if self.caseNavigatorWidget is not None:
+                    self.caseNavigatorWidget.registerVolumeId(labelmapNode.GetID())
+            self.logic.setModified(segmentationNode, False)
         return labelmapNode
 
-    def getCurrentGrayscaleNode(self):
-        """Get the grayscale node that is currently active in the widget"""
-        #return self.editorWidget.masterVolume
-        return self.volumeSelector.currentNode()
+    def loadLabelmap(self, labelmapNode):
+        """ Replace the segmentation of the current volume with the contents of a labelmap
+        :param labelmapNode: labelmap node. It becomes the labelmap of the volume
+        :return: True if the labelmap was loaded. Otherwise, the user has already been informed
+        """
+        previousLabelmapNode = self.logic.getLabelmap(self.currentVolumeLoaded)
+        self.isLoadingLabels = True
+        try:
+            self._loadInEditor_(labelmapNode, self.editor.segmentationNode)
+        except ValueError as ex:
+            slicer.util.errorDisplay(str(ex))
+            return False
+        finally:
+            self.isLoadingLabels = False
+        if previousLabelmapNode is not None and previousLabelmapNode != labelmapNode:
+            slicer.mrmlScene.RemoveNode(previousLabelmapNode)
+        self.logic.linkLabelmap(labelmapNode, self.currentVolumeLoaded)
+        self.logic.setModified(self.editor.segmentationNode, False)
+        self.selectCurrentLabel()
+        return True
 
-    def getCurrentLabelMapNode(self):
-        """Get the labelmap node that is currently active in the widget"""
-        return self.editorWidget.labelmapVolume
-
-    def setCurrentGrayscaleNode(self, node):
-        """Get the grayscale node that is currently active in the widget"""
-        self.editorWidget.masterVolume = node
-
-    def setCurrentLabelMapNode(self, node):
-        """Get the labelmap node that is currently active in the widget"""
-        self.editorWidget.labelmapVolume = node
+    def loadResults(self, filePath):
+        """ Load a file with a labelmap of the current volume
+        :param filePath: full path of the file
+        :return: True if the labelmap was loaded. Otherwise, the user has already been informed
+        """
+        if self.currentVolumeLoaded is None:
+            slicer.util.warningDisplay("Please load a volume first")
+            return False
+        if self.logic.hasLabels(self.editor.segmentationNode) and not slicer.util.confirmYesNoDisplay(
+                "The current labels of the volume '{}' will be replaced. Do you want to continue?".format(self.currentVolumeLoaded.GetName())):
+            return False
+        try:
+            labelmapNode = slicer.util.loadLabelVolume(filePath)
+        except RuntimeError as ex:
+            slicer.util.errorDisplay("The file '{}' could not be loaded: {}".format(filePath, ex))
+            return False
+        if not self.loadLabelmap(labelmapNode):
+            slicer.mrmlScene.RemoveNode(labelmapNode)
+            return False
+        self.savedFiles[os.path.realpath(filePath)] = self.currentVolumeLoaded.GetID()
+        return True
 
     def setMainTypeGUIProperties(self):
-        """Show/Hide the right Radio Buttons and set the right color for drawing based on the selected type-subtype"""
+        """Show/Hide the right Radio Buttons and set the right label for drawing based on the selected type-subtype"""
+        self._showSubtypes_()
+        # Check first element by default
+        self.subtypesRadioButtonGroup.buttons()[0].setChecked(True)
+        self.selectCurrentLabel()
+
+    def _showSubtypes_(self):
+        """ Show only the subtypes of the selected type """
         # Load the subtypes for this type
         subtypesDict = self.logic.getSubtypes(self.typesRadioButtonGroup.checkedId())
 
@@ -415,106 +403,80 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             else:
                 b.hide()
 
-        # if self.artifactsRadioButtonGroup.checkedId() == 0:
-        # No artifact. Check first element by default
-        self.subtypesRadioButtonGroup.buttons()[0].setChecked(True)
+    def getSelectedLabel(self):
+        """ Label for the type, subtype and region that are selected in the panel """
+        return self.logic.getLabel(self.typesRadioButtonGroup.checkedId(), self.subtypesRadioButtonGroup.checkedId(),
+                                   self.regionsRadioButtonGroup.checkedId())
 
-        # Set the right color in the colormap
-        typeId = self.typesRadioButtonGroup.checkedId()
-        regionId = self.regionsRadioButtonGroup.checkedId()
-        colorId = (typeId << 8) + regionId
-        self.editorWidget.toolsColor.colorSpin.setValue(colorId)
-        self.editorWidget.setActiveEffect("PaintEffect")
-
-    def setSecondaryTypeGUIProperties(self):
-        subtype = self.subtypesRadioButtonGroup.checkedId()
-        t = self.typesRadioButtonGroup.checkedId() if subtype == 0 else self.subtypesRadioButtonGroup.checkedId()
-        # if subtype == 0:
-        #     # Subtype "Any". Select main type
-        #     self.editorWidget.toolsColor.colorSpin.setValue(self.typesRadioButtonGroup.checkedId())
-        # else:
-        #     # Select subtype
-        #     self.editorWidget.toolsColor.colorSpin.setValue(self.subtypesRadioButtonGroup.checkedId())
-        regionId = self.regionsRadioButtonGroup.checkedId()
-        colorId = (t << 8) + regionId
-        self.editorWidget.toolsColor.colorSpin.setValue(colorId)
-        self.editorWidget.setActiveEffect("PaintEffect")
+    def selectCurrentLabel(self):
+        """ Paint with the label for the type, subtype and region that are selected in the panel """
+        if self.currentVolumeLoaded is None:
+            return
+        self.editor.selectLabel(self.getSelectedLabel())
+        if self.isEntered and slicer.app.layoutManager() is not None:
+            # The effects of Slicer need the slice views
+            self.editor.setActiveEffect("Paint")
 
     def saveResults(self):
+        """ Save the labelmap of the current volume in the results directory
+        :return: True if the file was saved. Otherwise, the user has already been informed
+        """
+        if self.currentVolumeLoaded is None:
+            slicer.util.warningDisplay("Please load a volume first")
+            return False
         try:
+            directory = self.saveResultsDirectoryButton.directory
+            localPath = os.path.join(directory, self.logic.getLabelmapName(self.currentVolumeLoaded) + ".nrrd")
+            if os.path.exists(localPath) and self.savedFiles.get(os.path.realpath(localPath)) != self.currentVolumeLoaded.GetID() \
+                    and not slicer.util.confirmYesNoDisplay(
+                        "The file '{}' already exists, and it was not saved or loaded for this volume. Do you want to replace it?".format(localPath)):
+                return False
             if SlicerUtil.isSlicerACILLoaded():
                 saveResultsRemotely = qt.QMessageBox.question(slicer.util.mainWindow(), "Save volume remotely?",
                                                           "Do you want to save the results remotely?",
                                                           qt.QMessageBox.Yes | qt.QMessageBox.No) == qt.QMessageBox.Yes
             else:
                 saveResultsRemotely = False
-            # First, save locally to the results directory (as a backup)
-            labelmap = self.getCurrentLabelMapNode()
-            localPath = os.path.join(self.saveResultsDirectoryButton.directory, labelmap.GetName() + ".nrrd")
+            os.makedirs(directory, exist_ok=True)
+            labelmap = self.updateLabelmap()
             if saveResultsRemotely:
+                # Save also locally to the results directory (as a backup)
                 self.caseNavigatorWidget.uploadVolume(labelmap, callbackFunction=self._uploadFileCallback_, localPath=localPath)
-            else:
-                slicer.util.saveNode(labelmap, localPath)
-                slicer.util.infoDisplay("Results saved to '{}'".format(localPath))
-
+                return True
+            if not slicer.util.saveNode(labelmap, localPath):
+                raise IOError("the file '{}' could not be written".format(localPath))
         except Exception as ex:
             Util.print_last_exception()
-            slicer.util.errorDisplay(ex.message)
+            slicer.util.errorDisplay("The results were not saved: {}".format(ex))
+            return False
+        self.savedFiles[os.path.realpath(localPath)] = self.currentVolumeLoaded.GetID()
+        slicer.util.infoDisplay("Results saved to '{}'".format(localPath))
+        return True
 
 
     ##############
     # Aux methods
     ##############
-    def _onMainVolumeChanged_(self, newVolumeNode):
-        """ A volume was changed in the main volume selector
-        :param newVolumeNode:
-        :return:
-        """
-        if not self.disableEvents:
-            self.setCurrentGrayscaleNode(newVolumeNode)
-            self.checkMasterAndLabelMapNodes()
-
-    def _onPreNavigatorLabelmapLoaded_(self, volumeNodeName):
-        self.labelmapToBeRemoved = SlicerUtil.getNode(volumeNodeName)
-
-
     def _onNavigatorLabelmapLoaded_(self, volumeNode, region, type):
-        """When a labelmap is loaded in the CaseNavigator, remove possible preexisting nodes"""
-        if self.labelmapToBeRemoved:
-            slicer.mrmlScene.RemoveNode(self.labelmapToBeRemoved)
-            self.labelmapToBeRemoved = None
+        """When a labelmap is loaded in the CaseNavigator, use it instead of the current one"""
+        if self.currentVolumeLoaded is not None:
+            self.loadLabelmap(volumeNode)
 
-        self.checkMasterAndLabelMapNodes()
-
-
-
-    def _createSegmentEditorWidget_(self):
-        """Create and initialize a customize Slicer Editor which contains just some the tools that we need for the segmentation"""
-        
-        import qSlicerSegmentationsModuleWidgetsPythonQt
-        self.segmentEditorWidget = qSlicerSegmentationsModuleWidgetsPythonQt.qMRMLSegmentEditorWidget()
-        self.segmentEditorWidget.setMaximumNumberOfUndoStates(10)
-        self.segmentEditorWidget.setMRMLScene(slicer.mrmlScene)
-        self.segmentEditorWidget.unorderedEffectsVisible = False
-        self.segmentEditorWidget.setEffectNameOrder(['Paint', 'Draw', 'Erase', 'Threshold', 'Grow from seeds',  'Scissors'])
-        self.layout.addWidget(self.segmentEditorWidget)       
-
-        # Collapse Volumes selector by default
-        #self.editorWidget.volumes.collapsed = True
-
-        # Remove current listeners for helper box and override them
-        #self.editorWidget.helper.masterSelector.disconnect("currentNodeChanged(vtkMRMLNode*)")
-        #self.editorWidget.helper.mergeSelector.disconnect("currentNodeChanged(vtkMRMLNode*)")
-        # Force to select always a node. It is important to do this at this point, when the events are disconnected,
-        # because otherwise the editor would display the color selector (just noisy for the user)
-        #self.editorWidget.helper.masterSelector.noneEnabled = False
-        # Listen to the event when there is a Master Node selected in the HelperBox
-        #self.editorWidget.helper.masterSelector.connect("currentNodeChanged(vtkMRMLNode*)", self._onMasterNodeSelect_)
-
-    def _collapseEditorWidget_(self, collapsed=True):
-        """Collapse/expand the items in EditorWidget"""
-        self.editorWidget.volumes.collapsed = collapsed
-        self.editorWidget.editLabelMapsFrame.collapsed = collapsed
+    def _onLabelSelected_(self, label):
+        """ The user selected a segment in the editor. Select its type, subtype and region in the panel, so that both always match
+        :param label: value of the segment, or None
+        """
+        if self.isLoadingLabels or label is None or label == self.getSelectedLabel():
+            return
+        types = self.logic.getTypes(label)
+        if types is None:
+            # Label of another module
+            return
+        typeId, subtypeId, regionId = types
+        self.typesRadioButtonGroup.button(typeId).setChecked(True)
+        self._showSubtypes_()
+        self.subtypesRadioButtonGroup.button(subtypeId).setChecked(True)
+        self.regionsRadioButtonGroup.button(regionId).setChecked(True)
 
     def _uploadFileCallback_(self, result):
         """
@@ -542,41 +504,39 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
                     qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
                 self.saveResults()
 
-    def _onClearLabelmapButtonClicked_(self):
-        if qt.QMessageBox.question(slicer.util.mainWindow(), "Clear labelmap?",
-                    "Are you sure you want to clear the current labelmap? (THIS OPERATION CANNOT BE UNDONE)",
-                    qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
-            SlicerUtil.clearVolume(self.getCurrentLabelMapNode())
-
     #########
     # Events
     #########
     def enter(self):
         """Method that is invoked when we switch to the module in slicer user interface"""
-        self.disableEvents = False
-        if self.firstLoad:
-            self.firstLoad = False
-        else:
-            self.checkMasterAndLabelMapNodes()
-            self.editorWidget.helper.masterSelector.connect("currentNodeChanged(vtkMRMLNode*)", self._onMasterNodeSelect_)
+        self.isEntered = True
+        self.editor.enter()
+        self.setCurrentVolume(self.volumeSelector.currentNode())
+        SlicerUtil.centerAllVolumes()
 
-    def _onMasterNodeSelect_(self, node):
-        if node:
-            nodeName = node.GetName()
-            if self.getCurrentGrayscaleNode() and self.getCurrentGrayscaleNode().GetName() != nodeName:
-                SlicerUtil.logDevelop(
-                    "There was a selection of a new master node: {0}. Previous: {1}. We will invoke checkMasterAndLabelMapNodes".
-                    format(node.GetName(), self.editorWidget.masterVolume.GetName()), includePythonConsole=True)
-                # Update Editor Master node to perform the needed actions.
-                # We don't use "setVolumes" function because the interface must not be refeshed yet (it will be in checkMasterAndLabelMapNodes)
-                self.setCurrentGrayscaleNode(node)
-                # Remove label node to refresh the values properly
-                self.setCurrentLabelMapNode(None)
-                self.checkMasterAndLabelMapNodes()
-        else:
-            SlicerUtil.logDevelop("No master node selected. Trying to remove label map", False)
-            self.editorWidget.cleanVolumes()
-        self.setMainTypeGUIProperties()
+    def exit(self):
+        self.isEntered = False
+        # The other modules can use the labelmap
+        self.updateLabelmap()
+        self.editor.exit()
+
+    def cleanup(self):
+        if self.isEntered:
+            self.exit()
+        for observer in self.observers:
+            slicer.mrmlScene.RemoveObserver(observer)
+        self.observers = []
+        self.logic.removeObservers()
+        self.editor.cleanup()
+
+    def _onCurrentNodeChanged_(self, volumeNode):
+        """ A volume was changed in the main volume selector """
+        if slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting() or not self.isEntered:
+            # See __onSceneClosed__, __onSceneImported__ and enter
+            return
+        if volumeNode != self.currentVolumeLoaded:
+            self.setCurrentVolume(volumeNode)
+            SlicerUtil.centerAllVolumes()
 
     def __onTypesRadioButtonClicked__(self, button):
         """ One of the radio buttons has been pressed
@@ -590,7 +550,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         :param button:
         :return:
         """
-        self.setSecondaryTypeGUIProperties()
+        self.selectCurrentLabel()
 
     def _onSaveResultsDirectoryChanged_(self, directory):
         SlicerUtil.setSetting(self.moduleName, "SaveResultsDirectory", directory)
@@ -598,36 +558,155 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def _onSaveResultsButtonClicked_(self):
         self.saveResults()
 
-    def __onNavigatorCaseChange__(self):
-        self._checkSaveChanges_()
+    def _onLoadResultsButtonClicked_(self):
+        f = qt.QFileDialog.getOpenFileName(slicer.util.mainWindow(), "Load results", self.saveResultsDirectoryButton.directory,
+                                           "Labelmaps (*.nrrd *.nhdr);;All files (*)")
+        if f:
+            self.loadResults(f)
 
     def __onSceneClosed__(self, arg1, arg2):
-        self.pendingChangesIdsList = []
-        self.logic = CIP_ParenchymaSubtypeTrainingLabellingLogic()
+        self.currentVolumeLoaded = None
+        self.savedFiles = {}
+        self.logic.removeObservers()
+        self._initLogic_()
 
-    def exit(self):
-        self.editorWidget.helper.masterSelector.disconnect("currentNodeChanged(vtkMRMLNode*)")
-        self.disableEvents = True
-
-    def cleanup(self):
-        pass
+    def __onSceneImported__(self, arg1, arg2):
+        """ A scene was loaded. It could contain the segmentation of the current volume """
+        if self.isEntered:
+            self.setCurrentVolume(self.volumeSelector.currentNode())
 
 # CIP_StructuresDetectionLogic
 # This class makes all the operations not related with the user interface (download and handle volumes, etc.)
 #
-class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic):
+class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin):
+    """ Each volume has a segmentation (what the user edits) and a labelmap (the result, that is a copy of the segmentation).
+    Both have a reference to the volume, that is saved with the scene.
+    """
+    VOLUME_REFERENCE_ROLE = "CIP.ParenchymaTrainingLabelling.Volume"
+
     def __init__(self):
         """Constructor. """
         ScriptedLoadableModuleLogic.__init__(self)
+        VTKObservationMixin.__init__(self)
         self.params = SubtypingParameters()
-        self.currentVolumeId = None
-        self.currentTypesList = None
-        self.savedVolumes = {}
+        self.modifiedSegmentations = {}     # Segmentation id: False if the labelmap has the same contents
 
+    ########## Labels
     def getSubtypes(self, typeId):
         """ Get all the subtypes for the specified type
         :param typeId: type id
         :return: Dictionary with Key=subtype_id and Value=tuple with subtypes features """
         return self.params.getSubtypes(typeId)
 
+    def getLabel(self, typeId, subtypeId, regionId):
+        """ Value of the voxels in the labelmap: the type (or the subtype, unless it is "Any") in the high byte, and the region in the
+        low one """
+        return ((typeId if subtypeId == 0 else subtypeId) << 8) + regionId
 
+    def getTypes(self, label):
+        """ Get the types for a value of the labelmap
+        :param label: value of the voxels
+        :return: tuple (type, subtype, region), or None if the value is not one of the values of this module
+        """
+        effectiveType, regionId = label >> 8, label & 255
+        if regionId not in self.params.regions:
+            return None
+        if effectiveType in self.params.mainTypes:
+            # KNOWN ISSUE (see Docs/KnownIssues.md): 86 is the main type "Nodule" and also the subtype "Nodule" of ILD
+            return effectiveType, 0, regionId
+        typeId = self.params.getMainTypeForSubtype(effectiveType)
+        return None if typeId is None else (typeId, effectiveType, regionId)
+
+    ########## Nodes
+    def isLinked(self, node, volumeNode):
+        """ True if a segmentation or a labelmap belongs to a volume """
+        return volumeNode is not None and node.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE) == volumeNode.GetID()
+
+    def getSegmentations(self):
+        """ Segmentations of this module, for all the volumes """
+        return [node for node in slicer.util.getNodesByClass("vtkMRMLSegmentationNode")
+                if node.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)]
+
+    def getSegmentation(self, volumeNode):
+        """ Segmentation of a volume, or None """
+        for node in self.getSegmentations():
+            if self.isLinked(node, volumeNode):
+                return node
+        return None
+
+    def linkSegmentation(self, segmentationNode, volumeNode):
+        """ Make a segmentation the one of a volume """
+        segmentationNode.SetName("{}_parenchymaTraining".format(volumeNode.GetName()))
+        segmentationNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, volumeNode.GetID())
+        self.followVolumeTransform(segmentationNode, volumeNode)
+
+    def followVolumeTransform(self, segmentationNode, volumeNode):
+        """ Apply always the transform of a volume to its segmentation (ex: Slicer adds one to the CTs with a variable distance
+        between slices). Otherwise, the labels would be in other voxels, or out of the volume """
+        if segmentationNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
+            segmentationNode.SetAndObserveTransformNodeID(volumeNode.GetTransformNodeID())
+            self.setModified(segmentationNode, True)
+        if not self.hasObserver(volumeNode, volumeNode.TransformModifiedEvent, self._onVolumeTransformModified_):
+            self.addObserver(volumeNode, volumeNode.TransformModifiedEvent, self._onVolumeTransformModified_)
+
+    def _onVolumeTransformModified_(self, volumeNode, event):
+        segmentationNode = self.getSegmentation(volumeNode)
+        if segmentationNode is not None:
+            self.followVolumeTransform(segmentationNode, volumeNode)
+
+    def getLabelmapName(self, volumeNode):
+        """ Name of the labelmap node and of the file for a volume """
+        return volumeNode.GetName() + os.path.splitext(Util.file_conventions_extensions["ParenchymaTrainingLabelMap"])[0]
+
+    def getLabelmap(self, volumeNode):
+        """ Labelmap of a volume, or None """
+        for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode"):
+            if self.isLinked(node, volumeNode):
+                return node
+        return None
+
+    def linkLabelmap(self, labelmapNode, volumeNode):
+        """ Make a labelmap the one of a volume """
+        labelmapNode.SetName(self.getLabelmapName(volumeNode))
+        labelmapNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, volumeNode.GetID())
+
+    def findLabelmap(self, volumeNode):
+        """ Labelmap of a volume, that can also be a node that the user has loaded from a file.
+        In the second case it is identified by its name, and only if there is no doubt about the volume
+        :return: labelmap node or None
+        """
+        labelmapNode = self.getLabelmap(volumeNode)
+        if labelmapNode is not None:
+            return labelmapNode
+        volumes = [node for node in SlicerUtil.getNodesByClass("vtkMRMLScalarVolumeNode") if node.GetName() == volumeNode.GetName()]
+        candidates = [node for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode")
+                      if node.GetName() == self.getLabelmapName(volumeNode) and not node.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)]
+        return candidates[0] if len(volumes) == 1 and len(candidates) == 1 else None
+
+    ########## Changes
+    def observeSegmentation(self, segmentationNode):
+        """ Start detecting the changes in a segmentation """
+        segmentation = segmentationNode.GetSegmentation()
+        for event in (segmentation.SourceRepresentationModified, segmentation.SegmentRemoved):
+            if not self.hasObserver(segmentation, event, self._onSegmentationModified_):
+                self.addObserver(segmentation, event, self._onSegmentationModified_)
+
+    def _onSegmentationModified_(self, segmentation, event):
+        for node in self.getSegmentations():
+            if node.GetSegmentation() == segmentation:
+                self.setModified(node, True)
+
+    def isModified(self, segmentationNode):
+        """ True if the segmentation has changes that are not in the labelmap """
+        return self.modifiedSegmentations.get(segmentationNode.GetID(), True)
+
+    def setModified(self, segmentationNode, modified):
+        self.modifiedSegmentations[segmentationNode.GetID()] = modified
+
+    def hasLabels(self, segmentationNode):
+        """ True if there is any voxel labelled in the segmentation """
+        segmentation = segmentationNode.GetSegmentation()
+        for segmentID in segmentation.GetSegmentIDs():
+            if np.any(slicer.util.arrayFromSegmentInternalBinaryLabelmap(segmentationNode, segmentID)):
+                return True
+        return False
