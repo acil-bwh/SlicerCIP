@@ -495,9 +495,10 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
     def refreshTextboxes(self, reset=False):
         """ Update the information of the textboxes that give information about the measurements
         """
-        self.aortaTextBox.setText("0")
-        self.paTextBox.setText("0")
-        self.ratioTextBox.setText("0")
+        # The boxes are empty when there is not any measurement
+        self.aortaTextBox.setText("")
+        self.paTextBox.setText("")
+        self.ratioTextBox.setText("")
         self.ratioTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
 
         volumeId = self.volumeSelector.currentNodeID
@@ -603,6 +604,12 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
+            # None (it is stored as an empty value) if the ruler has not been placed
+            pa = self.logic.getRulerLength(volumeId, self.logic.PA)
+            aorta = self.logic.getRulerLength(volumeId, self.logic.AORTA)
+            if pa is None and aorta is None:
+                slicer.util.warningDisplay('There is nothing to save. Please place the ruler/s first', windowTitle='Data not saved')
+                return
             pa1 = pa2 = a1 = a2 = None
             # PA
             endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.PA)
@@ -612,10 +619,11 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
             endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.AORTA)
             if endpoints is not None:
                 a1, a2 = endpoints
+            # If the data cannot be saved, the error is displayed by the reports widget
             self.reportsWidget.insertRow(
                 caseId=caseName,
-                paDiameterMm=self.paTextBox.text,
-                aortaDiameterMm=self.aortaTextBox.text,
+                paDiameterMm=pa,
+                aortaDiameterMm=aorta,
                 pa1r = pa1[0] if pa1 is not None else '',
                 pa1a = pa1[1] if pa1 is not None else '',
                 pa1s = pa1[2] if pa1 is not None else '',
@@ -629,7 +637,12 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
                 a2a = a2[1] if a2 is not None else '',
                 a2s = a2[2] if a2 is not None else ''
             )
-            slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
+            message = 'The data were saved successfully'
+            if pa is None or aorta is None:
+                message += '.\n\nThe {} ruler has not been placed, so its values are empty'.format('Pulmonary Arterial' if pa is None else 'Aorta')
+            slicer.util.infoDisplay(message, windowTitle='Data saved')
+        else:
+            self.showUnselectedVolumeWarningMessage()
 
     def __onSceneClosed__(self, arg1, arg2):
         """ Scene closed. Reset currently loaded volumes

@@ -490,9 +490,10 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
     def refreshTextboxes(self, reset=False):
         """ Update the information of the textboxes that give information about the measurements
         """
-        self.rvTextBox.setText("0")
-        self.lvTextBox.setText("0")
-        self.ratioTextBox.setText("0")
+        # The boxes are empty when there is not any measurement
+        self.rvTextBox.setText("")
+        self.lvTextBox.setText("")
+        self.ratioTextBox.setText("")
         self.ratioTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
 
         volumeId = self.volumeSelector.currentNodeID
@@ -595,7 +596,13 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
-            pa1 = pa2 = a1 = a2 = None
+            # None (it is stored as an empty value) if the ruler has not been placed
+            rv = self.logic.getRulerLength(volumeId, self.logic.RV)
+            lv = self.logic.getRulerLength(volumeId, self.logic.LV)
+            if rv is None and lv is None:
+                slicer.util.warningDisplay('There is nothing to save. Please place the ruler/s first', windowTitle='Data not saved')
+                return
+            rv1 = rv2 = lv1 = lv2 = None
             # RV
             endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.RV)
             if endpoints is not None:
@@ -604,10 +611,11 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
             endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.LV)
             if endpoints is not None:
                 lv1, lv2 = endpoints
+            # If the data cannot be saved, the error is displayed by the reports widget
             self.reportsWidget.insertRow(
                 caseId=caseName,
-                rvDiameterMm=self.rvTextBox.text,
-                lvDiameterMm=self.lvTextBox.text,
+                rvDiameterMm=rv,
+                lvDiameterMm=lv,
                 rv1r = rv1[0] if rv1 is not None else '',
                 rv1a = rv1[1] if rv1 is not None else '',
                 rv1s = rv1[2] if rv1 is not None else '',
@@ -621,7 +629,12 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
                 lv2a = lv2[1] if lv2 is not None else '',
                 lv2s = lv2[2] if lv2 is not None else ''
             )
-            slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
+            message = 'The data were saved successfully'
+            if rv is None or lv is None:
+                message += '.\n\nThe {} ruler has not been placed, so its values are empty'.format('RV' if rv is None else 'LV')
+            slicer.util.infoDisplay(message, windowTitle='Data saved')
+        else:
+            self.showUnselectedVolumeWarningMessage()
 
     def __onSceneClosed__(self, arg1, arg2):
         """ Scene closed. Reset currently loaded volumes

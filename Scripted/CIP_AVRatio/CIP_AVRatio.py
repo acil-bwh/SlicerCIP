@@ -615,9 +615,10 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         """
          Update the information of the textboxes that give information about the measurements
         """
-        self.airwayMeanTextBox.setText("0")
-        self.vesselMeanTextBox.setText("0")
-        self.ratioMeanTextBox.setText("0")
+        # The boxes are empty when there is not any measurement
+        self.airwayMeanTextBox.setText("")
+        self.vesselMeanTextBox.setText("")
+        self.ratioMeanTextBox.setText("")
         self.ratioMeanTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
 
         volumeId = self.volumeSelector.currentNodeID
@@ -822,11 +823,13 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
+            rows = []
             for rr in self.logic.getSets(volumeId):
+                # The values that were not measured are stored empty
                 a1_long = a2_long = v1_long = v2_long = None
                 a1_short = a2_short = v1_short = v2_short = None
-                airwayLongMm = airwayShortMm = vesselLongMm = vesselShortMm = 0
-                avRatioLong = avRatioShort = 0
+                airwayLongMm = airwayShortMm = vesselLongMm = vesselShortMm = None
+                avRatioLong = avRatioShort = None
 
                 # AIRWAY
                 longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(volumeId, self.logic.AIRWAY, rr)
@@ -838,7 +841,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     a1_short, a2_short = self.logic.rulers.getEndpoints(shortAirwayRuler)
                     meanAirwayDiameter = self.logic.getMeanDiameter(volumeId, self.logic.AIRWAY, rr)
                 else:
-                    meanAirwayDiameter = 0.0
+                    meanAirwayDiameter = None
 
                 # VESSEL
                 longVesselRuler, shortVesselRuler = self.logic.getRulerNodesForStructure(volumeId, self.logic.VESSEL, rr)
@@ -850,25 +853,28 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     v1_short, v2_short = self.logic.rulers.getEndpoints(shortVesselRuler)
                     meanVesselDiameter = self.logic.getMeanDiameter(volumeId, self.logic.VESSEL, rr)
                 else:
-                    meanVesselDiameter = 0.0
+                    meanVesselDiameter = None
 
-                if airwayLongMm != 0 and vesselLongMm != 0:
+                if meanAirwayDiameter is None and meanVesselDiameter is None:
+                    # There is nothing measured in this set
+                    continue
+                if airwayLongMm and vesselLongMm:
                     avRatioLong = round(airwayLongMm / vesselLongMm, 2)
-                if airwayShortMm != 0 and vesselShortMm != 0:
+                if airwayShortMm and vesselShortMm:
                     avRatioShort = round(airwayShortMm / vesselShortMm, 2)
                 avRatioMean = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter)
 
-                self.reportsWidget.insertRow(
+                rows.append(dict(
                     caseId=caseName,
-                    airwayLongDiameterMm=str(airwayLongMm),
-                    vesselLongDiameterMm=str(vesselLongMm),
-                    avRatioLongMm=str(avRatioLong),
-                    airwayShortDiameterMm=str(airwayShortMm),
-                    vesselShortDiameterMm=str(vesselShortMm),
-                    avRatioShortMm=str(avRatioShort),
-                    airwayMeanDiameterMm=str(meanAirwayDiameter),
-                    vesselMeanDiameterMm=str(meanVesselDiameter),
-                    AVRationMeanMm=str(avRatioMean) if avRatioMean is not None else '0',
+                    airwayLongDiameterMm=airwayLongMm,
+                    vesselLongDiameterMm=vesselLongMm,
+                    avRatioLongMm=avRatioLong,
+                    airwayShortDiameterMm=airwayShortMm,
+                    vesselShortDiameterMm=vesselShortMm,
+                    avRatioShortMm=avRatioShort,
+                    airwayMeanDiameterMm=meanAirwayDiameter,
+                    vesselMeanDiameterMm=meanVesselDiameter,
+                    AVRationMeanMm=avRatioMean,
                     a1_long_r=round(a1_long[0], 2) if a1_long is not None else '',
                     a1_long_a=round(a1_long[1], 2) if a1_long is not None else '',
                     a1_long_s=round(a1_long[2], 2) if a1_long is not None else '',
@@ -893,8 +899,19 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     v2_short_r=round(v2_short[0], 2) if v2_short is not None else '',
                     v2_short_a=round(v2_short[1], 2) if v2_short is not None else '',
                     v2_short_s=round(v2_short[2], 2) if v2_short is not None else ''
-                )
-            slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
+                ))
+            if len(rows) == 0:
+                slicer.util.warningDisplay('There is nothing to save. Please place the long and short rulers of an airway or a vessel',
+                                           windowTitle='Data not saved')
+                return
+            # If the data cannot be saved, the error is displayed by the reports widget
+            self.reportsWidget.insertRows(rows)
+            message = 'The data were saved successfully'
+            incomplete = sum(1 for row in rows if row["airwayMeanDiameterMm"] is None or row["vesselMeanDiameterMm"] is None)
+            if incomplete > 0:
+                message += '.\n\n{} of the {} sets of rulers saved do not have the four rulers, so their ratio is empty'.format(
+                    incomplete, len(rows))
+            slicer.util.infoDisplay(message, windowTitle='Data saved')
             # self.removeRulers()
             self.activeRuler = None
         else:
