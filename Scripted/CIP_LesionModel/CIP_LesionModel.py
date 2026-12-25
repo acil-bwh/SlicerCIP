@@ -2066,7 +2066,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         """
         key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
         labelmapArray = slicer.util.array(self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex).GetID())
-        centroid = Util.centroid(labelmapArray)
+        # All the labels belong to the nodule, like in FeatureExtractionLogic
+        centroid = Util.centroid(labelmapArray != 0, True)
         # Get the dimensions of the volume in ZYX coords
         dims = Util.vtk_numpy_coordinate(vtkMRMLScalarVolumeNode.GetImageData().GetDimensions())
         # The labelmap could have been edited or replaced since the last time
@@ -2102,7 +2103,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         if sphereLabelmap is not None:
             # It could belong to another labelmap of the nodule
             slicer.mrmlScene.RemoveNode(sphereLabelmap)
-        # Init with the current segmented nodule labelmap
         # Create and save the labelmap in the Subject hierarchy
         newSphereLabelmap = SlicerUtil.cloneVolume(labelmapNodule,
                         "{}_SphereLabelmap_r{}_{}".format(vtkMRMLScalarVolumeNode.GetName(), radius, noduleIndex))
@@ -2110,9 +2110,10 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         array = slicer.util.array(newSphereLabelmap.GetID())
         # Mask with the voxels that are inside the radius of the sphere
         dm = self.getCurrentDistanceMap(vtkMRMLScalarVolumeNode, noduleIndex)
+        array[:] = 0
         array[dm <= radius] = 1
         # Exclude the nodule
-        array[labelmapArray == 1] = 0
+        array[labelmapArray != 0] = 0
         slicer.util.arrayFromVolumeModified(newSphereLabelmap)
         # Save the result
         self.setNthSphereLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, newSphereLabelmap, radius)
