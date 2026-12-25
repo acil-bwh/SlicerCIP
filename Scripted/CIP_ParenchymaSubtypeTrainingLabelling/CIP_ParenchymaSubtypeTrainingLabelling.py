@@ -284,6 +284,9 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.isLoadingLabels = False
         self.logic.observeSegmentation(self.editor.segmentationNode)
         self.selectCurrentLabel()
+        if self.logic.isLabelmapModifiedOutside(self.editor.segmentationNode, self.logic.getLabelmap(volumeNode)):
+            # It will be loaded again
+            self.labelmapTimer.start()
 
     def _editSegmentation_(self, volumeNode):
         """ Use the segmentation of a volume in the editor, creating it if necessary """
@@ -298,6 +301,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
                 self.editor.loadLabelmap(labelmapNode, segmentationNode)
                 if labelmapNode is not None:
                     self.logic.linkLabelmap(labelmapNode, volumeNode)
+                    self.logic.setUpdated(segmentationNode, labelmapNode)
             except ValueError as ex:
                 slicer.util.errorDisplay("The labelmap will not be used. {}".format(ex))
                 self.editor.loadLabelmap(None, segmentationNode)
@@ -306,6 +310,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
 
     def updateLabelmap(self):
         """ Copy the segmentation to the labelmap node of the current volume, if there are changes or the volume was moved.
+        If the labelmap was modified out of this panel, it is loaded in the editor before.
         A ValueError is raised if it is not possible
         :return: labelmap node
         """
@@ -314,6 +319,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         if segmentationNode is None or self.editor.sourceVolume is None:
             # The volume was removed
             return None
+        self._checkLabelmapModifiedOutside_()
         labelmapNode = self.logic.getLabelmap(volumeNode)
         if labelmapNode is None or self.logic.isModified(segmentationNode) or not self.editor.hasVolumeGeometry(labelmapNode):
             isNew = labelmapNode is None
@@ -327,8 +333,29 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
                 # Register the labelmap in the case navigator so that it is removed when moving to another case
                 if self.caseNavigatorWidget is not None:
                     self.caseNavigatorWidget.registerVolumeId(labelmapNode.GetID())
-            self.logic.setModified(segmentationNode, False)
+            self.logic.setUpdated(segmentationNode, labelmapNode)
+            self.labelmapTimer.stop()
         return labelmapNode
+
+    def _checkLabelmapModifiedOutside_(self):
+        """ If the labelmap was modified out of this panel (a script, another module...), continue with its new contents. It is never
+        overwritten if that is not possible, or if there are also changes in the panel. In that case the labels of the panel will be
+        stored in another labelmap """
+        segmentationNode, labelmapNode = self.editor.segmentationNode, self.logic.getLabelmap(self.currentVolumeLoaded)
+        if not self.logic.isLabelmapModifiedOutside(segmentationNode, labelmapNode):
+            return
+        reason = "There are also changes in the panel."
+        if not self.logic.isModified(segmentationNode):
+            try:
+                self._loadLabels_(labelmapNode)
+                slicer.util.showStatusMessage("The labelmap {} was modified, and it was loaded again".format(labelmapNode.GetName()), 5000)
+                return
+            except ValueError as ex:
+                reason = str(ex)
+        self.logic.unlinkLabelmap(labelmapNode, segmentationNode)
+        slicer.util.warningDisplay(
+            "The labelmap {0} was modified out of this panel. {1}\nThe labelmap {0} will be kept as it is, and the labels of the panel "
+            "will be stored in another labelmap".format(labelmapNode.GetName(), reason), windowTitle="Labelmap modified")
 
     def _tryUpdateLabelmap_(self):
         """ Update the labelmap after the user paints something, or when he goes to another volume or module.
@@ -344,22 +371,28 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         :return: True if the labelmap was loaded. Otherwise, the user has already been informed and nothing is modified
         """
         previousLabelmapNode = self.logic.getLabelmap(self.currentVolumeLoaded)
+        try:
+            self._loadLabels_(labelmapNode)
+        except ValueError as ex:
+            slicer.util.errorDisplay(str(ex))
+            return False
+        if previousLabelmapNode is not None and previousLabelmapNode != labelmapNode:
+            slicer.mrmlScene.RemoveNode(previousLabelmapNode)
+        self.logic.linkLabelmap(labelmapNode, self.currentVolumeLoaded)
+        return True
+
+    def _loadLabels_(self, labelmapNode):
+        """ Replace the labels in the editor with the ones of a labelmap. If it is not valid, a ValueError is raised and nothing is
+        modified """
         self.isLoadingLabels = True
         try:
             # Check it before the editor removes the current labels
             self.logic.checkLabelmapValues(labelmapNode)
             self.editor.loadLabelmap(labelmapNode, self.editor.segmentationNode)
-        except ValueError as ex:
-            slicer.util.errorDisplay(str(ex))
-            return False
         finally:
             self.isLoadingLabels = False
-        if previousLabelmapNode is not None and previousLabelmapNode != labelmapNode:
-            slicer.mrmlScene.RemoveNode(previousLabelmapNode)
-        self.logic.linkLabelmap(labelmapNode, self.currentVolumeLoaded)
-        self.logic.setModified(self.editor.segmentationNode, False)
+        self.logic.setUpdated(self.editor.segmentationNode, labelmapNode)
         self.selectCurrentLabel()
-        return True
 
     def loadResults(self, filePath):
         """ Load a file with a labelmap of the current volume
@@ -530,7 +563,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         self.editor.cleanup()
 
     def _onSegmentationModified_(self, segmentationNode):
-        """ The user painted something. The labelmap node is updated when there are no more changes during a while, so it can be saved
+        """ The user painted something, or the labelmap was modified out of this panel. The labelmap node is updated when there are no more changes during a while, so it can be saved
         at any moment """
         if self.isEntered and not self.isLoadingLabels and segmentationNode == self.editor.segmentationNode:
             self.labelmapTimer.start()
@@ -590,6 +623,8 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
     Both have a reference to the volume, that is saved with the scene.
     """
     VOLUME_REFERENCE_ROLE = "CIP.ParenchymaTrainingLabelling.Volume"
+    # Changes in the voxels of a labelmap (slicer.util.arrayFromVolumeModified only invokes ModifiedEvent)
+    LABELMAP_EVENTS = (slicer.vtkMRMLVolumeNode.ImageDataModifiedEvent, vtk.vtkCommand.ModifiedEvent)
 
     def __init__(self):
         """Constructor. """
@@ -597,7 +632,8 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
         VTKObservationMixin.__init__(self)
         self.params = SubtypingParameters()
         self.modifiedSegmentations = {}     # Segmentation id: False if the labelmap has the same contents
-        self.modifiedCallback = None        # Function that is called with the segmentation node when it is modified
+        self.labelmapStates = {}            # Segmentation id: labelmap and its modification time when both had the same contents
+        self.modifiedCallback = None        # Function that is called with the segmentation node when it or its labelmap are modified
 
     ########## Labels
     def getSubtypes(self, typeId):
@@ -660,8 +696,20 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
 
     def linkLabelmap(self, labelmapNode, volumeNode):
         """ Make a labelmap the one of a volume """
-        labelmapNode.SetName(self.getLabelmapName(volumeNode))
+        name = self.getLabelmapName(volumeNode)
+        if any(node.GetName() == name and node != labelmapNode for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode")):
+            # Slicer would propose the same file for both
+            name = slicer.mrmlScene.GenerateUniqueName(name)
+        labelmapNode.SetName(name)
         labelmapNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, volumeNode.GetID())
+
+    def unlinkLabelmap(self, labelmapNode, segmentationNode):
+        """ The labelmap does not belong to a volume any more. The labels in the segmentation will be stored in a new one """
+        for event in self.LABELMAP_EVENTS:
+            self.removeObserver(labelmapNode, event, self._onLabelmapModified_)
+        labelmapNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, None)
+        self.labelmapStates.pop(segmentationNode.GetID(), None)
+        self.setModified(segmentationNode, True)
 
     def findLabelmap(self, volumeNode):
         """ Labelmap of a volume, that can also be a node that the user has loaded from a file.
@@ -706,6 +754,31 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
 
     def setModified(self, segmentationNode, modified):
         self.modifiedSegmentations[segmentationNode.GetID()] = modified
+
+    def setUpdated(self, segmentationNode, labelmapNode):
+        """ The segmentation and its labelmap have the same contents now. Start detecting the changes in the labelmap """
+        self.setModified(segmentationNode, False)
+        self.labelmapStates[segmentationNode.GetID()] = self._getLabelmapState_(labelmapNode)
+        for event in self.LABELMAP_EVENTS:
+            if not self.hasObserver(labelmapNode, event, self._onLabelmapModified_):
+                self.addObserver(labelmapNode, event, self._onLabelmapModified_)
+
+    @staticmethod
+    def _getLabelmapState_(labelmapNode):
+        """ Value that is different when the voxels of the labelmap are modified """
+        image = labelmapNode.GetImageData()
+        return labelmapNode.GetID(), image.GetMTime() if image is not None else None
+
+    def isLabelmapModifiedOutside(self, segmentationNode, labelmapNode):
+        """ True if the voxels of the labelmap were modified after it was read or written by this module """
+        state = self.labelmapStates.get(segmentationNode.GetID())
+        return state is not None and labelmapNode is not None and state != self._getLabelmapState_(labelmapNode)
+
+    def _onLabelmapModified_(self, labelmapNode, event):
+        segmentationNode = self.getSegmentation(labelmapNode.GetNodeReference(self.VOLUME_REFERENCE_ROLE))
+        if segmentationNode is not None and self.modifiedCallback is not None \
+                and self.isLabelmapModifiedOutside(segmentationNode, labelmapNode):
+            self.modifiedCallback(segmentationNode)
 
     def hasLabels(self, segmentationNode):
         """ True if there is any voxel labelled in the segmentation """
@@ -935,6 +1008,70 @@ class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
             self.assertTrue(widget.labelmapTimer.isActive())
             action()
             self.assertFalse(widget.labelmapTimer.isActive())
+
+    def test_labelmapModifiedOutside(self):
+        """ The changes that a script or another module make in the labelmap are used, and never overwritten """
+        if not self._hasViews("test_labelmapModifiedOutside"):
+            return
+        widget = self._createWidget()
+        volumeNode = self._createVolume("case")
+        other = self._createVolume("other")
+        widget.enter()
+        widget.volumeSelector.setCurrentNode(volumeNode)
+        self._select(widget, typeId=1)
+        self._paint(widget, np.s_[1:3, 2:4, 3:6])
+        labelmapNode = widget.updateLabelmap()
+        expected = slicer.util.arrayFromVolume(labelmapNode).copy()
+
+        def modify(region, label):
+            slicer.util.arrayFromVolume(labelmapNode)[region] = label
+            slicer.util.arrayFromVolumeModified(labelmapNode)
+
+        # It is loaded in the editor without pressing any button
+        expected[1] = 0
+        expected[5] = 1540
+        modify(np.s_[1], 0)
+        modify(np.s_[5], 1540)
+        self._wait(lambda: 1540 in widget.editor.getLabels())
+        self.assertEqual(widget.editor.currentLabel, 256)
+        self._paint(widget, np.s_[0, 0, 0])
+        expected[0, 0, 0] = 256
+        self.assertEqual(widget.updateLabelmap(), labelmapNode)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), expected)
+        # Modified while the user is in other module or volume
+        for leave, comeBack in ((widget.exit, widget.enter), (lambda: widget.volumeSelector.setCurrentNode(other),
+                                                              lambda: widget.volumeSelector.setCurrentNode(volumeNode))):
+            leave()
+            expected[4, 4] += 256
+            modify(np.s_[4, 4], expected[4, 4])
+            comeBack()
+            self._wait(lambda: not widget.labelmapTimer.isActive())
+            self._paint(widget, np.s_[3, 3, 3])
+            expected[3, 3, 3] = 256
+            self.assertEqual(widget.updateLabelmap(), labelmapNode)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), expected)
+
+        # Modified at the same time in both places: nothing is lost
+        self._paint(widget, np.s_[0, 1, 1])
+        modify(np.s_[2, 2, 2], 9999)
+        outside = slicer.util.arrayFromVolume(labelmapNode).copy()
+        expected[0, 1, 1] = 256
+        with unittest.mock.patch("slicer.util.warningDisplay") as warningDisplay:
+            self.assertTrue(widget.saveResults())
+            self.assertEqual(warningDisplay.call_count, 1)
+        filePath = os.path.join(widget.saveResultsDirectoryButton.directory, "case_parenchymaTrainingLabelMap.nrrd")
+        np.testing.assert_array_equal(self._readFile(filePath)[0], expected)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), outside)
+        previousNode, labelmapNode = labelmapNode, widget.logic.getLabelmap(volumeNode)
+        self.assertNotEqual(previousNode, labelmapNode)
+        self.assertNotEqual(previousNode.GetName(), labelmapNode.GetName())
+
+        # The new contents are not valid
+        modify(np.s_[2, 2, 2], -1000)
+        with unittest.mock.patch("slicer.util.warningDisplay") as warningDisplay:
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
+            self.assertEqual(warningDisplay.call_count, 1)
+        self.assertEqual(slicer.util.arrayFromVolume(labelmapNode)[2, 2, 2], -1000)
 
     def test_loadCT(self):
         """ The labels and the file are kept when the user tries to load the file of the CT as the results """
