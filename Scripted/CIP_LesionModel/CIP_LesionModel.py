@@ -1,6 +1,7 @@
 import os, sys
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 import collections
 import itertools
 import numpy as np
@@ -10,7 +11,7 @@ import logging
 from collections import OrderedDict
 
 from CIP.logic.SlicerUtil import SlicerUtil
-from CIP.logic import Util
+from CIP.logic import Util, VolumeRulers
 from CIP.logic import GeometryTopologyData, Point
 from CIP.ui import CaseReportsWidget, MIPViewerWidget
 
@@ -43,7 +44,7 @@ class CIP_LesionModel(ScriptedLoadableModule):
 #############################
 # CIP_LesionModelWidget
 #############################
-class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
+class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     """Uses ScriptedLoadableModuleWidget base class, available at:
     https://github.com/Slicer/Slicer/blob/master/Base/Python/slicer/ScriptedLoadableModule.py
     """
@@ -51,17 +52,8 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
     def __init__(self, parent=None):
         """Widget constructor (existing module)"""
         ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
         self.moduleName = "CIP_LesionModel"
-        # from functools import partial
-        # def onNodeAdded(self, caller, eventId, callData):
-        #     """Node added to the Slicer scene"""
-        #     if callData.GetClassName() == 'vtkMRMLScalarVolumeNode':
-        #         self.__onVolumeAddedToScene__(callData)
-        #
-        # self.onNodeAdded = partial(onNodeAdded, self)
-        # self.onNodeAdded.CallDataType = vtk.VTK_OBJECT
-        # slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.onNodeAdded)
-
         self.__initVars__()
 
     def __initVars__(self):
@@ -70,6 +62,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.__storedColumnNames__ = None
         self.__analyzedSpheres__ = set()
         self.__showRadiomics__ = False
+        self.seedCheckboxes = []        # List of tuples (checkbox, id of the control point)
 
         # Timer for dynamic zooming
         self.zoomToSeedTimer = qt.QTimer()
@@ -639,7 +632,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.loadSeedsButton.connect("clicked()", self.loadSeedsFromXML)
         self.saveTimeCostCheckbox.connect("stateChanged(int)", self.__onSaveTimeCostCheckboxClicked__)
 
-        slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__)
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__)
 
         self.refreshGUI()
 
@@ -715,10 +708,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.nodulesComboBox.setItemData(self.nodulesComboBox.count - 1, index)
         self.nodulesComboBox.currentIndex = self.nodulesComboBox.count - 1
 
-        # Add a listener to the fiducials node to know when the user added a new seed and register it
-        fiducialsNode = self.logic.getNthFiducialsListNode(self.currentVolume, index)
-        fiducialsNode.AddObserver(fiducialsNode.MarkupAddedEvent, self.__onAddedSeed__)
-
         # Lesion type
         self.lesionTypeRadioButtonGroup.buttons()[0].setChecked(True)
         self.logic.lesionTypes[(self.currentVolume, index)] = self.lesionTypeRadioButtonGroup.buttons()[0].text
@@ -742,39 +731,26 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         @param noduleIndex: nodule index (different from the combobox index!)
         @return:
         """
+        # Hide first the seeds, axis and models of all the nodules
+        self.logic.hideAllNodules()
+
         # Set active Fiducials node
-        markupsLogic = slicer.modules.markups.logic()
-        # Hide first all the current markups
-        for node in self.logic.getAllFiducialNodes(self.currentVolume):
-            markupsLogic.SetAllMarkupsVisibility(node, False)
         markupNode = self.logic.getNthFiducialsListNode(self.currentVolume, noduleIndex)
-        markupsLogic.SetActiveListID(markupNode)
+        markupsLogic = slicer.modules.markups.logic()
+        markupsLogic.SetActiveList(markupNode)
         # Show markups
-        markupsLogic.SetAllMarkupsVisibility(markupNode, True)
+        markupsLogic.SetAllControlPointsVisibility(markupNode, True)
+        markupNode.SetDisplayVisibility(True)
+        self.showAxisButton.setChecked(False)
 
         # Update the seeds checkboxes
-        # for i in range(1, len(self.seedsContainerFrame.children())):
-        #     self.seedsContainerFrame.children()[i].delete()
-        while len(self.seedsContainerFrame.children()) > 1:
-            self.seedsContainerFrame.children()[1].delete()
-        for i in range(markupNode.GetNumberOfMarkups()):
-            self.addFiducialRow(markupNode, i)
-
-        # Set active Rulers node
-        annotationsLogic = slicer.modules.annotations.logic()
-        # Hide first all the rulers
-        for node in SlicerUtil.getNodesByClass("vtkMRMLAnnotationRulerNode"):
-            node.SetDisplayVisibility(False)
-        annotationsLogic.SetActiveHierarchyNodeID(
-            self.logic.getNthRulersListNode(self.currentVolume, noduleIndex).GetID())
+        self.__observeSeeds__(markupNode)
+        self.refreshSeeds()
 
         # Show Nodule Labelmap (if it exists)
         self._showCurrentLabelmap_()
 
         # Nodule Model (if it exists).
-        # Hide all the models first
-        for node in SlicerUtil.getNodesByClass("vtkMRMLModelNode"):
-            node.SetDisplayVisibility(False)
         model = self.logic.getNthNoduleModelNode(self.currentVolume, noduleIndex)
         if model:
             modelsLogic = slicer.modules.models.logic()
@@ -784,65 +760,26 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.noduleLabelmapVolumeSelector.setCurrentNode(self.logic.getNthNoduleLabelmapNode(self.currentVolume, noduleIndex))
 
         # Jump to the central seed (if it exist)
-        if markupNode.GetNumberOfMarkups() > 0:
-            pos = [0,0,0]
-            markupNode.GetNthFiducialPosition(0, pos)
-            SlicerUtil.jumpToSeed(pos)
+        seeds = self.logic.getSeeds(markupNode)
+        if len(seeds) > 0:
+            SlicerUtil.jumpToSeed(seeds[0][1])
 
-
-    def setAddSeedsMode(self, enabled):
-        """ When enabled, the cursor will be enabled to add new fiducials that will be used for the segmentation
-        @param enabled: boolean
+    def refreshSeeds(self):
+        """ Show a checkbox for each one of the seeds of the current nodule
         """
-        applicationLogic = slicer.app.applicationLogic()
-        if enabled:
-            if self.__validateInputVolumeSelection__():
-                # Get the fiducials node
-                fiducialsNodeList = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
-                # Set the cursor to draw fiducials
-                markupsLogic = slicer.modules.markups.logic()
-                markupsLogic.SetActiveListID(fiducialsNodeList)
-                selectionNode = applicationLogic.GetSelectionNode()
-                #selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLMarkupsFiducialNode")
-
-                # Enable fiducials mode
-                SlicerUtil.setFiducialsCursorMode(True, False)
-        else:
-            # Regular cursor mode (not fiducials)
-            SlicerUtil.setFiducialsCursorMode(False)
-
-
-    def addFiducialRow(self, fiducialsNode, fiducialPosition):
-        """ Add a new row in the fiducials checkboxes section
-        @param fiducialsNode:
-        """
-        # n = fiducialsNode.GetNumberOfFiducials()
-        pos = [0,0,0]
-        fiducialsNode.GetNthFiducialPosition(fiducialPosition, pos)
-        seedCheckbox = qt.QCheckBox()
-        seedCheckbox.text = "{:.3f}, {:.3f}, {:.3f}".format(pos[0], pos[1], pos[2])
-        if fiducialPosition == 0:
-            # First seed
-            seedCheckbox.text += " (Center)"
-            seedCheckbox.checked = False
-            # Disable
-            seedCheckbox.enabled = False
-        self.seedsContainerFrame.layout().addWidget(seedCheckbox)
-        self.addSeedButton.setChecked(False)
-        SlicerUtil.setFiducialsCursorMode(False)
-        self.refreshGUI()
-
-    def resetNodulesCheckboxes(self):
-        """
-        Remove all the seeds checkboxes for a nodule
-        @return:
-        """
-        layout = self.seedsContainerFrame.layout()
-        # Remove current nodules
-        for child in self.seedsContainerFrame.children():
-            if isinstance(child, qt.QCheckBox):
-                layout.removeWidget(child)
-
+        self.__removeFiducialsFrames__()
+        fiducialsNode = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
+        for i, (pointId, pos) in enumerate(self.logic.getSeeds(fiducialsNode)):
+            seedCheckbox = qt.QCheckBox()
+            seedCheckbox.text = "{:.3f}, {:.3f}, {:.3f}".format(pos[0], pos[1], pos[2])
+            if i == 0:
+                # First seed
+                seedCheckbox.text += " (Center)"
+                seedCheckbox.checked = False
+                # Disable
+                seedCheckbox.enabled = False
+            self.seedsContainerFrame.layout().addWidget(seedCheckbox)
+            self.seedCheckboxes.append((seedCheckbox, pointId))
 
     def showAxis(self, volume, noduleIndex, show):
         """
@@ -852,27 +789,19 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         @param noduleIndex:
         @param show: show or hide the axis
         """
-        rulerNodeParent = self.logic.getNthRulersListNode(volume, noduleIndex)
-        col = vtk.vtkCollection()
-        rulerNodeParent.GetAllChildren(col)
-
-        if col.GetNumberOfItems() == 0 and show:
+        axis = self.logic.getNthAxis(volume, noduleIndex)
+        if len(axis) == 0 and show:
             # No axis created. Create them if seed exists and we should show them
-            markupsNode = self.logic.getNthFiducialsListNode(volume, noduleIndex)
-            if markupsNode.GetNumberOfMarkups() == 0:
-                qt.QMessageBox.warning(slicer.util.mainWindow(), 'Seed not found',
-                                           'Please add at least one seed for the current nodule')
+            seeds = self.logic.getSeeds(self.logic.getNthFiducialsListNode(volume, noduleIndex))
+            if len(seeds) == 0:
+                slicer.util.warningDisplay("Please add at least one seed for the current nodule", windowTitle="Seed not found")
+                self.showAxisButton.setChecked(False)
                 return
-            # Get the coordinates of the central seed
-            pos = [0, 0, 0]
-            markupsNode.GetNthFiducialPosition(0, pos)
-            # Create rulers around the seed with maximum radius
-            self.logic.createDefaultAxis(volume, noduleIndex, pos, self.maximumRadiusSpinbox.value)
+            # Create rulers around the central seed with maximum radius
+            axis = self.logic.createDefaultAxis(volume, noduleIndex, seeds[0][1], self.maximumRadiusSpinbox.value)
 
         # Show/Hide axis
-        rulerNodeParent.GetAllChildren(col)
-        for i in range(col.GetNumberOfItems()):
-            node = col.GetItemAsObject(i)
+        for node in axis:
             node.SetDisplayVisibility(show)
 
     def runNoduleSegmentation(self):
@@ -1099,9 +1028,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
 
         for nodule in self.logic.getAllNoduleKeys(self.currentVolume):
             fidNode = self.logic.getNthFiducialsListNode(self.currentVolume, nodule)
-            for i in range(fidNode.GetNumberOfMarkups()):
-                coords = [0,0,0]
-                fidNode.GetNthFiducialPosition(i, coords)
+            for pointId, coords in self.logic.getSeeds(fidNode):
                 coords = Util.ras_to_lps(coords)
                 descr = "{}-Unknown".format(nodule)
                 if (self.currentVolume, nodule) in self.logic.lesionTypes:
@@ -1143,7 +1070,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
                 position = Util.lps_to_ras(point.coordinate)
             else:
                 position = point.coordinate
-            fidNode.AddFiducial(*position)
+            fidNode.AddControlPointWorld(vtk.vtkVector3d(*position))
         SlicerUtil.setCrosshairCursor(False)
         SlicerUtil.setFiducialsCursorMode(False)
         # coords = Util.lps_to_ras(geom.points[0].coordinate)
@@ -1242,9 +1169,20 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
     def __removeFiducialsFrames__(self):
         """ Remove all the possible fiducial frames that can remain obsolete (for example after closing a scene)
         """
-        while len(self.seedsContainerFrame.children()) > 1:
-            self.seedsContainerFrame.children()[1].hide()
-            self.seedsContainerFrame.children()[1].delete()
+        for checkbox, pointId in self.seedCheckboxes:
+            self.seedsContainerFrame.layout().removeWidget(checkbox)
+            checkbox.hide()
+            checkbox.deleteLater()
+        self.seedCheckboxes = []
+
+    def __observeSeeds__(self, fiducialsNode):
+        """ Follow the changes in the seeds of the active nodule
+        """
+        self.removeObservers(self.__onAddedSeed__)
+        self.removeObservers(self.__onSeedsModified__)
+        self.addObserver(fiducialsNode, slicer.vtkMRMLMarkupsNode.PointPositionDefinedEvent, self.__onAddedSeed__)
+        for event in (slicer.vtkMRMLMarkupsNode.PointRemovedEvent, slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent):
+            self.addObserver(fiducialsNode, event, self.__onSeedsModified__)
 
     def __saveSubReport__(self, keyName, volume, noduleIndex, sphereRadius=None):
         """ Save a report in Case Reports Widget for this case and a concrete radius
@@ -1270,12 +1208,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         # for noduleIndex in noduleKeys:
         # Read seeds
         fidNode = self.logic.getNthFiducialsListNode(volume, noduleIndex)
-        coordsList = []
-        for i in range(fidNode.GetNumberOfMarkups()):
-            coords = [0,0,0]
-            fidNode.GetNthFiducialPosition(i, coords)
-            coords = Util.ras_to_lps(coords)
-            coordsList.append(coords)
+        coordsList = [Util.ras_to_lps(coords) for pointId, coords in self.logic.getSeeds(fidNode)]
         if isTiming:
             d = self.analysisResultsTiming
             d[keyName]["CaseId"] = keyName + "_timing"
@@ -1298,22 +1231,8 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
     ############
     def enter(self):
         """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
-        # TODO: REVIEW
-        # if self.inputVolumeSelector.currentNodeID != '':
-        #     self.logic.getNthFiducialsListNode(self.inputVolumeSelector.currentNodeID, self.__onFiducialsNodeModified__)
-        #     self.logic.setActiveVolume(self.inputVolumeSelector.currentNodeID)
-
-        # if self.addSeedButton.checked:
-        #     self.setAddSeedsMode(True)
-            # if not self.timer.isActive() \
-            #         and self.logic.currentLabelmap is not None:  # Segmentation was already performed
-            #     self.timer.start(500)
-
+        self.mipViewer.enter()
         self.refreshGUI()
-
-    # def __onVolumeAddedToScene__(self, scalarNode):
-    #     if self.inputVolumeSelector.currentNode() is None:
-    #         self.inputVolumeSelector.setCurrentNode(scalarNode)
 
     def __onInputVolumeChanged__(self, node):
         """ Input volume selector changed. Create a new fiducials node if it doesn't exist yet
@@ -1334,7 +1253,8 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
             nodules = self.logic.getAllNoduleKeys(self.currentVolume)
             self.nodulesComboBox.blockSignals(True)
             self.nodulesComboBox.clear()
-            self.resetNodulesCheckboxes()
+            self.logic.hideAllNodules()
+            self.__removeFiducialsFrames__()
             for i in range(len(nodules)):
                 self.nodulesComboBox.addItem("Nodule {}".format(nodules[i]))
                 self.nodulesComboBox.setItemData(i, nodules[i])
@@ -1356,16 +1276,14 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         Jump to the slice where the first seed of the current nodule is
         """
         if self.currentNoduleIndex:
-            fids = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
-            if fids and fids.GetNumberOfFiducials() > 0:
-                coords = [0,0,0]
-                fids.GetNthFiducialPosition(0, coords)
-                SlicerUtil.jumpToSeed(coords)
+            seeds = self.logic.getSeeds(self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex))
+            if len(seeds) > 0:
+                SlicerUtil.jumpToSeed(seeds[0][1])
                 self.zoomToSeedTimer.start()
 
 
     def __onNodulesComboboxCurrentIndexChanged__(self, index):
-        self.resetNodulesCheckboxes()
+        self.__removeFiducialsFrames__()
         if index is not None and index >= 0:
             self.setActiveNodule(self.nodulesComboBox.itemData(index))
 
@@ -1399,31 +1317,29 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         else:
             SlicerUtil.setFiducialsCursorMode(False)
 
-    def __onAddedSeed__(self, vtkMRMLMarkupsFiducialNode, event):
-        """ The active fiducials node has been modified because we added or removed a fiducial
-        @param vtkMRMLMarkupsFiducialNode: Current fiducials node
+    def __onAddedSeed__(self, fiducialsNode, event):
+        """ The user has placed a seed (or it was added by the program)
+        @param fiducialsNode: Current fiducials node
         @param event:
         """
-        fiducialPosition = vtkMRMLMarkupsFiducialNode.GetNumberOfFiducials() - 1
-        self.addFiducialRow(vtkMRMLMarkupsFiducialNode, fiducialPosition)
+        self.refreshSeeds()
+        self.addSeedButton.setChecked(False)
         SlicerUtil.setFiducialsCursorMode(False)
         self.refreshGUI()
         if SlicerUtil.isOtherVolumeVisible(self.currentVolume.GetID()):
             slicer.util.warningDisplay("Please note that the input volume selected ({}) is different from the one "
             "that you are actually watching".format(self.currentVolume.GetName()))
 
-    def __onRemoveSeedsButtonClicked__(self):
-        numSeeds = len(self.seedsContainerFrame.children())
-        fiducialsNode = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
+    def __onSeedsModified__(self, fiducialsNode, event):
+        """ Some of the seeds were moved or removed
+        """
+        self.refreshSeeds()
 
-        # Navigate the list in reverse order so that when a Markup is removed, the previous indexes are
-        # not changed and there's no need to recalculate the index with each deletion
-        for i in range(numSeeds-1, 1, -1):
-            if self.seedsContainerFrame.children()[i].checked:
-                # Remove Markup
-                fiducialsNode.RemoveMarkup(i-1)
-                # Remove checkbox
-                self.seedsContainerFrame.children()[i].delete()
+    def __onRemoveSeedsButtonClicked__(self):
+        fiducialsNode = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
+        # The list of checkboxes is created again every time that a seed is removed
+        for pointId in [pointId for checkbox, pointId in self.seedCheckboxes if checkbox.checked]:
+            fiducialsNode.RemoveNthControlPoint(fiducialsNode.GetNthControlPointIndexByID(pointId))
 
     def __onShowAxisButtonClicked__(self):
         """
@@ -1434,20 +1350,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
     def __onSegmentButtonClicked__(self):
         self.segmentButton.setEnabled(False)
         self.runNoduleSegmentation()
-
-    def __onFiducialCheckClicked__(self, checkBox):
-        """ Click in one of the checkboxes that is associated with every fiducial
-        @param checkBox: checkbox that has been clicked
-        @return:
-        """
-        n = int(checkBox.objectName)
-        logic = slicer.modules.markups.logic()
-        fiducialsNode = SlicerUtil.getNode(logic.GetActiveListID())
-        fiducialsNode.SetNthFiducialSelected(n, checkBox.checked)
-        fiducialsNode.SetNthFiducialVisibility(n, checkBox.checked)
-        # If selected, go to this markup
-        if checkBox.checked:
-            logic.JumpSlicesToNthPointInMarkup(fiducialsNode.GetID(), n, True)
 
     def __onLesionTypeChanged__(self, button):
         self.logic.lesionTypes[(self.currentVolume, self.currentNoduleIndex)] = self.lesionTypeRadioButtonGroup.checkedId()
@@ -1470,14 +1372,10 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
         self.__onThresholdSegmentationChanged__(forceRefresh=True)
         self.progressBar.hide()
 
-        # Center the volume in the first visible seed
-        fidNode = self.logic.getNthFiducialsListNode(self.currentVolume, noduleIndex)
-        for i in range(fidNode.GetNumberOfMarkups()):
-            if fidNode.GetNthFiducialVisibility(i):
-                coords = [0,0,0]
-                fidNode.GetNthFiducialPosition(i, coords)
-                break
-        SlicerUtil.jumpToSeed(coords)
+        # Center the volume in the first seed
+        seeds = self.logic.getSeeds(self.logic.getNthFiducialsListNode(currentVolume, noduleIndex))
+        if len(seeds) > 0:
+            SlicerUtil.jumpToSeed(seeds[0][1])
         self.segmentButton.setEnabled(True)
 
         # Show the radiomics section as soon as ANY nodule has been segmented, as
@@ -1514,9 +1412,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
     def __onShowSphereCheckboxClicked__(self, buttonId):
         self.__showSphere__(buttonId)
 
-    def __onSaveSegmentationResultsClicked__(self):
-        self.saveCurrentSeedsToXML()
-
     def __onSaveTimeCostCheckboxClicked__(self, checked):
         self.logic.printTiming = (checked == 2)
 
@@ -1530,9 +1425,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
                         self.runAnalysis(self.currentVolume, nodule)
         else:
             self.runAnalysis(self.currentVolume, self.currentNoduleIndex)
-
-    def __onLoadNoduleSegmentationButtonClicked__(self):
-        pass
 
     def __onRemoveNoduleButtonClicked__(self):
         if  qt.QMessageBox.question(slicer.util.mainWindow(), "Remove nodule?",
@@ -1548,25 +1440,23 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget):
 
     def exit(self):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
-        # Disable chekbox of fiducials so that the cursor is not in "fiducials mode" forever if the
-        # user leaves the module
-        # self.timer.stop()
-        # self.setAddSeedsMode(False)
-        pass
+        self.zoomToSeedTimer.stop()
+        # The user could be placing a seed
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        fiducialsNode = self.logic.getNthFiducialsListNode(self.currentVolume, self.currentNoduleIndex)
+        if fiducialsNode is not None and selectionNode.GetActivePlaceNodeID() == fiducialsNode.GetID():
+            SlicerUtil.setFiducialsCursorMode(False)
+        self.addSeedButton.setChecked(False)
+        self.mipViewer.exit()
 
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
-        # self.timer.stop()
-        #self.setAddSeedsMode(False)
+        self.zoomToSeedTimer.stop()
+        self.removeObservers()
+        self.logic.cleanup()
+        self.mipViewer.cleanup()
         self.reportsWidget.cleanup()
         self.reportsWidget = None
-    # def updateFeatureParameterDict(self, intValue, featureWidget):
-    #     featureName = featureWidget.getName()
-    #     self.featureParametersDict[featureName].update(featureWidget.getParameterDict())
-    #
-    # def updateFeatureClassParameterDict(self, intValue, featureClassWidget):
-    #     featureClassName = featureClassWidget.getName()
-    #     self.featureClassParametersDict[featureClassName].update(featureClassWidget.getParameterDict())
 
 
 #############################
@@ -1608,6 +1498,13 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         self.marchingCubesFilters = {}     # Dictionary of thresholds for each nodule in a particular volume
 
         self.printTiming = SlicerUtil.IsDevelopment
+
+        # Axis of the nodules. The roles are W_n, H_n and D_n, where n is the index of the nodule
+        self.rulers = VolumeRulers("CIP_LesionModel", "Nodules axis")
+
+    def cleanup(self):
+        """ This should be called when the logic is not going to be used any more """
+        self.rulers.removeObservers()
 
     @property
     def __PREFIX_INPUTVOLUME__(self):
@@ -1748,7 +1645,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
     def addNewNodule(self, vtkMRMLScalarVolumeNode):
         """
-        Create all the hierarchy nodes needed to store the information for a new nodule (markups, rulers, etc)
+        Create all the hierarchy nodes needed to store the information for a new nodule (markups, etc)
         @param vtkMRMLScalarVolumeNode: vtkMRMLScalarVolumeNode
         @return: SubjectHierarchyItem folder id associated to the node, once that all the subhierarchy has been created
         """
@@ -1774,13 +1671,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         fidNode = self._createFiducialsListNode_(vtkMRMLScalarVolumeNode, noduleIndex)
         # Move it to the right place in the hierarchy
         self.setNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex, fidNode)
-
-        # Create the Annotations Ruler hierarchy for the three rulers
-        annotRulersNode = self._createRulersNode_(vtkMRMLScalarVolumeNode, noduleIndex)
-        # Create a folder that will be associated with the rulers hierarchy
-        #rulersItem = shNode.CreateItem(hierNoduleFolder, annotRulersNode)
-        # Move it to the right place
-        self.setNthRulersListNode(vtkMRMLScalarVolumeNode, noduleIndex, annotRulersNode)
 
         # Return the root nodule node
         return hierNoduleFolder
@@ -1952,27 +1842,42 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         nodeName = "{}_Fiducials_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
         return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, vtkMRMLMarkupsFiducialNode, nodeName)
 
-    def getNthRulersListNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
+    def getSeeds(self, fiducialsNode):
         """
-        Get the current annotation rulers hierarchy node for the specified volume and index of nodule
-        @param vtkMRMLScalarVolumeNode: volume node
-        @param noduleIndex:  number of nodule (starting at 1)
-        @return: vtkMRMLAnnotationHierarchyNode or None
+        Get the seeds of a nodule. The point that the user is placing in this moment is not included
+        @param fiducialsNode: node with the seeds, or None
+        @return: list of tuples (id of the control point, [RAS coordinates])
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                                                 "{}_Rulers_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
+        seeds = []
+        if fiducialsNode is not None:
+            for i in range(fiducialsNode.GetNumberOfControlPoints()):
+                if fiducialsNode.GetNthControlPointPositionStatus(i) == slicer.vtkMRMLMarkupsNode.PositionDefined:
+                    coords = [0.0, 0.0, 0.0]
+                    fiducialsNode.GetNthControlPointPositionWorld(i, coords)
+                    seeds.append((fiducialsNode.GetNthControlPointID(i), coords))
+        return seeds
 
-    def setNthRulersListNode(self, vtkMRMLScalarVolumeNode, noduleIndex, vtkMRMLAnnotationHierarchyNode):
+    def getNthAxis(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
-        Set the current annotation rulers hierarchy node for the specified volume and index of nodule
+        Get the rulers with the axis of a nodule (width, height and depth)
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex:  number of nodule (starting at 1)
-        @param vtkMRMLAnnotationHierarchyNode: rulers node to set
-        @return: True (everything ok) or False
+        @return: list of vtkMRMLMarkupsLineNode. It is empty if the axis have not been created
         """
-        nodeName = "{}_Rulers_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, vtkMRMLAnnotationHierarchyNode, nodeName)
+        nodes = [self.rulers.find(vtkMRMLScalarVolumeNode, "{}_{}".format(axis, noduleIndex)) for axis in ("W", "H", "D")]
+        return [node for node in nodes if node is not None]
+
+    def hideAllNodules(self):
+        """ Hide the seeds, the axis and the model of all the nodules of all the volumes
+        """
+        self.rulers.hideAll()
+        for volume in SlicerUtil.getNodesByClass("vtkMRMLScalarVolumeNode"):
+            for node in self.getAllFiducialNodes(volume):
+                node.SetDisplayVisibility(False)
+            for noduleIndex in self.getAllNoduleKeys(volume):
+                model = self.getNthNoduleModelNode(volume, noduleIndex)
+                if model is not None:
+                    model.SetDisplayVisibility(False)
 
     def getNthNoduleLabelmapNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -2107,25 +2012,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
                     fidNodes.append(node)
         return fidNodes
 
-    def getAllRulerChildNodes(self, vtkMRMLScalarVolumeNode):
-        """
-        Get a list of Ruler nodes for all the current nodules.
-        Please note that this method will return the parents (vtkMRMLAnnotationHierarchyNode), not the children
-        ruler nodes (vtkMRMLAnnotationRulerNodes)
-        @return: list of vtkMRMLAnnotationHierarchyNode nodes
-        """
-        nodulesParent = self.getRootNodulesFolderSubjectHierarchyItem(vtkMRMLScalarVolumeNode, createIfNotExist=False)
-        numberOfNodules = nodulesParent.GetNumberOfChildrenNodes()
-        rulerNodes = []
-        for i in range(numberOfNodules):
-            # Get the node folder
-            node = nodulesParent.GetNthChildNode(i)
-            # Loop over the nodule folder children
-            for j in range(node.GetNumberOfChildrenNodes()):
-                if isinstance(node.GetNthChildNode(j).GetAssociatedNode(), slicer.vtkMRMLAnnotationHierarchyNode):
-                    rulerNodes.append(node.GetNthChildNode(j).GetAssociatedNode())
-        return rulerNodes
-
     def getNumberOfFiducials(self, volumeId, noduleIndex):
         """ Get the number of fiducials currently set for this volume
         @param volumeId:
@@ -2133,7 +2019,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         """
         fid = self.getNthFiducialsListNode(volumeId, noduleIndex)
         if fid:
-            return fid.GetNumberOfMarkups()
+            return len(self.getSeeds(fid))
         return 0  # Error
 
     ##############################
@@ -2174,7 +2060,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
         self.invokedCLI = False  # Semaphore to avoid duplicated events
 
-        module = slicer.modules.generatelesionsegmentation
+        module = SlicerUtil.getCLIModule("GenerateLesionSegmentation")
         result = slicer.cli.run(module, None, parameters)
 
         # Observer when the state of the process is modified. Replace the "event" parameter (unused) with the nodule index
@@ -2197,8 +2083,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         # Invalidate distances (the nodule is going to change)
         self.__invalidateDistances__(vtkMRMLScalarVolumeNode, noduleIndex)
         # Refresh 3D view
-        viewNode = SlicerUtil.getNode('vtkMRMLViewNode*')
-        viewNode.Modified()
+        for viewNode in SlicerUtil.getNodesByClass("vtkMRMLViewNode"):
+            viewNode.Modified()
 
     def getCurrentDistanceMap(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """ Calculate the distance map to the centroid for the current labelmap volume.
@@ -2278,6 +2164,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         if not node:
             return False
 
+        for ruler in self.getNthAxis(vtkMRMLScalarVolumeNode, noduleIndex):
+            self.rulers.remove(ruler)
         shNode = self.shSceneNode
         shNode.RemoveItem(node)
         return True
@@ -2289,47 +2177,26 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param noduleIndex: nodule index
         @param seedPosition: 3 coordinates list
         @param maxRadius: optional length of the axis
+        @return: list with the three rulers
         """
         if not vtkMRMLScalarVolumeNode:
-            return
-
-        rulersParentNode = self.getNthRulersListNode(vtkMRMLScalarVolumeNode, noduleIndex)
-        if not rulersParentNode:
-            print ("No rulers parent node found")
-            return
+            return []
 
         if maxRadius is None:
             maxRadius = self.getMaxRadius(vtkMRMLScalarVolumeNode)
 
-        annotationsLogic = slicer.modules.annotations.logic()
-        annotationsLogic.SetActiveHierarchyNodeID(rulersParentNode.GetID())
-
-        # Axis 1 (width)
-        position1 = [seedPosition[0] - maxRadius, seedPosition[1], seedPosition[2], 0]
-        position2 = [seedPosition[0] + maxRadius, seedPosition[1], seedPosition[2], 0]
-        node = slicer.mrmlScene.CreateNodeByClass('vtkMRMLAnnotationRulerNode')
-        node.SetPositionWorldCoordinates1(position1)
-        node.SetPositionWorldCoordinates2(position2)
-        node.SetName("W")
-        slicer.mrmlScene.AddNode(node)
-
-        # Axis 2 (height)
-        position1 = [seedPosition[0], seedPosition[1] - maxRadius, seedPosition[2], 0]
-        position2 = [seedPosition[0], seedPosition[1] + maxRadius, seedPosition[2], 0]
-        node = slicer.mrmlScene.CreateNodeByClass('vtkMRMLAnnotationRulerNode')
-        node.SetPositionWorldCoordinates1(position1)
-        node.SetPositionWorldCoordinates2(position2)
-        node.SetName("H")
-        slicer.mrmlScene.AddNode(node)
-
-        # Axis 3 (depth)
-        position1 = [seedPosition[0], seedPosition[1], seedPosition[2] - maxRadius, 0]
-        position2 = [seedPosition[0], seedPosition[1], seedPosition[2] + maxRadius, 0]
-        node = slicer.mrmlScene.CreateNodeByClass('vtkMRMLAnnotationRulerNode')
-        node.SetPositionWorldCoordinates1(position1)
-        node.SetPositionWorldCoordinates2(position2)
-        node.SetName("D")
-        slicer.mrmlScene.AddNode(node)
+        folder = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
+        nodes = []
+        # Axis 1 (width), axis 2 (height) and axis 3 (depth)
+        for i, axis in enumerate(("W", "H", "D")):
+            position1, position2 = list(seedPosition), list(seedPosition)
+            position1[i] -= maxRadius
+            position2[i] += maxRadius
+            node, isNew = self.rulers.getOrCreate(vtkMRMLScalarVolumeNode, "{}_{}".format(axis, noduleIndex), axis,
+                                                  parentItemID=folder)
+            self.rulers.setEndpoints(node, position1, position2)
+            nodes.append(node)
+        return nodes
 
     def getAxisStringRepr(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -2342,22 +2209,13 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param noduleIndex:
         @return: string
         """
-        parent = self.getNthRulersListNode(vtkMRMLScalarVolumeNode, noduleIndex)
-        if not parent:
+        endpoints = [self.rulers.getEndpoints(node) for node in self.getNthAxis(vtkMRMLScalarVolumeNode, noduleIndex)]
+        if len(endpoints) < 3 or None in endpoints:
+            # There are no axis, or the user removed some of the points
             return ""
         s = "["
-        pos1 = [0, 0, 0, 0]
-        pos2 = [0, 0, 0, 0]
-        col = vtk.vtkCollection()
-        parent.GetAllChildren(col)
-        if col.GetNumberOfItems() < 3:
-            # Wrong case
-            return ""
-        for i in range(3):
-            axis = col.GetItemAsObject(i)
-            axis.GetPositionWorldCoordinates1(pos1)
+        for i, (pos1, pos2) in enumerate(endpoints):
             s += "[W{}1:{},{},{}],".format(i, pos1[0], pos1[1], pos1[2])
-            axis.GetPositionWorldCoordinates2(pos2)
             s += "[W{}2:{},{},{}]]".format(i, pos2[0], pos2[1], pos2[2])
         return s
 
@@ -2370,39 +2228,18 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param onModifiedCallback: function that will be connected to node's "ModifiedEvent"
         @return: Fiducials node
         """
-        markupsLogic = slicer.modules.markups.logic()
         fiducialsNodeName="{}_Fiducials_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        fiducialsNodeID = markupsLogic.AddNewFiducialNode(fiducialsNodeName, slicer.mrmlScene)
-        fiducialsNode = SlicerUtil.getNode(fiducialsNodeID)
-        # Make the new fiducials node the active one
-        # markupsLogic.SetActiveListID(fiducialsNode)
+        fiducialsNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", fiducialsNodeName)
+        # Make sure that the node name is correct, because the scene adds a suffix if the name is already in use
+        fiducialsNode.SetName(fiducialsNodeName)
+        fiducialsNode.CreateDefaultDisplayNodes()
         # Hide any text from all the fiducials
-        fiducialsNode.SetMarkupLabelFormat('')
+        fiducialsNode.SetControlPointLabelFormat('')
         displayNode = fiducialsNode.GetDisplayNode()
-        # displayNode.SetColor([1,0,0])
-        displayNode.SetSelectedColor([1, 0, 0])
+        displayNode.SetSelectedColor(1, 0, 0)
         displayNode.SetGlyphScale(2)
-        displayNode.SetGlyphType(8)  # Diamond shape (I'm so cool...)
-        # Add observer when specified
-        # if onModifiedCallback is not None:
-        #     # The callback function will be invoked when the fiducials node is modified
-        #     fiducialsNode.AddObserver("ModifiedEvent", onModifiedCallback)
-
-        # Node created succesfully
+        displayNode.SetGlyphType(slicer.vtkMRMLMarkupsDisplayNode.Diamond2D)
         return fiducialsNode
-
-    def _createRulersNode_(self, vtkMRMLScalarVolumeNode, noduleIndex):
-        """
-        Create a rulers hierarchy node to store the three rulers belonging to a nodule
-        @return: created vtkMRMLAnnotationHierarchyNode
-        """
-        annotationsLogic = slicer.modules.annotations.logic()
-        rootHierarchyNode = SlicerUtil.getRootAnnotationsNode()
-        annotationsLogic.SetActiveHierarchyNodeID(rootHierarchyNode.GetID())
-        annotationsLogic.AddHierarchy()
-        hierarchyNode = SlicerUtil.getNode(annotationsLogic.GetActiveHierarchyNodeID())
-        hierarchyNode.SetName("{}_Rulers_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-        return hierarchyNode
 
     def __onNoduleSegmentationCLIStateUpdated__(self, caller, vtkMRMLScalarVolumeNode, noduleIndex, callbackFunctionWhenFinished=None):
         """ Event triggered when the CLI status changes
@@ -2464,11 +2301,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             currentModelNode.SetName("{}_NoduleModel_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
             # Set the model to the right subject hierarchy node
             self.setNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex, currentModelNode)
-            # Create a DisplayNode and associate it to the model, in order that transformations can work properly
-            displayNode = slicer.vtkMRMLModelDisplayNode()
-            displayNode.SetColor((0.255, 0.737, 0.851))
-            slicer.mrmlScene.AddNode(displayNode)
-            currentModelNode.AddAndObserveDisplayNodeID(displayNode.GetID())
+            currentModelNode.GetDisplayNode().SetColor(0.255, 0.737, 0.851)
 
         if callbackFunction is not None:
             # Delegate the responsibility of updating the models with a chosen threshold (regular case)
@@ -2483,9 +2316,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             currentModelNode.ApplyTransformMatrix(transformMatrix)
             # Center the 3D view in the seed/s
             layoutManager = slicer.app.layoutManager()
-            threeDWidget = layoutManager.threeDWidget(0)
-            threeDView = threeDWidget.threeDView()
-            threeDView.resetFocalPoint()
+            if layoutManager is not None and layoutManager.threeDViewCount > 0:
+                layoutManager.threeDWidget(0).threeDView().resetFocalPoint()
 
     def __invalidateDistances__(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """ Invalidate the current nodule centroid, distance maps, etc.
@@ -2501,44 +2333,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         for node in self.getAllSphereLabelmapNodes(vtkMRMLScalarVolumeNode, noduleIndex):
             slicer.mrmlScene.RemoveNode(node)
 
-
-    def __createLabelmapSphereVolume__(self, vtkMRMLScalarVolumeNode, noduleIndex, radius):
-        """ Create a Labelmap volume cloning the current global labelmap with the ROI sphere for visualization purposes
-        @param labelmap: working labelmap
-        @param noduleIndex: current nodule index
-        @param radius: radius of the sphere (used for naming the volume)
-        @return: volume created
-        """
-        labelmap = self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex)
-        node = SlicerUtil.cloneVolume(labelmap, "{}_SphereLabelmap_r{0}".format(vtkMRMLScalarVolumeNode.GetName(), radius))
-        arr = slicer.util.array(node.GetID())
-        arr[:] = slicer.util.array(labelmap.GetID())
-        node.GetImageData().Modified()
-        # Set a different colormap for visualization purposes
-        colorNode = slicer.util.getFirstNodeByClassByName("vtkMRMLColorTableNode", "HotToColdRainbow")
-        displayNode = node.GetDisplayNode()
-        displayNode.SetAndObserveColorNodeID(colorNode.GetID())
-        return node
-
-    def __onAnnotationsHierarchyNodeModified__(self, vtkMRMLAnnotationHierarchyNode, event):
-        """ Observe when a new ruler has been added to the hierarchy and place it in the right
-        position in the SubjectHiearchyTree
-        @param caller:
-        @param event:
-        @return:
-        """
-        # children = vtk.vtkCollection()
-        # vtkMRMLAnnotationHierarchyNode.GetAllChildren(children)
-        # for i in range(children.GetNumberOfItems()):
-        #     rulerNode = children.GetItemAsObject(i)
-        #     # Get the SHN corresponding to the ruler node
-        #     shNode = self.shSceneNode
-        #     rulerSHNode = shNode.GetItemByDataNode(rulerNode)
-        #     # Get the SHN for the Hierarchy
-        #     parentSHNode = shNode.GetItemByDataNode(vtkMRMLAnnotationHierarchyNode)
-        #     # Set the parent
-        #     rulerSHNode.SetParentNodeID(parentSHNode.GetID())
-        pass
 
 #############################
 # CIP_LesionModel
