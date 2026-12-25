@@ -6,6 +6,7 @@ from collections import OrderedDict
 
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.logic import Util
@@ -42,8 +43,7 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         from functools import partial
         def __onNodeAddedObserver__(self, caller, eventId, callData):
             """Node added to the Slicer scene"""
-            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' \
-                    and slicer.util.mainWindow().moduleSelector().selectedModule == self.moduleName:
+            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and self.isEntered:
                 self.__onNewVolumeLoaded__(callData)
             # elif callData.GetClassName() == 'vtkMRMLLabelMapVolumeNode':
             #     self.__onNewLabelmapLoaded__(callData)
@@ -52,6 +52,8 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
         self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
         self.additionalFileTypes = OrderedDict()
+        self.observers = []
+        self.isEntered = False      # The module is the one that is displayed
 
         self.customFileName = None
 
@@ -178,6 +180,13 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
         # Extra Connections
         self._createSceneObservers_()
+        # When the module is reloaded, Slicer does not call "enter" although the module is displayed
+        qt.QTimer.singleShot(0, self._enterIfSelected_)
+
+    def _enterIfSelected_(self):
+        if not self.isEntered and self.observers and slicer.util.mainWindow() is not None \
+                and slicer.util.selectedModule() == self.moduleName:
+            self.enter()
 
     def _createSceneObservers_(self):
         """
@@ -302,10 +311,8 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
     ## EVENTS
     def enter(self):
         """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
+        self.isEntered = True
         self.blockNodeEvents = False
-        # if len(self.observers) == 0:
-        #     self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAddedObserver__))
-        #     self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__))
         SlicerUtil.setFiducialsCursorMode(True, True)
 
         if self.volumeSelector.currentNodeId != "":
@@ -315,20 +322,18 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
     def exit(self):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
-        try:
-            self.blockNodeEvents = True
-            SlicerUtil.setFiducialsCursorMode(False)
-        except:
-            pass
+        self.isEntered = False
+        self.blockNodeEvents = True
+        SlicerUtil.setFiducialsCursorMode(False)
 
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
-        try:
-            for observer in self.observers:
-                slicer.mrmlScene.RemoveObserver(observer)
-                self.observers.remove(observer)
-        except:
-            pass
+        if self.isEntered:
+            self.exit()
+        for observer in self.observers:
+            slicer.mrmlScene.RemoveObserver(observer)
+        self.observers = []
+        self.logic.removeObservers()
 
     def __onNewVolumeLoaded__(self, newVolumeNode):
         """ Added a new node in the scene
@@ -374,13 +379,21 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
     def __onSceneClosed__(self, arg1, arg2):
         self.currentVolumeLoaded = None
+        self.logic.removeObservers()
         self._initLogic_()
+
+    def updateState(self):
+        """ Refresh the GUI and activate the list where the fiducials will be added.
+        This base module does not have any types. It must be implemented by child classes"""
+        pass
+
 #
 # CIP_PointsLabellingLogic
 #
-class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic):
+class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
+        VTKObservationMixin.__init__(self)
         self._params_ = None
         self.markupsLogic = slicer.modules.markups.logic()
 
@@ -463,7 +476,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic):
                 # Try default mode (RAS)
                 coord = point.coordinate
             # Add the fiducial
-            fidListNode.AddFiducial(coord[0], coord[1], coord[2], self.getMarkupLabel(typesList))
+            fidListNode.AddControlPoint(coord[0], coord[1], coord[2], self.getMarkupLabel(typesList))
 
     def getPointMetadataFromFiducialDescription(self, description):
         """
@@ -514,10 +527,10 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic):
 
         for fidListNode in slicer.util.getNodes("{0}_fiducials_*".format(volume.GetName())).values():
             # Get all the markups
-            for i in range(fidListNode.GetNumberOfMarkups()):
-                fidListNode.GetNthFiducialPosition(i, pos)
+            for i in range(fidListNode.GetNumberOfControlPoints()):
+                fidListNode.GetNthControlPointPosition(i, pos)
                 # Get the type from the description (region will always be 0)
-                desc = fidListNode.GetNthMarkupDescription(i)
+                desc = fidListNode.GetNthControlPointDescription(i)
                 # Switch coordinates from RAS to LPS
                 lps_coords = Util.ras_to_lps(list(pos))
                 pointMetadata = self.getPointMetadataFromFiducialDescription(desc)
@@ -554,7 +567,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic):
         fiducialsList = slicer.mrmlScene.GetNodeByID(self.markupsLogic.GetActiveListID())
         if fiducialsList is not None:
             # Remove the last fiducial
-            fiducialsList.RemoveMarkup(fiducialsList.GetNumberOfMarkups()-1)
+            fiducialsList.RemoveNthControlPoint(fiducialsList.GetNumberOfControlPoints()-1)
         self.savedVolumes[self.currentVolumeId] = False
 
     def isVolumeSaved(self, volumeName):

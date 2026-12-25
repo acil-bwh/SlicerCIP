@@ -3,17 +3,12 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
-from CIP_PointsLabelling import CIP_PointsLabelling, CIP_PointsLabellingWidget, CIP_PointsLabellingLogic
-# Note: this is necessary in development because of the python path dependency
-# try:
-#     from CIP_PointsLabelling import CIP_PointsLabelling, CIP_PointsLabellingWidget, CIP_PointsLabellingLogic
-# except:
-#     import inspect
-#     path = os.path.dirname(inspect.getfile(inspect.currentframe()))
-#     path = os.path.normpath(os.path.join(path, '../CIP_PointsLabelling'))        # We assume that CIP_Common is a sibling folder of the one that contains this module
-#     sys.path.append(path)
-#     from CIP_PointsLabelling import CIP_PointsLabelling, CIP_PointsLabellingWidget, CIP_PointsLabellingLogic
 
+# The base module is in the same folder in the installed extension, but in another one when the module is loaded from the source code
+_pointsLabellingPath_ = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "CIP_PointsLabelling")
+if os.path.isdir(_pointsLabellingPath_) and _pointsLabellingPath_ not in sys.path:
+    sys.path.insert(0, _pointsLabellingPath_)
+from CIP_PointsLabelling import CIP_PointsLabelling, CIP_PointsLabellingWidget, CIP_PointsLabellingLogic
 from CIP_ParenchymaSubtypeTrainingLogic.SubtypingParameters import SubtypingParameters
 
 
@@ -29,11 +24,12 @@ class CIP_ParenchymaSubtypeTraining(CIP_PointsLabelling):
         ScriptedLoadableModule.__init__(self, parent)
         self.parent.title = "Parenchyma Subtype Training"
         self.parent.categories = SlicerUtil.CIP_ModulesCategory
-        self.parent.dependencies = [SlicerUtil.CIP_ModuleName, "CIP_PointsLabelling"]
+        # CIP_PointsLabelling is used only as a python library, so the module itself does not have to be loaded in Slicer
+        self.parent.dependencies = [SlicerUtil.CIP_ModuleName]
         self.parent.contributors = ["Jorge Onieva (jonieva@bwh.harvard.edu)", "Applied Chest Imaging Laboratory",
                                     "Brigham and Women's Hospital"]
         self.parent.helpText = """Training parenchyma subtypes done quickly by an expert<br>
-        +A quick tutorial of the module can be found <a href='ttps://chestimagingplatform.org/files/chestimagingplatform/files/parenchymasubtypetraining_tutorial.pdf'>here</a>"""
+        +A quick tutorial of the module can be found <a href='https://chestimagingplatform.org/files/chestimagingplatform/files/parenchymasubtypetraining_tutorial.pdf'>here</a>"""
         self.parent.acknowledgementText = SlicerUtil.ACIL_AcknowledgementText
 
 
@@ -142,9 +138,6 @@ class CIP_ParenchymaSubtypeTrainingWidget(CIP_PointsLabellingWidget):
                                                self.__onSecondaryRadioButtonClicked__)
 
         self.updateState()
-
-    def cleanup(self):
-        pass
 
     def updateState(self):
         """ Refresh the markups state, activate the right fiducials list node (depending on the
@@ -276,7 +269,7 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         displayNode.SetTextScale(2)
 
         # Add an observer when a new markup is added
-        fidNode.AddObserver(fidNode.PointPositionDefinedEvent, self.onMarkupAdded)
+        self.addObserver(fidNode, fidNode.PointPositionDefinedEvent, self.onMarkupAdded)
 
         return fidNode
 
@@ -308,7 +301,7 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
             self.currentVolumeId = volumeNode.GetID()
             self.currentTypesList = typesList
             # Mark the node list as the active one
-            self.markupsLogic.SetActiveListID(fid)
+            self.markupsLogic.SetActiveList(fid)
             return fid
 
     def getPointMetadataFromFiducialDescription(self, description):
@@ -374,20 +367,20 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         """
         label = self.getMarkupLabel(self.currentTypesList)
         # Get the last added markup (there is no index in the event!)
-        n = markupListNode.GetNumberOfFiducials()
+        n = markupListNode.GetNumberOfControlPoints()
         # Change the label
-        markupListNode.SetNthMarkupLabel(n - 1, label)
+        markupListNode.SetNthControlPointLabel(n - 1, label)
         # Use the description to store the type of the fiducial that will be saved in
         # the GeometryTopolyData object
         currentTypeId = self.getTypeId(self.currentTypesList)
         currentSubTypeId = self.getSubtypeId(self.currentTypesList)
         currentRegionId = self.getRegionId(self.currentTypesList)
         currentArtifactId = self.getArtifactId(self.currentTypesList)
-        markupListNode.SetNthMarkupDescription(n - 1,
-                                               "{}_{}_{}".format(
-                                                   self.getEffectiveType(currentTypeId, currentSubTypeId),
-                                                   currentRegionId,
-                                                   currentArtifactId))
+        markupListNode.SetNthControlPointDescription(n - 1,
+                                                     "{}_{}_{}".format(
+                                                         self.getEffectiveType(currentTypeId, currentSubTypeId),
+                                                         currentRegionId,
+                                                         currentArtifactId))
         # Markup added. Mark the current volume as state modified
         self.savedVolumes[self.currentVolumeId] = False
 
