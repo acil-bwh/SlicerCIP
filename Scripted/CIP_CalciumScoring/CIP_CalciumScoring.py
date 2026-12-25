@@ -1,4 +1,6 @@
 from collections import OrderedDict
+import os
+import shutil
 import vtk, qt, ctk, slicer
 import numpy as np
 import SimpleITK as sitk
@@ -574,6 +576,10 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
             self.labelsNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "Calcium lesions")
             sitkUtils.PushVolumeToSlicer(relabelImage, targetNode=self.labelsNode)
             self.labelsNode.SetAndObserveTransformNodeID(self.volumeNode.GetTransformNodeID())
+            # The list of lesions is not saved with the scene, and the module would not recognize its labelmap and its models
+            self.labelsNode.SetSaveWithScene(False)
+            if self.labelsNode.GetDisplayNode() is not None:
+                self.labelsNode.GetDisplayNode().SetSaveWithScene(False)
 
             count = 0
             self.numberOfLargeLesions = 0
@@ -628,7 +634,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
                     
                 modelNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", "Calcium lesion {}".format(count + 1))
                 modelNode.SetAndObserveTransformNodeID(self.volumeNode.GetTransformNodeID())
+                modelNode.SetSaveWithScene(False)
                 dnode = slicer.vtkMRMLModelDisplayNode()
+                dnode.SetSaveWithScene(False)
                 slicer.mrmlScene.AddNode(dnode)
                 modelNode.AddAndObserveDisplayNodeID(dnode.GetID())
                 modelNode.SetAndObservePolyData(poly)
@@ -874,6 +882,29 @@ class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
         self.assertEqual(self.widget.volumeNode.GetName(), "roi1")
         self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLMarkupsROINode"), 1)
         self.assertEqual(self.widget.roiNode.GetNodeReferenceID(self.widget.ROI_VOLUME_REFERENCE_ROLE), self.widget.volumeNode.GetID())
+
+    def test_savedScene(self):
+        """ The lesions are temporary: they would be displayed next to the new ones, and they would not be in the list """
+        self.update(self.createVolumeWith4Lesions("saved"))
+        folder = slicer.util.tempDirectory()
+        try:
+            path = os.path.join(folder, "scene.mrb")
+            self.assertTrue(slicer.util.saveScene(path))
+            slicer.mrmlScene.Clear(0)
+            slicer.util.loadScene(path)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        slicer.app.processEvents()
+
+        def getNames(className):
+            return [node.GetName() for node in slicer.util.getNodesByClass(className) if node.GetName().startswith("Calcium")]
+        self.assertEqual(self.widget.volumeNode.GetName(), "saved")
+        self.assertEqual(self.getRows(), [])
+        self.assertEqual(getNames("vtkMRMLModelNode") + getNames("vtkMRMLLabelMapVolumeNode"), [])
+        self.assertEqual(getNames("vtkMRMLMarkupsROINode"), ["Calcium ROI"])
+        self.widget.updateButton.click()
+        self.assertEqual(len(self.getRows()), 4)
+        self.assertEqual(getNames("vtkMRMLModelNode"), ["Calcium lesion {}".format(i) for i in range(1, 5)])
 
     def test_transformedVolume(self):
         """ The position of the volume does not modify the scores, and the models are displayed over the volume """
