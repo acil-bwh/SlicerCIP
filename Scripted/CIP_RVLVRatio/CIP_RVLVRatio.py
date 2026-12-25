@@ -45,13 +45,21 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         from functools import partial
         def __onNodeAddedObserver__(self, caller, eventId, callData):
             """Node added to the Slicer scene"""
-            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' \
-                    and slicer.util.mainWindow().moduleSelector().selectedModule == self.moduleName:    # Current module visible
+            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and not slicer.mrmlScene.IsImporting():
                 self.volumeSelector.setCurrentNode(callData)
                 SlicerUtil.changeContrastWindow(350, 40)
 
         self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
         self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
+
+        def __onNodeRemovedObserver__(self, caller, eventId, callData):
+            """Node removed from the Slicer scene"""
+            if callData.IsA(VolumeRulers.LINE_CLASS) and not slicer.mrmlScene.IsBatchProcessing():
+                # The user could have removed a ruler in another panel
+                self.refreshTextboxes()
+
+        self.__onNodeRemovedObserver__ = partial(__onNodeRemovedObserver__, self)
+        self.__onNodeRemovedObserver__.CallDataType = vtk.VTK_OBJECT
 
     def setup(self):
         """This is called one time when the module GUI is initialized
@@ -244,6 +252,10 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         self.saveStateBeforeEnteringModule()
         self.preventSavingState = True
 
+        if getattr(self.parent, "isEntered", False):
+            # The module has been reloaded while it was open. Slicer does not call to enter in this case
+            self.enter()
+
     def enter(self):
         """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
         # Save state
@@ -257,8 +269,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
             SlicerUtil.displayBackgroundVolume(volumeId)
             # Show the current rulers (if existing)
             self.logic.rulersVisible(volumeId, visible=True)
-        self.logic.observeRulers(volumeId, self.onRulerUpdated)
-        self.refreshTextboxes()
+        self.updateRulers()
 
         # This module always works in Axial
         SlicerUtil.changeLayoutToAxial()
@@ -397,8 +408,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
 
         selectedStructure = self.getCurrentSelectedStructure()
         if selectedStructure == self.logic.NONE:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), 'Review structure',
-                'Please select RV, LV or both to place the right ruler/s')
+            slicer.util.warningDisplay('Please select RV, LV or both to place the right ruler/s', windowTitle='Review structure')
             return
 
         # Get the current slice
@@ -441,14 +451,13 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
             self.showUnselectedStructureWarningMessage()
             return
 
-        if selectedStructure == self.logic.BOTH:
-            # Move both rulers
-            self.logic.stepSlice(volumeId, self.logic.RV, offset)
-            newSlice = self.logic.stepSlice(volumeId, self.logic.LV, offset)
-        else:
-            newSlice = self.logic.stepSlice(volumeId, selectedStructure, offset)
-
-        self.moveRedWindowToSlice(newSlice)
+        structures = [self.logic.RV, self.logic.LV] if selectedStructure == self.logic.BOTH else [selectedStructure]
+        newSlices = [self.logic.stepSlice(volumeId, structure, offset) for structure in structures]
+        newSlices = [newSlice for newSlice in newSlices if newSlice is not None]
+        if len(newSlices) == 0:
+            slicer.util.warningDisplay('There are no rulers to move. Please place the ruler/s first', windowTitle='Move ruler/s')
+            return
+        self.moveRedWindowToSlice(newSlices[-1])
 
     def removeRulers(self):
         """ Remove all the rulers related to the current volume node
@@ -457,6 +466,11 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         self.logic.removeRulers(self.volumeSelector.currentNodeID)
         self.refreshTextboxes(reset=True)
 
+
+    def updateRulers(self):
+        """ Observe the rulers of the selected volume and refresh the measurements """
+        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
+        self.refreshTextboxes()
 
     def getCurrentRedWindowSlice(self):
         """ Get the current slice (in RAS) of the Red window
@@ -509,12 +523,10 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
                     Util.print_last_exception()
 
     def showUnselectedVolumeWarningMessage(self):
-        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Select a volume',
-                'Please select a volume')
+        slicer.util.warningDisplay('Please select a volume', windowTitle='Select a volume')
 
     def showUnselectedStructureWarningMessage(self):
-        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Review structure',
-                'Please select RV, LV or Both to place the right ruler/s')
+        slicer.util.warningDisplay('Please select RV, LV or Both to place the right ruler/s', windowTitle='Review structure')
 
     def switchToRedView(self):
         """ Switch the layout to Red slice only
@@ -528,12 +540,15 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
 
     def __addSceneObservables__(self):
         self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAddedObserver__))
+        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeRemovedEvent, self.__onNodeRemovedObserver__))
         self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__))
+        # The rulers of old scenes are identified by an observer with priority -20 (see LegacyRulersImporter)
+        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndImportEvent, self.__onSceneImported__, -30.0))
 
     def __removeSceneObservables(self):
         for observer in self.observers:
             slicer.mrmlScene.RemoveObserver(observer)
-            self.observers.remove(observer)
+        self.observers = []
 
     #########
     # EVENTS
@@ -541,10 +556,12 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         logging.info("Volume selector node changed: {0}".format(
             '(None)' if node is None else node.GetName()
         ))
+        if not self.observers:
+            # The module is not active. Everything will be updated in the enter method
+            return
         # Preferred contrast (TODO: set right level)
         SlicerUtil.changeContrastWindow(1144, 447)
-        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
-        self.refreshTextboxes()
+        self.updateRulers()
 
     def onJumpToTemptativeSliceButtonClicked(self):
         volumeId = self.volumeSelector.currentNodeID
@@ -566,9 +583,8 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         self.stepSlice(-1)
 
     def onRemoveRulerClicked(self):
-        if (qt.QMessageBox.question(slicer.util.mainWindow(), 'Remove rulers',
-            'Are you sure you want to remove all the rulers from this volume?',
-            qt.QMessageBox.Yes|qt.QMessageBox.No)) == qt.QMessageBox.Yes:
+        if slicer.util.confirmYesNoDisplay('Are you sure you want to remove all the rulers from this volume?',
+                                           windowTitle='Remove rulers'):
             self.logic.removeRulers(self.volumeSelector.currentNodeID)
             self.refreshTextboxes()
 
@@ -605,7 +621,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
                 lv2a = lv2[1] if lv2 is not None else '',
                 lv2s = lv2[2] if lv2 is not None else ''
             )
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+            slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
 
     def __onSceneClosed__(self, arg1, arg2):
         """ Scene closed. Reset currently loaded volumes
@@ -613,8 +629,15 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         :param arg2:
         :return:
         """
-        #self.logic.currentVolumesLoaded.clear()
         self.logic.currentActiveVolumeId = None
+        self.updateRulers()
+
+    def __onSceneImported__(self, caller, event):
+        """ There can be rulers in the scene that has been loaded """
+        if not self.volumeSelector.currentNodeID:
+            volume = SlicerUtil.getNode(SlicerUtil.getFirstActiveVolumeId()) or SlicerUtil.getFirstScalarNode()
+            self.volumeSelector.setCurrentNode(volume)
+        self.updateRulers()
 
 
 # CIP_RVLVRatioLogic
@@ -695,13 +718,13 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
         :param volumeId:
         :param structureId:
         :param sliceStep: +1 or -1
-        :return: new slice in RAS format
+        :return: new slice in RAS format, or None if there is no ruler
         """
         # Calculate the RAS coords of the slice where we should jump to
         endpoints = self.getRulerEndpoints(volumeId, structureId)
         if endpoints is None:
             # The ruler has not been created. This op doesn't make sense
-            return False
+            return None
         coords = endpoints[0] + [1]
 
         # Get the transformation matrixes

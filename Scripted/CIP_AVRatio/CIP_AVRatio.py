@@ -52,14 +52,22 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         from functools import partial
         def __onNodeAddedObserver__(self, caller, eventId, callData):
             """Node added to the Slicer scene"""
-            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' \
-                    and slicer.util.mainWindow().moduleSelector().selectedModule == self.moduleName:    # Current module visible
+            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and not slicer.mrmlScene.IsImporting():
                 self.volumeSelector.setCurrentNode(callData)
                 SlicerUtil.changeContrastWindow(350, 40)
                 self.initialFOV = self.getInitialFOV()
 
         self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
         self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
+
+        def __onNodeRemovedObserver__(self, caller, eventId, callData):
+            """Node removed from the Slicer scene"""
+            if callData.IsA(VolumeRulers.LINE_CLASS) and not slicer.mrmlScene.IsBatchProcessing():
+                # The user could have removed a ruler in another panel
+                self.refreshTextboxes()
+
+        self.__onNodeRemovedObserver__ = partial(__onNodeRemovedObserver__, self)
+        self.__onNodeRemovedObserver__.CallDataType = vtk.VTK_OBJECT
 
         # Timer for dynamic zooming
         self.zoomToSeedTimer = qt.QTimer()
@@ -407,6 +415,10 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.saveStateBeforeEnteringModule()
         self.preventSavingState = True
 
+        if getattr(self.parent, "isEntered", False):
+            # The module has been reloaded while it was open. Slicer does not call to enter in this case
+            self.enter()
+
     def enter(self):
         """This is invoked every time that we select this module as the active module in Slicer
         (not only the first time)"""
@@ -428,12 +440,13 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
         SlicerUtil.changeLayoutToAxial()
         self.changeToDefaultContrastLevel()
+        self.updateRulers()
 
     def exit(self):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
         # Stop listening to Scene events
         self.__removeSceneObservables()
-        self.logic.rulers.removeObservers()
+        self.__stopInteraction__()
 
         # Hide rulers
         if self.currentVolumeId:
@@ -445,7 +458,8 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
         self.__removeSceneObservables()
-        self.logic.rulers.removeObservers()
+        self.__stopInteraction__()
+        self.removeShortcutKeys()
         self.reportsWidget.cleanup()
         self.reportsWidget = None
 
@@ -631,12 +645,10 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     Util.print_last_exception()
 
     def showUnselectedVolumeWarningMessage(self):
-        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Select a volume',
-                               'Please select a volume')
+        slicer.util.warningDisplay('Please select a volume', windowTitle='Select a volume')
 
     def showUnselectedStructureWarningMessage(self):
-        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Review structure',
-                               'Please select Airway, Vessel, or Both to place the right ruler/s')
+        slicer.util.warningDisplay('Please select Airway, Vessel, or Both to place the right ruler/s', windowTitle='Review structure')
 
     def switchToRedView(self):
         """ Switch the layout to Red slice only
@@ -681,11 +693,35 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     def __addSceneObservables__(self):
         self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent,
                                                            self.__onNodeAddedObserver__))
+        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeRemovedEvent, self.__onNodeRemovedObserver__))
         self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__))
+        # The rulers of old scenes are identified by an observer with priority -20 (see LegacyRulersImporter)
+        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndImportEvent, self.__onSceneImported__, -30.0))
 
     def __removeSceneObservables(self):
         for observer in self.observers:
             slicer.mrmlScene.RemoveObserver(observer)
+        self.observers = []
+
+    def __stopInteraction__(self):
+        """ Stop everything that depends on the mouse or on the rulers """
+        self.logic.rulers.removeObservers()
+        self.logic.rulers.removeIncomplete()    # The placement that was not finished is cancelled
+        self.zoomToSeedTimer.stop()
+        self.removeZoomObserver()
+        self.resetAVButtonsColor()
+        for shortcut in self.shortcuts:
+            shortcut.setEnabled(False)
+
+    def updateRulers(self):
+        """ Refresh the measurements for the rulers of the selected volume """
+        # A ruler that was not finished could belong to another volume
+        self.logic.rulers.removeIncomplete()
+        self.activeRuler = None
+        self.resetAVButtonsColor()
+        for shortcut in self.shortcuts:
+            shortcut.setEnabled(True)
+        self.refreshTextboxes()
 
     def nextRuler(self):
         if self.activeRuler is None:
@@ -714,10 +750,13 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         logging.info("Volume selector node changed: {0}".format(
             '(None)' if node is None else node.GetName()
         ))
+        if not self.observers:
+            # The module is not active. Everything will be updated in the enter method
+            return
         # Preferred contrast
         SlicerUtil.centerAllVolumes()
         SlicerUtil.changeContrastWindow(1500, -450)
-        self.refreshTextboxes()
+        self.updateRulers()
 
     def onRulerPlaced(self, node, event):
         if self.logic.rulers.isComplete(node):
@@ -750,9 +789,8 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     #     self.stepSlice(-1)
 
     def onRemoveRulerClicked(self):
-        if (qt.QMessageBox.question(slicer.util.mainWindow(), 'Remove rulers',
-            'Are you sure you want to remove all the rulers from this volume?',
-                                    qt.QMessageBox.Yes|qt.QMessageBox.No)) == qt.QMessageBox.Yes:
+        if slicer.util.confirmYesNoDisplay('Are you sure you want to remove all the rulers from this volume?',
+                                           windowTitle='Remove rulers'):
             self.removeRulers()
             self.refreshTextboxes()
             self.activeRuler = None
@@ -859,7 +897,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     v2_short_a=round(v2_short[1], 2) if v2_short is not None else '',
                     v2_short_s=round(v2_short[2], 2) if v2_short is not None else ''
                 )
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+            slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
             # self.removeRulers()
             self.activeRuler = None
         else:
@@ -961,10 +999,9 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         return lm.layout
 
     def removeZoomObserver(self):
-        sliceWidget = self.getSliceWidget()
-        style = sliceWidget.sliceView().interactorStyle().GetInteractor()
-        for ii in range(len(self.zoomObserver)):
-            style.RemoveObserver(self.zoomObserver[ii][1])
+        for interactor, tag in self.zoomObserver:
+            interactor.RemoveObserver(tag)
+        self.zoomObserver = []
 
     def zoomToPosition(self, observee, event):
         if event == 'LeftButtonPressEvent' and not self.zoomed:
@@ -1015,6 +1052,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         Zoom to the area around the clicked point
         """
         self.resetRulerMode()
+        self.removeZoomObserver()
         sliceWidget = self.getSliceWidget()
         self.interactor = sliceWidget.sliceView().interactor()
 
@@ -1036,8 +1074,15 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         :param arg2:
         :return:
         """
-        #self.logic.currentVolumesLoaded.clear()
         self.logic.currentActiveVolumeId = None
+        self.updateRulers()
+
+    def __onSceneImported__(self, caller, event):
+        """ There can be rulers in the scene that has been loaded """
+        if not self.volumeSelector.currentNodeID:
+            volume = SlicerUtil.getNode(SlicerUtil.getFirstActiveVolumeId()) or SlicerUtil.getFirstScalarNode()
+            self.volumeSelector.setCurrentNode(volume)
+        self.updateRulers()
 
 
 # CIP_AVRatioLogic
