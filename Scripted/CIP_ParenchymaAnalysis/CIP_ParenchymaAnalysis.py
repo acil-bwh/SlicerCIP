@@ -1,4 +1,4 @@
-import html, logging, os, tempfile
+import html, logging, os, shutil, tempfile, unittest.mock
 from collections import OrderedDict
 
 import numpy as np
@@ -9,7 +9,7 @@ import sitkUtils
 from slicer.ScriptedLoadableModule import *
 from slicer.util import VTKObservationMixin
 
-from CIP.ui import CaseReportsWidget
+from CIP.ui import CaseReportsWidget, CaseReportsStorageError
 from CIP.ui import PreProcessingWidget
 from CIP.ui import PdfReporter
 from CIP.logic.SlicerUtil import SlicerUtil, CLINotAvailableError, CLIExecutionError
@@ -1169,6 +1169,440 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         sitk.WriteImage(ct_img, img_path_CT)
 
         return img_path, img_path_CT
+
+
+class CIP_ParenchymaAnalysisTest(ScriptedLoadableModuleTest):
+    """ Self test of the module. It uses synthetic data only """
+
+    SPACING = (0.5, 1.0, 2.0)   # The volume of a voxel is 1 mm3
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skipped = []   # Tests that could not be run, and the reason. It is displayed by Testing/run_tests_in_slicer.py
+
+    def setUp(self):
+        slicer.mrmlScene.Clear(0)
+        self.folder = tempfile.mkdtemp(prefix="CIP_ParenchymaAnalysisTest")
+        SlicerUtil.setSettingsDataFolderOverride(self.folder)
+        # Use a new panel, because the one of the user saves the results in the database of the user
+        self.panel = None
+        self.widget = None
+
+    def tearDown(self):
+        if self.widget is not None:
+            self.widget.cleanup()
+            self.panel.deleteLater()
+        slicer.mrmlScene.Clear(0)
+        SlicerUtil.setSettingsDataFolderOverride(None)
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    ########## Synthetic data
+    def _createWidget(self):
+        self.panel = slicer.qMRMLWidget()
+        self.panel.setLayout(qt.QVBoxLayout())
+        self.panel.setMRMLScene(slicer.mrmlScene)
+        self.widget = CIP_ParenchymaAnalysisWidget(self.panel)
+        self.widget.setup()
+        return self.widget
+
+    def _createVolume(self, name, array, className="vtkMRMLScalarVolumeNode", ijkToRASDirections=((-1, 0, 0), (0, -1, 0), (0, 0, 1))):
+        """ By default, the axes are the usual ones in a CT: to the left, to the back and to the head """
+        node = slicer.mrmlScene.AddNewNodeByClass(className, name)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.SetIJKToRASDirections(*[value for row in ijkToRASDirections for value in row])
+        node.SetSpacing(self.SPACING)
+        node.CreateDefaultDisplayNodes()
+        return node
+
+    def _getMasks(self, shape=(12, 10, 14)):
+        """ Two lungs with 300 voxels each one, and a trachea with 10 voxels between them """
+        right, left, trachea = [np.zeros(shape, bool) for _ in range(3)]
+        right[1:11, 2:8, 1:6] = True
+        left[1:11, 2:8, 8:13] = True
+        trachea[1:11, 5, 6] = True
+        return right, left, trachea
+
+    def _getCT(self, rightValue=-860, leftValue=-800):
+        """ 10 % of the right lung has -960 HU """
+        right, left, trachea = self._getMasks()
+        array = np.full(right.shape, 40, np.int16)
+        array[right] = rightValue
+        array[left] = leftValue
+        array[trachea] = -1000
+        array[1, 2:8, 1:6] = -960
+        return array
+
+    def _getLabels(self):
+        right, left, trachea = self._getMasks()
+        labels = np.zeros(right.shape, np.int16)
+        labels[right], labels[left], labels[trachea] = 2, 3, 58
+        return labels
+
+    def _createLabelmap(self, name, labels):
+        return self._createVolume(name, labels, "vtkMRMLLabelMapVolumeNode")
+
+    def _createSegmentation(self, ct, names=("Right Lung", "Left Lung", "Other")):
+        """ Segments with the ids that the Segment Editor generates """
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "Lungs")
+        node.CreateDefaultDisplayNodes()
+        node.SetReferenceImageGeometryParameterFromVolumeNode(ct)
+        for name, mask in zip(names, self._getMasks()):
+            segmentID = node.GetSegmentation().AddEmptySegment("", name)
+            slicer.util.updateSegmentBinaryLabelmapFromArray(mask.astype(np.uint8), node, segmentID, ct)
+        return node
+
+    def _checkStatistics(self, stats):
+        """ Expected values of _getCT, computed by hand """
+        # Density (g/ml) of a voxel under -98 HU: a line from 0.00121 (-1000 HU) to 0.93 (-98 HU)
+        slope = (0.93 - 0.00121) / 902
+        expected = {
+            "RightLung": {"LAA%-950": 10, "LAA%-925": 10, "LAA%-910": 10, "LAA%-856": 100, "HAA%-700": 0, "HAA%-250": 0,
+                          "Perc10": -870, "Perc15": -860, "Mean": -870, "Std": 30, "Volume": 0.0003,
+                          "Mass": 0.3 * (0.00121 + 130 * slope)},
+            "LeftLung": {"LAA%-950": 0, "LAA%-856": 0, "HAA%-700": 0, "Perc15": -800, "Mean": -800, "Std": 0, "Volume": 0.0003,
+                         "Mass": 0.3 * (0.00121 + 200 * slope)},
+            "WholeLung": {"LAA%-950": 5, "LAA%-856": 50, "Mean": -835, "Volume": 0.0006,
+                          "Mass": 0.3 * (0.00242 + 330 * slope)},
+        }
+        # The position of the percentile 10 is 29.9 (from 0 to 299), between the last -960 (29) and the first -860 (30)
+        expected["RightLung"]["Perc10"] = -960 + 0.9 * 100
+        for region, values in expected.items():
+            for key, value in values.items():
+                self.assertAlmostEqual(stats[key, region], value, 6, "{} {}".format(region, key))
+
+    ########## Logic
+    def test_statistics(self):
+        """ The values are the expected ones, the inputs are not modified and the analysis can be repeated """
+        ct = self._createVolume("ct", self._getCT())
+        labelmap = self._createLabelmap("lm", self._getLabels())
+        for _ in range(2):
+            logic = CIP_ParenchymaAnalysisLogic(ct, labelmap)
+            logic.computeEmphysemaOnSlice(ct, labelmap)
+            self.assertEqual(logic.regionTags, ["WholeLung", "RightLung", "LeftLung"])
+            self._checkStatistics(logic.labelStats)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), self._getCT())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), self._getLabels())
+
+    def test_segmentation(self):
+        """ The segments are found by name (ignoring the case), and "Other" is not analyzed """
+        ct = self._createVolume("ct", self._getCT())
+        segmentation = self._createSegmentation(ct)
+        logic = CIP_ParenchymaAnalysisLogic(ct, segmentation)
+        labels = self._getLabels()
+        labels[labels == 58] = 69
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(logic.labelNode), labels)
+        self.assertEqual(logic.regionTags, ["WholeLung", "RightLung", "LeftLung"])
+        self._checkStatistics(logic.labelStats)
+        logic.removeTemporaryNodes()
+        self.assertEqual(slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode"), [])
+
+    def test_denseRegion(self):
+        """ A consolidated region has statistics, although it does not have histogram. Also when it is very small """
+        labels = self._getLabels()
+        labels[2, 2, 1:4] = 5   # Three voxels: the kurtosis is not defined
+        array = self._getCT(leftValue=30)
+        array[2, 2, 1:4] = [-860, -850, -840]
+        logic = CIP_ParenchymaAnalysisLogic(self._createVolume("ct", array), self._createLabelmap("lm", labels))
+        self.assertEqual(logic.labelStats["Mean", "LeftLung"], 30)
+        self.assertEqual(logic.labelStats["HAA%-250", "LeftLung"], 100)
+        self.assertEqual(logic.labelStats["Mean", "RML"], -850)
+        self.assertTrue(np.isnan(logic.labelStats["Kurtosis", "RML"]))
+        self.assertIn("LeftLung", logic.regionTags)
+        self.assertNotIn("LeftLung", logic.regionHists)
+        self.assertIn("RightLung", logic.regionHists)
+
+    def test_unsignedVolume(self):
+        """ CT stored without negative values """
+        array = np.zeros((12, 10, 14), np.uint16)
+        array[self._getMasks()[0]] = 50
+        logic = CIP_ParenchymaAnalysisLogic(self._createVolume("ct", array), self._createLabelmap("lm", self._getLabels()))
+        self.assertAlmostEqual(logic.labelStats["Mass", "RightLung"], 0.3 * (1.003 + 1.169 * 0.05), 6)
+        # All the voxels are 0
+        self.assertAlmostEqual(logic.labelStats["Mass", "LeftLung"], 0.3 * 1.018, 6)
+
+    def test_reportPicture(self):
+        """ The picture is the central coronal slice of the volume that was analyzed """
+        array = np.full((30, 10, 14), 40, np.int16)     # More than two slices for each row
+        array[:, 5, :] = -700
+        array[4:8, 5, 2:5] = -980
+        labels = np.zeros(array.shape, np.int16)
+        labels[2:20, 1:9, 1:6] = 2
+        ct = self._createVolume("CT [1.0 mm]", array)
+        labelmap = self._createLabelmap("lm", labels)
+        # Other volumes with the same names
+        self._createVolume("CT [1.0 mm]", np.full(array.shape, -1000, np.int16))
+        self._createLabelmap("lm", np.zeros(array.shape, np.int16))
+        logic = CIP_ParenchymaAnalysisLogic(ct, labelmap)
+        logic.computeEmphysemaOnSlice(ct, labelmap)
+        expected = np.zeros((30, 14))
+        expected[4:8, 2:5] = 1
+        np.testing.assert_array_equal(sitk.GetArrayFromImage(logic.sitk_emph_slice), expected)
+        # From -1200..200 HU to 0..255
+        picture = sitk.GetArrayFromImage(logic.sitk_ct_slice)
+        self.assertAlmostEqual(picture[0, 0], 500 / 1400 * 255, delta=1)
+        self.assertAlmostEqual(picture[5, 3], 220 / 1400 * 255, delta=1)
+
+    def test_geometry(self):
+        """ The lung mask must be in the same position as the CT """
+        ct = self._createVolume("ct", self._getCT())
+        labelmap = self._createLabelmap("lm", self._getLabels())
+        haveSameGeometry = CIP_ParenchymaAnalysisLogic.haveSameGeometry
+        self.assertTrue(haveSameGeometry(ct, labelmap))
+        labelmap.SetSpacing(0.5001, 1.0, 2.0)       # Rounding error
+        self.assertTrue(haveSameGeometry(ct, labelmap))
+        labelmap.SetSpacing(1.0, 1.0, 2.0)
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        labelmap.SetSpacing(self.SPACING)
+        labelmap.SetOrigin(0, 0, 2)
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        labelmap.SetOrigin(0, 0, 0)
+        labelmap.SetIJKToRASDirections(1, 0, 0, 0, -1, 0, 0, 0, 1)
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        labelmap.CopyOrientation(ct)
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        labelmap.SetAndObserveTransformNodeID(transform.GetID())
+        self.assertFalse(haveSameGeometry(ct, labelmap))
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        self.assertTrue(haveSameGeometry(ct, labelmap))
+        labels = self._getLabels()[:-1]
+        self.assertFalse(haveSameGeometry(ct, self._createLabelmap("lm2", labels)))
+
+        widget = self._createWidget()
+        ct.SetAndObserveTransformNodeID(None)
+        widget.CTSelector.setCurrentNode(ct)
+        widget.labelSelector.setCurrentNode(labelmap)
+        with unittest.mock.patch("slicer.util.warningDisplay") as warning:
+            widget.onApply()
+        self.assertEqual(warning.call_count, 1)
+        self.assertIsNone(widget.logic)
+
+    def test_splitLungs(self):
+        """ The sides depend on the direction matrix, not on the order of the voxels """
+        # A larger lung, because the algorithm ignores the small objects
+        z, y, x = np.mgrid[:36, :40, :60]
+        # In LPS orientation, the right lung has the lowest values of x
+        right = ((x - 15) / 11.0) ** 2 + ((y - 20) / 14.0) ** 2 + ((z - 18) / 15.0) ** 2 < 1
+        left = ((x - 44) / 11.0) ** 2 + ((y - 20) / 14.0) ** 2 + ((z - 18) / 15.0) ** 2 < 1
+        lps = ((-1, 0, 0), (0, -1, 0), (0, 0, 1))
+        for name, directions, order in (
+                ("LPS", lps, (slice(None), slice(None), slice(None))),
+                ("RAS", ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (slice(None), slice(None, None, -1), slice(None, None, -1))),
+                ("LPI", ((-1, 0, 0), (0, -1, 0), (0, 0, -1)), (slice(None, None, -1), slice(None), slice(None)))):
+            node = self._createVolume(name, (right | left)[order].astype(np.uint16).copy(), "vtkMRMLLabelMapVolumeNode", directions)
+            node.SetOrigin(10, 20, 30)
+            matrix, newMatrix = vtk.vtkMatrix4x4(), vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(matrix)
+            CIP_ParenchymaAnalysisLogic.splitLungs(node)
+            node.GetIJKToRASMatrix(newMatrix)
+            np.testing.assert_allclose(slicer.util.arrayFromVTKMatrix(newMatrix), slicer.util.arrayFromVTKMatrix(matrix), atol=1e-9)
+            labels = slicer.util.arrayFromVolume(node)[order]    # LPS again
+            self.assertEqual(set(np.unique(labels[right])), {12, 13, 14}, name)
+            self.assertEqual(set(np.unique(labels[left])), {9, 10, 11}, name)
+            self.assertEqual(labels[~(right | left)].max(), 0, name)
+            # Upper third over the lower one
+            self.assertGreater(np.nonzero(labels == 12)[0].min(), np.nonzero(labels == 14)[0].max(), name)
+            self.assertGreater(np.nonzero(labels == 9)[0].min(), np.nonzero(labels == 11)[0].max(), name)
+
+    ########## Panel
+    def test_workflow(self):
+        """ Analyze a CT and save the results with its name, even if another volume is selected later """
+        ct = self._createVolume("ct", self._getCT())
+        other = self._createVolume("other", self._getCT(rightValue=-700))
+        labelmap = self._createLabelmap("lm", self._getLabels())
+        widget = self._createWidget()
+        self.assertEqual(widget.CTSelector.nodeCount(), 2)
+        self.assertFalse(widget.applyButton.enabled)
+        self.assertFalse(widget.reportsWidget.saveButton.enabled)
+        self.assertFalse(widget.reportsWidget.printButton.enabled)
+        widget.onSaveReport()
+        widget.onPrintReport()
+        self.assertIsNone(widget.reportsWidget.logic.getLastRow())
+
+        widget.CTSelector.setCurrentNode(ct)
+        widget.labelSelector.setCurrentNode(labelmap)
+        self.assertTrue(widget.applyButton.enabled)
+        widget.applyButton.click()
+        self._checkStatistics(widget.logic.labelStats)
+        self.assertEqual((widget.applyButton.enabled, widget.applyButton.text), (True, "Apply"))
+        self.assertEqual(widget.resultsLabel.text, "Results of: ct")
+        self.assertEqual(widget.model.rowCount(), 3)
+        self.assertEqual([widget.model.item(1, column).text() for column in (0, 1, 18)], ["RightLung", "10.000", "0.000"])
+
+        # The results are still the ones of the first volume
+        widget.CTSelector.setCurrentNode(other)
+        widget.reportsWidget.saveButton.click()
+        table = widget.reportsWidget.logic.tableNode
+        self.assertEqual([(table.GetCellText(row, 0), table.GetCellText(row, 1), table.GetCellText(row, 2)) for row in range(3)],
+                         [("ct", "WholeLung", "5.0"), ("ct", "RightLung", "10.0"), ("ct", "LeftLung", "0.0")])
+        self.assertEqual(table.GetNumberOfRows(), 3)
+
+        # Nothing is saved, and the user is not told that it was saved
+        with unittest.mock.patch.object(widget.reportsWidget.logic, "insertRows", side_effect=CaseReportsStorageError("Disk full")), \
+                unittest.mock.patch("slicer.util.infoDisplay") as info, unittest.mock.patch("slicer.util.errorDisplay") as error:
+            widget.reportsWidget.saveButton.click()
+        self.assertEqual((info.call_count, error.call_count), (0, 1))
+
+        # If the next analysis fails, the previous results are not displayed
+        with unittest.mock.patch.object(CIP_ParenchymaAnalysisLogic, "__init__", side_effect=CLIExecutionError("Error")):
+            widget.onApply()
+        self.assertIsNone(widget.logic)
+        self.assertFalse(widget.reportsWidget.saveButton.enabled)
+        self.assertEqual((widget.applyButton.enabled, widget.applyButton.text), (True, "Apply"))
+
+    def test_modifiedSegmentation(self):
+        """ The segmentation is still selected after the analysis, so the next analysis uses its current state """
+        ct = self._createVolume("ct", self._getCT())
+        segmentation = self._createSegmentation(ct)
+        widget = self._createWidget()
+        widget.CTSelector.setCurrentNode(ct)
+        widget.labelSelector.setCurrentNode(segmentation)
+        for _ in range(2):
+            widget.onApply()
+            self._checkStatistics(widget.logic.labelStats)
+            self.assertEqual(widget.labelSelector.currentNode(), segmentation)
+        mask = self._getMasks()[0].copy()
+        mask[1] = False     # The emphysema
+        segmentID = segmentation.GetSegmentation().GetSegmentIdBySegmentName("right lung")
+        slicer.util.updateSegmentBinaryLabelmapFromArray(mask.astype(np.uint8), segmentation, segmentID, ct)
+        widget.onApply()
+        self.assertEqual(widget.logic.labelStats["LAA%-950", "RightLung"], 0)
+        self.assertAlmostEqual(widget.logic.labelStats["Volume", "RightLung"], 0.00027, 9)
+
+    def test_filter(self):
+        """ The filter is applied where the user asked for it, always once, and the CT is not modified """
+        array = self._getCT()
+        ct = self._createVolume("ct", array)
+        widget = self._createWidget()
+        widget.preProcessingWidget.filterOnRadioButton.setChecked(True)
+        widget.preProcessingWidget.MedianFilterRadioButton.setChecked(True)
+
+        volumesForLabelmap = []
+
+        def runCLI(name, parameters):
+            """ Simulates the CLI modules: the filter removes the emphysema, and the lung labelmap is created """
+            inputNode = slicer.mrmlScene.GetNodeByID(parameters.get("inputVolume") or parameters.get("ctFileName"))
+            if name == "MedianImageFilter":
+                self.assertEqual(inputNode, ct)
+                filtered = array.copy()
+                filtered[filtered == -960] = -860
+                slicer.util.updateVolumeFromArray(slicer.mrmlScene.GetNodeByID(parameters["outputVolume"]), filtered)
+            else:
+                self.assertEqual(name, "GeneratePartialLungLabelMap")
+                volumesForLabelmap.append(inputNode)
+                right, left, _ = self._getMasks()
+                node = slicer.mrmlScene.GetNodeByID(parameters["outputLungMaskFileName"])
+                slicer.util.updateVolumeFromArray(node, (right | left).astype(np.uint16))
+                node.CopyOrientation(inputNode)
+
+        def split(labelNode):
+            labels = self._getLabels()
+            labels[labels == 58] = 0
+            slicer.util.updateVolumeFromArray(labelNode, labels)
+
+        with unittest.mock.patch("slicer.util.confirmYesNoDisplay", return_value=True), \
+                unittest.mock.patch.object(SlicerUtil, "runCLI", side_effect=runCLI), \
+                unittest.mock.patch.object(CIP_ParenchymaAnalysisLogic, "splitLungs", side_effect=split):
+            for isAnalysisFiltered, expectedLAA in ((False, 10), (True, 0)):
+                widget.CTSelector.setCurrentNode(ct)
+                widget.labelSelector.setCurrentNode(None)
+                widget.preProcessingWidget.filterApplication.setChecked(isAnalysisFiltered)
+                for _ in range(2):  # The second time, the labelmap already exists
+                    widget.onApply()
+                    self.assertEqual(widget.logic.labelStats["LAA%-950", "RightLung"], expectedLAA)
+                    self.assertEqual(widget.logic.caseName, "ct")
+                    self.assertEqual(widget.preProcessingWidget.filterApplication.checked, isAnalysisFiltered)
+                self.assertTrue(widget.labelSelector.currentNode().GetName().startswith("ct_partialLungLabelMap"))
+            # With a labelmap selected by the user
+            widget.labelSelector.setCurrentNode(self._createLabelmap("lm", self._getLabels()))
+            widget.onApply()
+            self.assertEqual(widget.logic.labelStats["LAA%-950", "RightLung"], 0)
+            widget.preProcessingWidget.filterOffRadioButton.setChecked(True)
+            widget.onApply()
+            self._checkStatistics(widget.logic.labelStats)
+        self.assertEqual([node.GetName() for node in volumesForLabelmap], ["ct_filtered"] * 2)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), array)
+
+    def test_missingPrograms(self):
+        """ The programs of CIP may not be installed. The user can continue after the message """
+        ct = self._createVolume("ct", self._getCT())
+        widget = self._createWidget()
+        widget.CTSelector.setCurrentNode(ct)
+        with unittest.mock.patch("slicer.util.confirmYesNoDisplay", return_value=False):
+            widget.onApply()    # The user does not want to create a labelmap
+        self.assertIsNone(widget.logic)
+        with unittest.mock.patch("slicer.util.confirmYesNoDisplay", return_value=True), \
+                unittest.mock.patch.object(SlicerUtil, "isCLIAvailable", return_value=False), \
+                unittest.mock.patch("slicer.util.errorDisplay") as error:
+            widget.onApply()
+            self.assertIn("GeneratePartialLungLabelMap", error.call_args[0][0])
+            widget.labelSelector.setCurrentNode(self._createLabelmap("lm", self._getLabels()))
+            widget.preProcessingWidget.filterOnRadioButton.setChecked(True)     # NLM
+            widget.onApply()
+            self.assertIn("GenerateNLMFilteredImage", error.call_args[0][0])
+        self.assertEqual(error.call_count, 2)
+        self.assertIsNone(widget.logic)
+        self.assertEqual((widget.applyButton.enabled, widget.applyButton.text), (True, "Apply"))
+        self.assertEqual([node.GetName() for node in slicer.util.getNodesByClass("vtkMRMLVolumeNode")], ["ct", "lm"])
+
+    def test_histograms(self):
+        """ The histograms belong to the last analysis """
+        labelmap = self._createLabelmap("lm", self._getLabels())
+        widget = self._createWidget()
+        widget.labelSelector.setCurrentNode(labelmap)
+        for name, rightValue in (("ct1", -860), ("ct2", -700)):
+            widget.CTSelector.setCurrentNode(self._createVolume(name, self._getCT(rightValue=rightValue)))
+            widget.onApply()
+        for className, count in (("vtkMRMLPlotChartNode", 1), ("vtkMRMLPlotSeriesNode", 3)):
+            self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass(className), count)
+
+        def getSeries():
+            chart = slicer.util.getNodesByClass("vtkMRMLPlotChartNode")[0]
+            return [chart.GetNthPlotSeriesNode(i) for i in range(chart.GetNumberOfPlotSeriesNodes())]
+
+        widget.GlobalHistCheckBox.click()
+        widget.LeftHistCheckBox.click()
+        self.assertEqual([series.GetName() for series in getSeries()], ["RightLung"])
+        for byVolume, total in ((True, 0.3), (False, 1)):   # ml, or density
+            widget.HistogramFreqOption.setChecked(byVolume)
+            widget.changeHistDisplay()
+            series = getSeries()
+            self.assertEqual(len(series), 1)
+            table = series[0].GetTableNode()
+            bins = slicer.util.arrayFromTableColumn(table, series[0].GetXColumnName())
+            values = slicer.util.arrayFromTableColumn(table, series[0].GetYColumnName())
+            histogram = dict((int(b), v) for b, v in zip(bins, values) if v > 0)
+            self.assertEqual(sorted(histogram), [-960, -700])
+            self.assertAlmostEqual(histogram[-960], 0.1 * total, 6)
+            self.assertAlmostEqual(histogram[-700], 0.9 * total, 6)
+        widget.onChart()
+
+    def test_printReport(self):
+        """ Create the pdf """
+        ct = self._createVolume("ct <1>", self._getCT())
+        widget = self._createWidget()
+        widget.CTSelector.setCurrentNode(ct)
+        widget.labelSelector.setCurrentNode(self._createLabelmap("lm", self._getLabels()))
+        widget.onApply()
+        files = []
+        with unittest.mock.patch.object(Util, "openFile", side_effect=files.append):
+            widget.reportsWidget.printButton.click()
+        self.assertEqual(len(files), 1)
+        self.assertGreater(os.path.getsize(files[0]), 10000)
+
+    def test_closeScene(self):
+        """ The results are removed when the scene is closed, and the module can be used again """
+        widget = self._createWidget()
+        for _ in range(2):
+            widget.CTSelector.setCurrentNode(self._createVolume("ct", self._getCT()))
+            widget.labelSelector.setCurrentNode(self._createLabelmap("lm", self._getLabels()))
+            widget.onApply()
+            self._checkStatistics(widget.logic.labelStats)
+            slicer.mrmlScene.Clear(0)
+            self.assertIsNone(widget.logic)
+            self.assertIsNone(widget.CTNode)
+            self.assertIsNone(widget.lungMaskNode)
+            self.assertFalse(widget.applyButton.enabled)
+            self.assertFalse(widget.reportsWidget.saveButton.enabled)
 
 
 class Slicelet(object):
