@@ -11,6 +11,7 @@ from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
 import CIP.ui as CIPUI
+from CIP.ui import PreProcessingLogic
 from slicer.util import VTKObservationMixin
 
 
@@ -335,13 +336,17 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
 
         self.labelmapVolumeNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
         slicer.modules.segmentations.logic().ExportAllSegmentsToLabelmapNode(self.outputSegmentation, self.labelmapVolumeNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY)
-        error = self.logic.calibrate(self.inputVolume, self.labelmapVolumeNode, int(self.txtAir.text), int(self.txtBlood.text))
-        slicer.mrmlScene.RemoveNode(self.labelmapVolumeNode)
-        self.labelmapVolumeNode = None
-        if error:
-            slicer.util.warningDisplay(error)
-        else:
-            slicer.util.infoDisplay("Calibration completed")
+        try:
+            calibratedNode = self.logic.calibrate(self.inputVolume, self.labelmapVolumeNode, int(self.txtAir.text), int(self.txtBlood.text))
+        except ValueError as ex:
+            slicer.util.warningDisplay(str(ex))
+            return
+        finally:
+            slicer.mrmlScene.RemoveNode(self.labelmapVolumeNode)
+            self.labelmapVolumeNode = None
+        slicer.util.setSliceViewerLayers(background=calibratedNode)
+        slicer.util.infoDisplay("Calibration completed. The result is the volume {}. The original volume was not modified"
+                                .format(calibratedNode.GetName()))
 
     def _onResetButtonClicked_(self):
         """ The reset button has been pressed"""
@@ -421,6 +426,12 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
 # This class makes all the operations not related with the user interface (download and handle volumes, etc.)
 #
 class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
+    # Attributes of a calibrated volume. Calibrated value = gain * original value + offset
+    GAIN_ATTRIBUTE = "CIP.CalibrationGain"
+    OFFSET_ATTRIBUTE = "CIP.CalibrationOffset"
+    # Reference from a calibrated volume to the original one
+    SOURCE_REFERENCE_ROLE = "CIP.CalibrationSource"
+
     def __init__(self):
         """Constructor. """
         ScriptedLoadableModuleLogic.__init__(self)
@@ -444,24 +455,24 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
     def calibrate(self, scalarNode, labelmapNode, air_output, blood_output):
         """
         Calibrate the volume. Take the mean value of each region marked and rescale the volume to the values
-        specified by air_output and blood_output
-        @param scalarNode: MRML Scalar node to be calibrated
+        specified by air_output and blood_output. The result is a new volume, with the gain and the offset in its attributes
+        @param scalarNode: MRML Scalar node to be calibrated. It is not modified
         @param labelmapNode: MRML labelmap node
-        @param air_output: value expecte  for air
+        @param air_output: value expected for air
         @param blood_output: value expected for blood
-        @return: error message if something goes wrong, or None if everything works fine
+        @return: calibrated volume. A ValueError with a message for the user is raised if it is not possible to calibrate
         """
         s = slicer.util.arrayFromVolume(scalarNode)
         lm = slicer.util.arrayFromVolume(labelmapNode)
 
         mask = lm == 1
         if not np.any(mask):
-            return "Please mark some area corresponding to air in the volume"
+            raise ValueError("Please mark some area corresponding to air in the volume")
         air_input = np.mean(s[mask])
 
         mask = lm == 2
         if not np.any(mask):
-            return "Please mark some area corresponding to blood in the volume"
+            raise ValueError("Please mark some area corresponding to blood in the volume")
         blood_input = np.mean(s[mask])
 
         # Find the line that passes through these points
@@ -478,9 +489,15 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         limits = np.iinfo(np.int16)
         # KNOWN ISSUE (see Docs/KnownIssues.md): the values are truncated towards zero, not rounded
         a2 = np.clip(a2, limits.min, limits.max).astype(np.int16)
-        slicer.util.updateVolumeFromArray(scalarNode, a2)
-
-
+        name = slicer.mrmlScene.GenerateUniqueName("{}_calibrated".format(scalarNode.GetName()))
+        calibratedNode = SlicerUtil.cloneVolume(scalarNode, name)
+        slicer.util.updateVolumeFromArray(calibratedNode, a2)
+        calibratedNode.SetAttribute(self.GAIN_ATTRIBUTE, repr(float(m)))
+        calibratedNode.SetAttribute(self.OFFSET_ATTRIBUTE, repr(float(b)))
+        calibratedNode.SetNodeReferenceID(self.SOURCE_REFERENCE_ROLE, scalarNode.GetID())
+        # If the CT was filtered, the filters must not be applied to the volume without calibration
+        calibratedNode.RemoveNodeReferenceIDs(PreProcessingLogic.ORIGINAL_CT_REFERENCE_ROLE)
+        return calibratedNode
 
     @staticmethod
     def normalize_CT_image_intensity(image_array, min_value=-300, max_value=700, min_output=0.0, max_output=1.0,
