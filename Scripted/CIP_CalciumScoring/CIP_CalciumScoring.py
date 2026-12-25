@@ -159,7 +159,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         #self.selectLabels.horizontalHeader().hide()
         self.selectLabels.verticalHeader().hide()
         self.selectLabels.setColumnCount(6)
-        self.selectLabels.itemClicked.connect(self.handleItemClicked)
+        self.selectLabels.itemChanged.connect(self.onItemChanged)
         
         #Add row with columns name
         col_names=["","Agatston Score","Mass Score","Volume (mm^3)","Mean HU","Max HU"]
@@ -220,7 +220,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.reportsWidget = None
 
     def addLabel(self, row, rgb, values):
-        #print "add row", row, rgb
+        # These changes are not made by the user
+        wasBlocked = self.selectLabels.blockSignals(True)
         self.selectLabels.setRowCount(row+1)
 
         item0 = qt.QTableWidgetItem('')
@@ -235,8 +236,13 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
           item1.setData(qt.Qt.BackgroundRole,color)
           item1.setText("%.02f"%val)
           self.selectLabels.setItem(row,1+ii,item1)
+        self.selectLabels.blockSignals(wasBlocked)
 
-    def handleItemClicked(self, item):
+    def onItemChanged(self, item):
+        """ The user has checked or unchecked a lesion (with the mouse or the keyboard) """
+        if item.column() != 0:
+            # The cells with the values do not have a check box
+            return
         if item.checkState() == qt.Qt.Checked:
             self.selectedLabelList[item.row()] = 1
         else:
