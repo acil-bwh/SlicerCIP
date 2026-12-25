@@ -33,6 +33,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         ScriptedLoadableModuleWidget.__init__(self, parent)
         VTKObservationMixin.__init__(self)
         self.logic = CIP_InteractiveLobeSegmentationLogic()
+        self.previousCTNode = None      # CT whose labelmaps are selected
         if not parent:
             self.parent = slicer.qMRMLWidget()
             self.parent.setLayout(qt.QVBoxLayout())
@@ -349,6 +350,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
 
     def onCTSelect(self, CTNode):
         self.logic.stopPlacement()
+        self.updateVolumes(CTNode)
         self.updatePoints()
         if CTNode:
             for color in ['Red', 'Yellow', 'Green']:
@@ -357,7 +359,36 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
             for color in ['Red', 'Yellow', 'Green']:
                 slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID('None')
 
+    def updateVolumes(self, CTNode):
+        """ Select the lung labelmap and the result that belong to a CT, instead of the ones of the previous CT """
+        labelNode = outputNode = None
+        if CTNode is not None:
+            labelNode = CTNode.GetNodeReference(self.logic.LUNG_LABELMAP_REFERENCE_ROLE)
+            outputNode = CTNode.GetNodeReference(self.logic.LOBES_REFERENCE_ROLE)
+            if self.previousCTNode is None:
+                # The user could select the labelmap before the CT
+                node = self.labelSelector.currentNode()
+                if labelNode is None and self.logic.getCTOfLabelmap(node) is None:
+                    labelNode = node
+                node = self.outputSelector.currentNode()
+                if outputNode is None and self.logic.getCTOfLabelmap(node) is None:
+                    outputNode = node
+        self.previousCTNode = None      # Do not modify the references of any CT while the selectors change
+        self.labelSelector.setCurrentNode(labelNode)
+        self.outputSelector.setCurrentNode(outputNode)
+        self.previousCTNode = CTNode
+        self.linkVolumes()
+
+    def linkVolumes(self):
+        """ Remember the labelmaps that are selected for the current CT """
+        if self.previousCTNode is not None:
+            for selector, role in ((self.labelSelector, self.logic.LUNG_LABELMAP_REFERENCE_ROLE),
+                                   (self.outputSelector, self.logic.LOBES_REFERENCE_ROLE)):
+                node = selector.currentNode()
+                self.previousCTNode.SetNodeReferenceID(role, node.GetID() if node is not None else None)
+
     def onSelect(self):
+        self.linkVolumes()
         self.layoutCollapsibleButton.setChecked(True)
         if self.labelSelector.currentNode():
             self.preProcessingWidget.enableFilteringFrame(False)
@@ -428,6 +459,13 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
                self.applyButton.enabled = True
                return False
            
+        elif not self.logic.haveSameGeometry(CTNode, self.labelSelector.currentNode()):
+            if not slicer.util.confirmYesNoDisplay("The lung label map {} does not have the same size or position as the CT {}. "
+                                                   "Is it the label map of this CT?".format(
+                                                       self.labelSelector.currentNode().GetName(), CTNode.GetName()),
+                                                   windowTitle="Interactive Lobe Segmentation"):
+                return False
+
         self.logic.stopPlacement()
 
         self.applyButton.text = "Segmenting Lobes..."
@@ -478,6 +516,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         slicer.app.processEvents()
 
         self.preProcessingWidget.createPartialLM(volume, label_node)
+        label_node.SetAndObserveTransformNodeID(input_node.GetTransformNodeID())
 
         SlicerUtil.changeLabelmapOpacity(0.5)
         self.labelSelector.setCurrentNode(label_node)
@@ -622,6 +661,9 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
     FISSURE_ATTRIBUTE = "CIP.Fissure"
     CT_REFERENCE_ROLE = "CIP.Fissure.CT"
     POINT_LIST_CLASS = "vtkMRMLMarkupsFiducialNode"
+    # References from a CT to its labelmaps
+    LUNG_LABELMAP_REFERENCE_ROLE = "CIP.LobeSegmentation.LungLabelMap"
+    LOBES_REFERENCE_ROLE = "CIP.LobeSegmentation.Lobes"
 
     ########## Points
     def getPointLists(self, CTNode=None):
@@ -732,6 +774,43 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
                 slicer.mrmlScene.RemoveNode(node)
 
     ########## Segmentation
+    def getCTOfLabelmap(self, labelNode, excludedCT=None):
+        """ Get the CT that is using a labelmap, as the input or as the result
+        :param excludedCT: do not search in this CT
+        :return: volume node or None
+        """
+        if labelNode is not None:
+            for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+                if node is not excludedCT and labelNode.GetID() in (node.GetNodeReferenceID(self.LUNG_LABELMAP_REFERENCE_ROLE),
+                                                                    node.GetNodeReferenceID(self.LOBES_REFERENCE_ROLE)):
+                    return node
+        return None
+
+    @staticmethod
+    def haveSameGeometry(volume1, volume2):
+        """ True if two volumes have the same voxels in the same positions """
+        if volume1.GetImageData() is None or volume2.GetImageData() is None \
+                or volume1.GetImageData().GetDimensions() != volume2.GetImageData().GetDimensions() \
+                or volume1.GetTransformNodeID() != volume2.GetTransformNodeID():
+            return False
+        matrices = [vtk.vtkMatrix4x4(), vtk.vtkMatrix4x4()]
+        volume1.GetIJKToRASMatrix(matrices[0])
+        volume2.GetIJKToRASMatrix(matrices[1])
+        return all(abs(matrices[0].GetElement(i, j) - matrices[1].GetElement(i, j)) < 0.001 for i in range(4) for j in range(4))
+
+    def createCLIPointList(self, node, volume):
+        """ Create a temporary list with the placed points of another list, in the coordinate system of a volume.
+        The CLI does not know the transform of the volume and it would also use the points that are not placed yet """
+        cliNode = slicer.mrmlScene.AddNewNodeByClass(self.POINT_LIST_CLASS, node.GetName())
+        cliNode.SetHideFromEditors(True)
+        cliNode.SetSaveWithScene(False)
+        for i in self.getPointIndexes(node):
+            position = [0.0, 0.0, 0.0]
+            node.GetNthControlPointPositionWorld(i, position)
+            volume.TransformPointFromWorld(position, position)
+            cliNode.AddControlPoint(position)
+        return cliNode
+
     def run(self, CTNode, labelVolume, outputVolume):
         """
         Run the actual algorithm
@@ -745,12 +824,13 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
             "outLabelMapFileName": outputVolume.GetID(),
         }
 
+        fiducials = {}
         if leftObliqueFiducials:
-            parameters["leftObliqueFiducials"] = leftObliqueFiducials
+            fiducials["leftObliqueFiducials"] = leftObliqueFiducials
         if rightObliqueFiducials:
             if rightHorizontalFiducials:
-                parameters["rightObliqueFiducials"] = rightObliqueFiducials
-                parameters["rightHorizontalFiducials"] = rightHorizontalFiducials
+                fiducials["rightObliqueFiducials"] = rightObliqueFiducials
+                fiducials["rightHorizontalFiducials"] = rightHorizontalFiducials
             else:
                 qt.QMessageBox.warning(slicer.util.mainWindow(),
                                    "Interactive Lobe Segmentation", "Please place fiducials on the right horizontal fissure.")
@@ -760,9 +840,20 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
                                    "Interactive Lobe Segmentation", "Please place fiducials on the right oblique fissure.")
             return False
 
-        slicer.cli.run(slicer.modules.segmentlunglobes, None, parameters, wait_for_completion=True)
+        temporaryNodes = []
+        try:
+            for name, node in fiducials.items():
+                parameters[name] = self.createCLIPointList(node, labelVolume)
+                temporaryNodes.append(parameters[name])
+            slicer.cli.run(slicer.modules.segmentlunglobes, None, parameters, wait_for_completion=True)
+        finally:
+            for node in temporaryNodes:
+                slicer.mrmlScene.RemoveNode(node)
+        outputVolume.SetAndObserveTransformNodeID(labelVolume.GetTransformNodeID())
         selectionNode = slicer.app.applicationLogic().GetSelectionNode()
         selectionNode.SetReferenceActiveLabelVolumeID(outputVolume.GetID())
-        outputVolume.SetName(labelVolume.GetName().replace("_partialLungLabelMap", "_interactiveLobeSegmentation"))
+        outputVolume.SetName(CTNode.GetName() + "_interactiveLobeSegmentation")
+        CTNode.SetNodeReferenceID(self.LUNG_LABELMAP_REFERENCE_ROLE, labelVolume.GetID())
+        CTNode.SetNodeReferenceID(self.LOBES_REFERENCE_ROLE, outputVolume.GetID())
         slicer.app.applicationLogic().PropagateLabelVolumeSelection(0)
         return outputVolume
