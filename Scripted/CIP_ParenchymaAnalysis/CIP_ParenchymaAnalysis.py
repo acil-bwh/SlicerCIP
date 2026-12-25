@@ -370,7 +370,9 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.reportsWidget.printButton.toolTip = "Print report" if hasResults else "Click Apply to get the results first"
 
     def clearResults(self):
-        """ Remove the results from the panel """
+        """ Remove the results from the panel, and the histograms of that case """
+        if self.logic is not None:
+            self.logic.removeHistogram()
         self.logic = None
         self.view.setModel(None)
         for checkBox in self.histogramCheckBoxes:
@@ -690,6 +692,11 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         self.sitk_ct_slice = None
         self.sitk_emph_slice = None
         self.colorTableNode = None
+
+        # Nodes of the chart with the histograms, by region
+        self.histogramChartNode = None
+        self.histogramSeriesNodes = {}
+        self.histogramTableNodes = {}
 
         if lungMaskNode and lungMaskNode.GetClassName() == "vtkMRMLSegmentationNode":
             # Got a segmentation node, create a label node from it
@@ -1037,111 +1044,71 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
             self.colorTableNode = None
         self.labelNode = None
 
+    @property
+    def histogramViewNode(self):
+        """ Plot view of the layout of the module. None if there is no main window """
+        return slicer.mrmlScene.GetSingletonNode("HistogramView", "vtkMRMLPlotViewNode")
+
     def createHistogram(self):
+        """ Create the nodes of the chart with the histograms of this case, and display it """
         self.setHistogramLayout()
 
-        histogramViewNode = SlicerUtil.getNode('HistogramView')
-        histogramViewNode.SetEnablePointMoveAlongX(False)
-        histogramViewNode.SetEnablePointMoveAlongY(False)
-        histogramViewNode.SetInteractionMode(0)
-
         # Show histogram
-        plotChartNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotChartNode", 'PlotChartNode')
-        plotChartNode.SetTitle('Histogram')
-        plotChartNode.SetXAxisTitle('Density (HU)')
-        plotChartNode.SetYAxisTitle('Frequency')
-        plotChartNode.SetYAxisRangeAuto(False)
-        plotChartNode.SetYAxisRange(0, 50)
+        self.histogramChartNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotChartNode", 'PlotChartNode')
+        self.histogramChartNode.SetTitle('Histogram')
+        self.histogramChartNode.SetXAxisTitle('Density (HU)')
+        self.histogramChartNode.SetYAxisTitle('Frequency')
+        self.histogramChartNode.SetYAxisRangeAuto(False)
 
         for regionTag in self.regionHists:
-            if self.freq_by_region_volume:
-                histogram = self.regionHists_by_region_volume[regionTag]
-            else:
-                histogram = self.regionHists[regionTag]
-
-            bins = self.regionBins[regionTag]
-
             tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", 'TableNode_{}'.format(regionTag))
-            table = tableNode.GetTable()
-
-            arrX = vtk.vtkFloatArray()
-            arrX.SetName("bins".format(regionTag))
-            table.AddColumn(arrX)
-
-            arrY = vtk.vtkFloatArray()
-            arrY.SetName("freq_{}".format(regionTag))
-            table.AddColumn(arrY)
-
-            dataSamples = histogram.size
-            table.SetNumberOfRows(dataSamples)
-
-            for i in range(dataSamples):
-                table.SetValue(i, 0, float(bins[i]))
-                table.SetValue(i, 1, histogram[i])
+            self.histogramTableNodes[regionTag] = tableNode
 
             plotSeriesNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotSeriesNode", regionTag)
             plotSeriesNode.SetAndObserveTableNodeID(tableNode.GetID())
-            plotSeriesNode.SetXColumnName("bins".format(regionTag))
+            plotSeriesNode.SetXColumnName("bins")
             plotSeriesNode.SetYColumnName("freq_{}".format(regionTag))
             plotSeriesNode.SetPlotType(slicer.vtkMRMLPlotSeriesNode.PlotTypeScatter)
             plotSeriesNode.SetLineStyle(slicer.vtkMRMLPlotSeriesNode.LineStyleSolid)
             plotSeriesNode.SetLineWidth(2.)
             plotSeriesNode.SetMarkerStyle(slicer.vtkMRMLPlotSeriesNode.MarkerStyleNone)
-            # plotSeriesNode.SetUniqueColor('vtkMRMLColorTableNodeFileGenericAnatomyColors.txt')
             rgb = self.regionColors[regionTag]
             plotSeriesNode.SetColor(*rgb)
-            plotChartNode.AddAndObservePlotSeriesNodeID(plotSeriesNode.GetID())
+            self.histogramSeriesNodes[regionTag] = plotSeriesNode
 
-        histogramViewNode.SetPlotChartNodeID(plotChartNode.GetID())
+        self.ChangeHistogramFrequency(list(self.regionHists), self.freq_by_region_volume)
+
+    def removeHistogram(self):
+        """ Remove the nodes that were created for the chart of the histograms """
+        nodes = list(self.histogramSeriesNodes.values()) + list(self.histogramTableNodes.values()) + [self.histogramChartNode]
+        for node in nodes:
+            if node is not None and node.GetScene() is not None:
+                slicer.mrmlScene.RemoveNode(node)
+        self.histogramChartNode = None
+        self.histogramSeriesNodes = {}
+        self.histogramTableNodes = {}
 
     def ChangeHistogramFrequency(self, histogramsList, byRegionVolume=True):
-        plotChartNode = SlicerUtil.getNode('PlotChartNode')
-        plotChartNode.RemoveAllPlotSeriesNodeIDs()
-        for regionTag in self.regionHists:
-            if byRegionVolume:
-                plotChartNode.SetYAxisRange(0, 50)
-                histogram = self.regionHists_by_region_volume[regionTag]
-            else:
-                plotChartNode.SetYAxisRange(0, 0.01)
-                histogram = self.regionHists[regionTag]
-
-            bins = self.regionBins[regionTag]
-
-            tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", 'TableNode_{}'.format(regionTag))
-            table = tableNode.GetTable()
-
-            arrX = vtk.vtkFloatArray()
-            arrX.SetName("bins".format(regionTag))
-            table.AddColumn(arrX)
-
-            arrY = vtk.vtkFloatArray()
-            arrY.SetName("freq_{}".format(regionTag))
-            table.AddColumn(arrY)
-
-            dataSamples = histogram.size
-            table.SetNumberOfRows(dataSamples)
-
-            for i in range(dataSamples):
-                table.SetValue(i, 0, float(bins[i]))
-                table.SetValue(i, 1, histogram[i])
-
-            plotSeriesNode = SlicerUtil.getNode(regionTag)
-            plotSeriesNode.SetAndObserveTableNodeID(tableNode.GetID())
-            plotSeriesNode.SetXColumnName("bins".format(regionTag))
-            plotSeriesNode.SetYColumnName("freq_{}".format(regionTag))
-
+        self.freq_by_region_volume = byRegionVolume
+        histograms = self.regionHists_by_region_volume if byRegionVolume else self.regionHists
+        self.histogramChartNode.SetYAxisRange(0, 50 if byRegionVolume else 0.01)
+        for regionTag, histogram in histograms.items():
+            slicer.util.updateTableFromArray(self.histogramTableNodes[regionTag],
+                                             (self.regionBins[regionTag][:-1].astype(float), histogram.astype(float)),
+                                             ["bins", "freq_{}".format(regionTag)])
         self.AddSelectedHistograms(histogramsList)
 
     def AddSelectedHistograms(self, histogramsList):
-        histogramViewNode = SlicerUtil.getNode('HistogramView')
-        plotChartNode = SlicerUtil.getNode('PlotChartNode')
-        plotChartNode.RemoveAllPlotSeriesNodeIDs()
-
+        self.histogramChartNode.RemoveAllPlotSeriesNodeIDs()
         for regionTag in histogramsList:
-            plotSeriesNode = SlicerUtil.getNode(regionTag)
-            plotChartNode.AddAndObservePlotSeriesNodeID(plotSeriesNode.GetID())
+            self.histogramChartNode.AddAndObservePlotSeriesNodeID(self.histogramSeriesNodes[regionTag].GetID())
 
-        histogramViewNode.SetPlotChartNodeID(plotChartNode.GetID())
+        histogramViewNode = self.histogramViewNode
+        if histogramViewNode is not None:
+            histogramViewNode.SetEnablePointMoveAlongX(False)
+            histogramViewNode.SetEnablePointMoveAlongY(False)
+            histogramViewNode.SetInteractionMode(0)
+            histogramViewNode.SetPlotChartNodeID(self.histogramChartNode.GetID())
 
     def setHistogramLayout(self):
         customLayout = ("<layout type=\"vertical\" split=\"false\" >"
@@ -1187,6 +1154,9 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
                         "</layout>")
 
         layoutManager = slicer.app.layoutManager()
+        if layoutManager is None:
+            # There is no main window
+            return
         customLayoutId = 501
         layoutManager.layoutLogic().GetLayoutNode().AddLayoutDescription(customLayoutId, customLayout)
         layoutManager.setLayout(customLayoutId)
