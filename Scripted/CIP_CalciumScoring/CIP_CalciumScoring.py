@@ -7,7 +7,7 @@ import sitkUtils
 
 from slicer.ScriptedLoadableModule import *
 
-from CIP.ui import CaseReportsWidget
+from CIP.ui import CaseReportsWidget, CaseReportsStorageError
 from CIP.logic.SlicerUtil import SlicerUtil
 
 #
@@ -196,10 +196,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         #
         # ROI
         #
-        self.ROIWidget = slicer.qMRMLAnnotationROIWidget()
-        self.roiNode = slicer.vtkMRMLAnnotationROINode()
-        slicer.mrmlScene.AddNode(self.roiNode)
-        self.ROIWidget.setMRMLAnnotationROINode(self.roiNode)
+        self.ROIWidget = slicer.qMRMLMarkupsROIWidget()
+        self.roiNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Calcium ROI")
+        self.ROIWidget.setMRMLMarkupsNode(self.roiNode)
         roiFormLayout.addRow("", self.ROIWidget)
 
         # Add vertical spacer
@@ -321,16 +320,19 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
     def statsAsCSV(self, repWidget, volumeNode):
         if self.totalScores is None:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Data not existing", "No statistics calculated")
+            slicer.util.warningDisplay("No statistics calculated", windowTitle="Data not existing")
             return
         row={}
         row['CaseID']=volumeNode.GetName()
         for sr in self.summary_reports:
             row[sr.replace(" ","")]=self.totalScores[sr]
 
-        repWidget.insertRow(**row)
-      
-        qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+        try:
+            repWidget.insertRow(**row)
+        except CaseReportsStorageError as ex:
+            slicer.util.errorDisplay("The data were not saved: {}".format(ex), windowTitle="Save results")
+            return
+        slicer.util.infoDisplay("The data were saved successfully", windowTitle="Data saved")
 
 
     def computeDensityScore(self, d):
@@ -352,7 +354,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.selectedLabelList = []
         if self.volumeNode and self.roiNode:
             slicer.vtkSlicerCropVolumeLogic().CropVoxelBased(self.roiNode, self.volumeNode, self.croppedNode)
-            croppedImage    = sitk.ReadImage( sitkUtils.GetSlicerITKReadWriteAddress(self.croppedNode.GetName()))
+            croppedImage    = sitkUtils.PullVolumeFromSlicer(self.croppedNode)
             thresholdImage  = sitk.BinaryThreshold(croppedImage,self.ThresholdMin, self.ThresholdMax, 1, 0)
             connectedCompImage  =sitk.ConnectedComponent(thresholdImage, True)
             relabelImage  =sitk.RelabelComponent(connectedCompImage)
@@ -360,7 +362,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             labelStatFilter.Execute(croppedImage, relabelImage)
             if relabelImage.GetPixelID() != sitk.sitkInt16:
                 relabelImage = sitk.Cast( relabelImage, sitk.sitkInt16 )
-            sitk.WriteImage( relabelImage, sitkUtils.GetSlicerITKReadWriteAddress(self.labelsNode.GetName()))
+            sitkUtils.PushVolumeToSlicer(relabelImage, targetNode=self.labelsNode)
 
             nLabels = labelStatFilter.GetNumberOfLabels()
             #print "Number of labels = ", nLabels
@@ -421,7 +423,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 dnode.SetColor(rgb)
                 #Enable Slice intersection
                 dnode.SetSliceDisplayMode(0)
-                dnode.SetSliceIntersectionVisibility(1)
+                dnode.SetVisibility2D(True)
 
                 self.addLabel(count, rgb, [score,mass_score,volume,mean,max])
                 count = count+1
