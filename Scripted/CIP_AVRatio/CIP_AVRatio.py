@@ -8,7 +8,7 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
-from CIP.logic import Util
+from CIP.logic import Util, VolumeRulers
 from CIP.ui import CaseReportsWidget
 from CIP.ui import PdfReporter
 
@@ -58,10 +58,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                 SlicerUtil.changeContrastWindow(350, 40)
                 self.initialFOV = self.getInitialFOV()
 
-            elif callData.GetClassName() == 'vtkMRMLAnnotationRulerNode':
-                self.setRulersOptions(self.rulers_ID, self.rulerType, self.structureID)
-                self.refreshTextboxes()
-
         self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
         self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
 
@@ -71,8 +67,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.zoomToSeedTimer.timeout.connect(self.zoomToSeed)
 
         self.interactor = None
-        self.rulerType = -1
-        self.structureID = -1
 
         self.initialFOV = self.getInitialFOV()
         # self.initialRAS = self.getInitialRAS()
@@ -439,6 +433,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
         # Stop listening to Scene events
         self.__removeSceneObservables()
+        self.logic.rulers.removeObservers()
 
         # Hide rulers
         if self.currentVolumeId:
@@ -450,6 +445,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
         self.__removeSceneObservables()
+        self.logic.rulers.removeObservers()
         self.reportsWidget.cleanup()
         self.reportsWidget = None
 
@@ -561,26 +557,27 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     def onGreenViewButton(self):
         SlicerUtil.changeLayoutToCoronal()
 
-    def createRulersNode(self):
+    def startRulerPlacement(self, rulerType, button):
+        """ The user will place the two ends of a ruler with the mouse
+        :param rulerType: 'AL', 'AS', 'VL' or 'VS' (airway/vessel, long/short)
+        :param button: button of this type of ruler
+        """
+        self.removeZoomObserver()
+        self.resetAVButtonsColor()
         volumeId = self.volumeSelector.currentNodeID
         if volumeId == '':
-            self.resetAVButtonsColor()
             self.showUnselectedVolumeWarningMessage()
             return
 
-        self.logic.activateRulersListNode(volumeId, createIfNotExist=True)
-        self.switchToRulerMode()
-
-    def switchToRulerMode(self):
-        applicationLogic = slicer.app.applicationLogic()
-        selectionNode = applicationLogic.GetSelectionNode()
-        selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLAnnotationRulerNode")
-        interactionNode = applicationLogic.GetInteractionNode()
-        interactionNode.SwitchToSinglePlaceMode()
-
-    def setRulersOptions(self, rulers_id, rulerType=-1, structureID=-1):
-        self.logic.setRulersNameAndColor(rulerType, structureID, rulers_id)
-        self.resetAVButtonsColor()
+        button.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
+        self.activeRuler = rulerType
+        # Do not keep the rulers that were not finished
+        self.logic.rulers.removeIncomplete()
+        if self.logic.getRuler(volumeId, rulerType, self.rulers_ID) is not None:
+            # This type of ruler already exists in the current set. Start a new one
+            self.rulers_ID += 1
+        ruler = self.logic.startRulerPlacement(volumeId, rulerType, self.rulers_ID)
+        self.logic.rulers.addObserver(ruler, self.onRulerPlaced)
 
     def getCurrentSelectedStructure(self):
         """ Get the current selected structure id
@@ -618,25 +615,12 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         meanAirwayDiameter = None
         meanVesselDiameter = None
         if not reset:
-            # Airway
-            longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(self.logic.AIRWAY, self.rulers_ID)
-
-            # Vessel
-            longVesselRuler, shortVesselRuler = self.logic.getRulerNodesForStructure(self.logic.VESSEL, self.rulers_ID)
-
-            if longAirwayRuler and shortAirwayRuler:
-                longAirway = longAirwayRuler.GetDistanceMeasurement()
-                shortAirway = shortAirwayRuler.GetDistanceMeasurement()
-                meanAirwayDiameter = (longAirway + shortAirway) / 2.0
-                meanAirwayDiameter = round(meanAirwayDiameter, 2)
-
+            meanAirwayDiameter = self.logic.getMeanDiameter(self.logic.AIRWAY, self.rulers_ID)
+            if meanAirwayDiameter is not None:
                 self.airwayMeanTextBox.setText(str(meanAirwayDiameter))
-            if longVesselRuler and shortVesselRuler:
-                longVessel = longVesselRuler.GetDistanceMeasurement()
-                shortVessel = shortVesselRuler.GetDistanceMeasurement()
-                meanVesselDiameter = (longVessel + shortVessel) / 2.0
-                meanVesselDiameter = round(meanVesselDiameter, 2)
 
+            meanVesselDiameter = self.logic.getMeanDiameter(self.logic.VESSEL, self.rulers_ID)
+            if meanVesselDiameter is not None:
                 self.vesselMeanTextBox.setText(str(meanVesselDiameter))
             if meanAirwayDiameter is not None and meanVesselDiameter is not None and meanVesselDiameter != 0:
                 try:
@@ -735,31 +719,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         SlicerUtil.changeContrastWindow(1500, -450)
         self.refreshTextboxes()
 
-    def onStructureClicked(self, button):
-        fiducialsNode = self.getFiducialsNode(self.volumeSelector.currentNodeID)
-        if fiducialsNode is not None:
-            self.__addRuler__(button.text, self.volumeSelector.currentNodeID)
-
-            markupsLogic = slicer.modules.markups.logic()
-            markupsLogic.SetActiveListID(fiducialsNode)
-
-            applicationLogic = slicer.app.applicationLogic()
-            selectionNode = applicationLogic.GetSelectionNode()
-
-            selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLAnnotationRulerNode")
-            interactionNode = applicationLogic.GetInteractionNode()
-            interactionNode.SwitchToSinglePlaceMode()
-
-    def onRulerUpdated(self, node, event):
-        self.refreshTextboxes()
-
-    def checkNode(self, nodeName):
-        node = slicer.mrmlScene.GetNodesByName(nodeName).GetItemAsObject(0)
-        if node:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), 'Remove ruler/s',
-                                   'Please remove ruler/s before adding more of the same type')
-            return False
-        return True
+    def onRulerPlaced(self, node, event):
+        if self.logic.rulers.isComplete(node):
+            self.logic.rulers.removeObservers(node)
+            self.resetAVButtonsColor()
+            self.refreshTextboxes()
 
     def resetAVButtonsColor(self):
         self.placeLongAirwayRulerButton.setStyleSheet("background-color: white; font-weight:bold")
@@ -768,65 +732,16 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.placeShortVesselRulerButton.setStyleSheet("background-color: white; font-weight:bold")
 
     def onPlaceLongAirwayRulerClicked(self):
-        self.removeZoomObserver()
-        # self.refreshTextboxes()
-
-        # if self.checkNode('AL'):
-        self.resetAVButtonsColor()
-        self.placeLongAirwayRulerButton.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
-        self.createRulersNode()
-        self.rulerType = 0
-        self.structureID = self.logic.AIRWAY
-
-        self.activeRuler = 'AL'
-        ruler_name = 'AL_{}'.format(str(self.rulers_ID))
-        if slicer.mrmlScene.GetNodesByName(ruler_name).GetItemAsObject(0) is not None:
-            self.rulers_ID += 1
+        self.startRulerPlacement('AL', self.placeLongAirwayRulerButton)
 
     def onPlaceShortAirwayRulerClicked(self):
-        self.removeZoomObserver()
-        # self.refreshTextboxes()
-
-        # if self.checkNode('AS'):
-        self.resetAVButtonsColor()
-        self.placeShortAirwayRulerButton.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
-        self.createRulersNode()
-        self.rulerType = 1
-        self.structureID = self.logic.AIRWAY
-        self.activeRuler = 'AS'
-        ruler_name = 'AS_{}'.format(str(self.rulers_ID))
-        if slicer.mrmlScene.GetNodesByName(ruler_name).GetItemAsObject(0) is not None:
-            self.rulers_ID += 1
+        self.startRulerPlacement('AS', self.placeShortAirwayRulerButton)
 
     def onPlaceLongVesselRulerClicked(self):
-        self.removeZoomObserver()
-        # self.refreshTextboxes()
-
-        # if self.checkNode('VL'):
-        self.resetAVButtonsColor()
-        self.placeLongVesselRulerButton.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
-        self.createRulersNode()
-        self.rulerType = 2
-        self.structureID = self.logic.VESSEL
-        self.activeRuler = 'VL'
-        ruler_name = 'VL_{}'.format(str(self.rulers_ID))
-        if slicer.mrmlScene.GetNodesByName(ruler_name).GetItemAsObject(0) is not None:
-            self.rulers_ID += 1
+        self.startRulerPlacement('VL', self.placeLongVesselRulerButton)
 
     def onPlaceShortVesselRulerClicked(self):
-        self.removeZoomObserver()
-        # self.refreshTextboxes()
-
-        # if self.checkNode('VS'):
-        self.resetAVButtonsColor()
-        self.placeShortVesselRulerButton.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
-        self.createRulersNode()
-        self.rulerType = 3
-        self.structureID = self.logic.VESSEL
-        self.activeRuler = 'VS'
-        ruler_name = 'VS_{}'.format(str(self.rulers_ID))
-        if slicer.mrmlScene.GetNodesByName(ruler_name).GetItemAsObject(0) is not None:
-            self.rulers_ID += 1
+        self.startRulerPlacement('VS', self.placeShortVesselRulerButton)
 
     # def onMoveUpRulerClicked(self):
     #     self.stepSlice(1)
@@ -870,7 +785,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
-            coords = [0, 0, 0, 0]
             a1_long = a2_long = v1_long = v2_long = None
             a1_short = a2_short = v1_short = v2_short = None
             a1_mean = a2_mean = v1_mean = v2_mean = None
@@ -883,49 +797,24 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             for rr in range(self.rulers_ID+1):
                 longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(self.logic.AIRWAY, rr)
 
-                if longAirwayRuler and shortAirwayRuler:
-                    airwayLongMm = round(longAirwayRuler.GetDistanceMeasurement(), 2)
-                    airwayShortMm = round(shortAirwayRuler.GetDistanceMeasurement(), 2)
-
-                    longAirwayRuler.GetPositionWorldCoordinates1(coords)
-                    a1_long = list(coords)
-                    longAirwayRuler.GetPositionWorldCoordinates2(coords)
-                    a2_long = list(coords)
-
-                    shortAirwayRuler.GetPositionWorldCoordinates1(coords)
-                    a1_short = list(coords)
-                    shortAirwayRuler.GetPositionWorldCoordinates2(coords)
-                    a2_short = list(coords)
-
-                    meanAirwayDiameter = (longAirwayRuler.GetDistanceMeasurement() +
-                                          shortAirwayRuler.GetDistanceMeasurement()) / 2.0
-
-                    meanAirwayDiameter = round(meanAirwayDiameter, 2)
-
+                if self.logic.rulers.isComplete(longAirwayRuler) and self.logic.rulers.isComplete(shortAirwayRuler):
+                    airwayLongMm = round(self.logic.rulers.getLength(longAirwayRuler), 2)
+                    airwayShortMm = round(self.logic.rulers.getLength(shortAirwayRuler), 2)
+                    a1_long, a2_long = self.logic.rulers.getEndpoints(longAirwayRuler)
+                    a1_short, a2_short = self.logic.rulers.getEndpoints(shortAirwayRuler)
+                    meanAirwayDiameter = self.logic.getMeanDiameter(self.logic.AIRWAY, rr)
                 else:
                     meanAirwayDiameter = 0.0
 
                 # VESSEL
                 longVesselRuler, shortVesselRuler = self.logic.getRulerNodesForStructure(self.logic.VESSEL, rr)
 
-                if longVesselRuler and shortVesselRuler:
-                    vesselLongMm = round(longVesselRuler.GetDistanceMeasurement(), 2)
-                    vesselShortMm = round(shortVesselRuler.GetDistanceMeasurement(), 2)
-
-                    longVesselRuler.GetPositionWorldCoordinates1(coords)
-                    v1_long = list(coords)
-                    longVesselRuler.GetPositionWorldCoordinates2(coords)
-                    v2_long = list(coords)
-
-                    shortVesselRuler.GetPositionWorldCoordinates1(coords)
-                    v1_short = list(coords)
-                    shortVesselRuler.GetPositionWorldCoordinates2(coords)
-                    v2_short = list(coords)
-
-                    meanVesselDiameter = (longVesselRuler.GetDistanceMeasurement() +
-                                          shortVesselRuler.GetDistanceMeasurement()) / 2.0
-
-                    meanVesselDiameter = round(meanVesselDiameter, 2)
+                if self.logic.rulers.isComplete(longVesselRuler) and self.logic.rulers.isComplete(shortVesselRuler):
+                    vesselLongMm = round(self.logic.rulers.getLength(longVesselRuler), 2)
+                    vesselShortMm = round(self.logic.rulers.getLength(shortVesselRuler), 2)
+                    v1_long, v2_long = self.logic.rulers.getEndpoints(longVesselRuler)
+                    v1_short, v2_short = self.logic.rulers.getEndpoints(shortVesselRuler)
+                    meanVesselDiameter = self.logic.getMeanDiameter(self.logic.VESSEL, rr)
                 else:
                     meanVesselDiameter = 0.0
 
@@ -1180,87 +1069,32 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
 
     def __init__(self):
         self.currentActiveVolumeId = None
-        # self.currentVolumesLoaded = set()
+        # The role of each ruler is AL_n, AS_n, VL_n or VS_n (airway/vessel, long/short, number of the set). It is saved with the
+        # scene, so it should not be changed
+        self.rulers = VolumeRulers("CIP_AVRatio", "AV ratio rulers")
 
-    def setRulersNameAndColor(self, rulerType, structureID, id_rulers):
-        rulersNode = slicer.mrmlScene.GetNodesByClass('vtkMRMLAnnotationRulerNode')
-        node = rulersNode.GetItemAsObject(rulersNode.GetNumberOfItems() - 1)
-        if rulerType == 0:
-            name = 'AL_{}'.format(str(id_rulers))
-            node.SetName(name)
-        elif rulerType == 1:
-            name = 'AS_{}'.format(str(id_rulers))
-            node.SetName(name)
-        elif rulerType == 2:
-            name = 'VL_{}'.format(str(id_rulers))
-            node.SetName(name)
-        elif rulerType == 3:
-            name = 'VS_{}'.format(str(id_rulers))
-            node.SetName(name)
-
-        if structureID == self.AIRWAY:
-            self.__changeColor__(node, self.defaultAirwayColor)
-        elif structureID == self.VESSEL:
-            self.__changeColor__(node, self.defaultVesselColor)
-
-        textDisplayNode = node.GetAnnotationTextDisplayNode()
-        textDisplayNode.SetOpacity(0.3)
-
-    def getRootAnnotationsNode(self):
-        """ Get the root annotations node global to the scene, creating it if necessary
-        :return: "All Annotations" vtkMRMLAnnotationHierarchyNode
+    def getRuler(self, volumeId, rulerType, ruler_id):
+        """ Search for a ruler
+        :param rulerType: 'AL', 'AS', 'VL' or 'VS'
+        :param ruler_id: number of the set
+        :return: vtkMRMLMarkupsLineNode or None
         """
-        return SlicerUtil.getRootAnnotationsNode()
+        return self.rulers.find(volumeId, '{}_{}'.format(rulerType, ruler_id))
 
-    def getRulersListNode(self, volumeId, createIfNotExist=True):
-        """ Get the rulers node for this volume, creating it if it doesn't exist yet
-        :param volumeId:
-        :return: "volumeId_avRulersNode" vtkMRMLAnnotationHierarchyNode
+    def startRulerPlacement(self, volumeId, rulerType, ruler_id):
+        """ The user will place the two ends of the ruler with the mouse
+        See getRuler for the parameters
+        :return: vtkMRMLMarkupsLineNode
         """
-        # Search for the current volume hierarchy node (each volume has its own hierarchy)
-        nodeName = volumeId + '_avRulersNode'
-        rulersNode = SlicerUtil.getNode(nodeName)
-
-        if rulersNode is None and createIfNotExist:
-            # Create the node
-            annotationsLogic = slicer.modules.annotations.logic()
-            rootHierarchyNode = self.getRootAnnotationsNode()
-            annotationsLogic.SetActiveHierarchyNodeID(rootHierarchyNode.GetID())
-            annotationsLogic.AddHierarchy()
-            n = rootHierarchyNode.GetNumberOfChildrenNodes()
-            rulersNode = rootHierarchyNode.GetNthChildNode(n-1)
-            # Rename the node
-            rulersNode.SetName(nodeName)
-            logging.debug("Created node " + nodeName + " (general rulers node for this volume")
-
-        # Return the node
-        return rulersNode
-
-    def activateRulersListNode(self, volumeId, createIfNotExist=True):
-        nodeName = volumeId + '_avRulersNode'
-        rulersNode = SlicerUtil.getNode(nodeName)
-
-        annotationsLogic = slicer.modules.annotations.logic()
-
-        if rulersNode is None and createIfNotExist:
-            # Create the node
-            rootHierarchyNode = self.getRootAnnotationsNode()
-            annotationsLogic.SetActiveHierarchyNodeID(rootHierarchyNode.GetID())
-            annotationsLogic.AddHierarchy()
-            n = rootHierarchyNode.GetNumberOfChildrenNodes()
-            rulersNode = rootHierarchyNode.GetNthChildNode(n - 1)
-            # Rename the node
-            rulersNode.SetName(nodeName)
-            logging.debug("Created node " + nodeName + " (general rulers node for this volume")
-        elif rulersNode is not None:
-            annotationsLogic.SetActiveHierarchyNodeID(rulersNode.GetID())
+        role = '{}_{}'.format(rulerType, ruler_id)
+        color = self.defaultAirwayColor if rulerType in ('AL', 'AS') else self.defaultVesselColor
+        return self.rulers.startPlacement(volumeId, role, role, color)
 
     def getRulerNodesForStructure(self, structureId, ruler_id):
-        """ Search for the right ruler node to be created based on the volume and the selected
-        structure (Airway or Vessel).
-        It also creates the necessary node hierarchy if it doesn't exist.
+        """ Search for the two rulers of a structure (Airway or Vessel).
         :param structureId: Airway (1), Vessel (2)
-        :return:
+        :param ruler_id: number of the set
+        :return: tuple with the long and the short ruler (None if it does not exist)
         """
         if structureId == self.AIRWAY:  # Airway
             longNodeName = 'AL_{}'.format(str(ruler_id))
@@ -1276,69 +1110,32 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
 
         return longNode, shortNode
 
+    def getMeanDiameter(self, structureId, ruler_id):
+        """ Mean of the long and short diameters of a structure in mm, or None if any of the two rulers is not complete
+        See getRulerNodesForStructure for the parameters
+        """
+        longDiameter, shortDiameter = [self.rulers.getLength(node) for node in self.getRulerNodesForStructure(structureId, ruler_id)]
+        if longDiameter is None or shortDiameter is None:
+            return None
+        return round((longDiameter + shortDiameter) / 2.0, 2)
+
     def hideAllRulers(self):
         """
-        Hide all the current rulers in the scene
+        Hide the rulers of this module in all the volumes
         :return:
         """
-        nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLAnnotationRulerNode")
-        for i in range(nodes.GetNumberOfItems()):
-            nodes.GetItemAsObject(i).SetDisplayVisibility(False)
+        self.rulers.hideAll()
 
     def rulersVisible(self, volumeId, visible):
         """ Show or hide all the ruler nodes
         """
-        if volumeId is not None:
-            rulersListNode = self.getRulersListNode(volumeId, False)
-            if rulersListNode:
-                for i in range(rulersListNode.GetNumberOfChildrenNodes()):
-                    nodeWrapper = rulersListNode.GetNthChildNode(i)
-                    # nodeWrapper is also a HierarchyNode. We need to look for its only child that will be the rulerNode
-                    col = vtk.vtkCollection()
-                    nodeWrapper.GetChildrenDisplayableNodes(col)
-                    rulerNode = col.GetItemAsObject(0)
-                    rulerNode.SetDisplayVisibility(visible)
-
-    def __changeColor__(self, node, color):
-        for i in range(3):
-            n = node.GetNthDisplayNode(i)
-            if n:
-                n.SetColor(color)
-
-        layoutManager = slicer.app.layoutManager()
-        # Test the layout manager is not none in case the module is initialized without a main window
-        # This happens for example in automatic tests
-        if layoutManager is not None:
-            # Refresh UI to repaint both rulers. Is this the best way? Who knows...
-            activeWindow = layoutManager.layout
-            if activeWindow == self.AXIAL:
-                layoutManager.sliceWidget('Red').sliceView().mrmlSliceNode().Modified()
-            elif activeWindow == self.SAGITTAL:
-                layoutManager.sliceWidget('Yellow').sliceView().mrmlSliceNode().Modified()
-            else:
-                layoutManager.sliceWidget('Green').sliceView().mrmlSliceNode().Modified()
-
-    def changeActiveRulersColor(self, volumeId):
-        """ Change the color for all the rulers in this volume
-        :param volumeId:
-        :param color:
-        :return:
-        """
-        for structureId, color in zip([self.AIRWAY, self.VESSEL], [self.defaultAirwayColor, self.defaultVesselColor]):
-            node, new = self.getRulerNodeForVolumeAndStructure(volumeId, structureId, createIfNotExist=False)
-            if node:
-                self.__changeColor__(node, color)
+        self.rulers.setVisible(volumeId, visible)
 
     def removeRulers(self, volumeId):
         """ Remove all the rulers for the selected volume
         :param volumeId:
-        :param structureId:
         """
-        #rulerNode, newNode = self.getRulerNodeForVolumeAndStructure(volumeId, structureId)
-        rulersListNode = self.getRulersListNode(volumeId, createIfNotExist=False)
-        if rulersListNode:
-            rulersListNode.RemoveAllChildrenNodes()
-            slicer.mrmlScene.RemoveNode(rulersListNode)
+        self.rulers.removeAll(volumeId)
 
     def RAStoIJK(self, volumeNode, rasCoords):
         """ Transform a list of RAS coords in IJK for a volume
