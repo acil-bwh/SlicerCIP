@@ -116,8 +116,8 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         parametersFormLayout.setVerticalSpacing(5)
 
         self.CTSelector = slicer.qMRMLNodeComboBox()
-        self.CTSelector.nodeTypes = (("vtkMRMLScalarVolumeNode"), "")
-        self.CTSelector.addAttribute("vtkMRMLScalarVolumeNode", "LabelMap", 0)
+        # The labelmaps are not listed because showChildNodeTypes is False
+        self.CTSelector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
         self.CTSelector.selectNodeUponCreation = False
         self.CTSelector.addEnabled = False
         self.CTSelector.removeEnabled = False
