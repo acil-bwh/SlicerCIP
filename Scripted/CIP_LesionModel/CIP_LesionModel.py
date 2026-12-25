@@ -710,10 +710,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.nodulesComboBox.setItemData(self.nodulesComboBox.count - 1, index)
         self.nodulesComboBox.currentIndex = self.nodulesComboBox.count - 1
 
-        # Lesion type
-        self.lesionTypeRadioButtonGroup.buttons()[0].setChecked(True)
-        self.logic.lesionTypes[(self.currentVolume, index)] = self.lesionTypeRadioButtonGroup.buttons()[0].text
-
         # Enable signals again
         self.nodulesComboBox.blockSignals(False)
         # Activate nodule
@@ -761,6 +757,11 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             model.SetDisplayVisibility(True)
 
         self.__refreshSegmentationControls__()
+
+        # Lesion type of this nodule
+        lesionType = self.logic.getLesionType(self.currentVolume, noduleIndex)
+        for button in self.lesionTypeRadioButtonGroup.buttons():
+            button.setChecked(button.text == lesionType)
 
         # Jump to the central seed (if it exist)
         seeds = self.logic.getSeeds(markupNode)
@@ -1033,12 +1034,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             fidNode = self.logic.getNthFiducialsListNode(self.currentVolume, nodule)
             for pointId, coords in self.logic.getSeeds(fidNode):
                 coords = Util.ras_to_lps(coords)
-                descr = "{}-Unknown".format(nodule)
-                if (self.currentVolume, nodule) in self.logic.lesionTypes:
-                    if self.logic.lesionTypes[self.currentVolume, nodule] == 1:
-                        descr = "{}-Nodule".format(nodule)
-                    elif self.logic.lesionTypes[self.currentVolume, nodule] == 2:
-                        descr = "{}-Tumor".format(nodule)
+                descr = "{}-{}".format(nodule, self.logic.getLesionType(self.currentVolume, nodule))
                 geom.add_point(Point(0, 86, 0, coords, descr))
 
         geom.to_xml_file(filePath)
@@ -1233,10 +1229,10 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         d[keyName]["Date"] = date
         d[keyName]["NoduleId"] = noduleIndex
         d[keyName]["SphereRadius"] = sphereRadius
-        d[keyName]["Threshold"] = self.logic.marchingCubesFilters[(volume.GetID(), noduleIndex)].GetValue(0) \
-            if (volume.GetID(), noduleIndex) in self.logic.marchingCubesFilters else str(self.logic.defaultThreshold)
-        d[keyName]["LesionType"] = self.logic.lesionTypes[(volume.GetID(), noduleIndex)] \
-            if (volume.GetID(), noduleIndex) in self.logic.lesionTypes else 'Unknown'
+        # Empty if the labelmap was not created by the segmentation algorithm of this module
+        labelmap = self.logic.getNthNoduleLabelmapNode(volume, noduleIndex)
+        d[keyName]["Threshold"] = (labelmap.GetAttribute(self.logic.THRESHOLD_ATTRIBUTE) or "") if labelmap is not None else ""
+        d[keyName]["LesionType"] = self.logic.getLesionType(volume, noduleIndex)
         d[keyName]["Seeds_LPS"] = coordsList.__str__()
         d[keyName]["Axis"] = self.logic.getAxisStringRepr(volume, noduleIndex)
 
@@ -1365,7 +1361,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.runNoduleSegmentation()
 
     def __onLesionTypeChanged__(self, button):
-        self.logic.lesionTypes[(self.currentVolume, self.currentNoduleIndex)] = self.lesionTypeRadioButtonGroup.checkedId()
+        self.logic.setLesionType(self.currentVolume, self.currentNoduleIndex, button.text)
 
     def __onCLISegmentationFinished__(self, currentVolume, noduleIndex):
         """ Triggered when the CLI segmentation has finished the work.
@@ -1482,6 +1478,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     NODULES_FOLDER_ATTRIBUTE = "CIP.LesionModel.NodulesFolder"
     # Attribute of the labelmap created by the segmentation algorithm
     THRESHOLD_ATTRIBUTE = "CIP.LesionModel.Threshold"
+    # Attribute of the fiducials node
+    LESION_TYPE_ATTRIBUTE = "CIP.LesionModel.LesionType"
+    LESION_TYPES = ("Unknown", "Nodule", "Tumor")
 
     def __init__(self):
         """
@@ -1502,7 +1501,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         # self.origin = None                  # Current origin (centroid of the nodule)
         self.currentDistanceMaps = {}   # Dictionary of distance maps from the specified origin for each nodule in a particular volume
         self.currentCentroids = {}      # Centroid, dimensions and spacing used to calculate each one of the distance maps
-        self.lesionTypes = {}       # Dict of (Volume, nodule) with the type of lesion (nodule, tumor)
 
         # Different sphere sizes depending on the case
         self.__spheresDict__ = dict()
@@ -1842,6 +1840,22 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
                     seeds.append((fiducialsNode.GetNthControlPointID(i), coords))
         return seeds
 
+    def getLesionType(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Type of lesion that the user selected for a nodule
+        @return: one of LESION_TYPES
+        """
+        fiducialsNode = self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        lesionType = fiducialsNode.GetAttribute(self.LESION_TYPE_ATTRIBUTE) if fiducialsNode is not None else None
+        return lesionType or self.LESION_TYPES[0]
+
+    def setLesionType(self, vtkMRMLScalarVolumeNode, noduleIndex, lesionType):
+        """ Set the type of lesion of a nodule. It is saved with the scene
+        @param lesionType: one of LESION_TYPES
+        """
+        if lesionType not in self.LESION_TYPES:
+            raise ValueError("Unknown type of lesion: {}".format(lesionType))
+        self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex).SetAttribute(self.LESION_TYPE_ATTRIBUTE, lesionType)
+
     def getNthAxis(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
         Get the rulers with the axis of a nodule (width, height and depth)
@@ -2137,14 +2151,14 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         self.__invalidateDistances__(vtkMRMLScalarVolumeNode, noduleIndex)
         # The index can be used again for a new nodule
         key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
-        for d in (self.thresholdFilters, self.marchingCubesFilters, self.modelTransformFilters, self.lesionTypes):
+        for d in (self.thresholdFilters, self.marchingCubesFilters, self.modelTransformFilters):
             d.pop(key, None)
         self.shSceneNode.RemoveItem(node)
         return True
 
     def clear(self):
         """ Forget the data of all the nodules. The ids of the volumes can be used again after closing a scene """
-        for d in (self.currentDistanceMaps, self.currentCentroids, self.lesionTypes, self.thresholdFilters,
+        for d in (self.currentDistanceMaps, self.currentCentroids, self.thresholdFilters,
                   self.marchingCubesFilters, self.modelTransformFilters):
             d.clear()
 
