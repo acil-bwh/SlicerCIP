@@ -61,11 +61,9 @@ They were compiled with the headers of VTK 9.6.2 and ITK 5.4, linked with the li
 
 | Module | Tests passed |
 |---|---|
-| AirwayInspector | 10 of 10 |
-| RegionType | 6 of 6 |
+| AirwayInspector | 13 of 13 |
+| RegionType | 8 of 8 |
 | ParticlesDisplay | 5 of 5 |
-
-Five faults that were found later are not corrected in these versions. They are in [Known issues](KnownIssues.md#c-modules-faults-that-are-still-there).
 
 The CMake files of the extension were configured only with simulated dependencies.
 

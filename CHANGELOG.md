@@ -41,7 +41,10 @@ The modules work with Slicer 5.12 again (Python 3.12, NumPy 2, VTK 9.6). They we
 | Parenchyma Subtype Training, Points Labelling | Scenes with volumes of the same name, or where one name is the beginning of another (their points were mixed), volumes renamed after placing points (not saved), and files with old codes that were loaded and saved again (points could be lost). |
 | All the reports | Databases written by a version with other columns: values could be displayed and exported under the name of another measurement. The new version cannot detect rows that were already saved again in that way. |
 | AirwayInspector | Rows of method 3 in CSV files (not valid), and airways created with the key `a` outside the axial view (created in another place). Also values read from the table after selecting another airway or method without analyzing it: they could belong to the previous one. |
+| AirwayInspector | Phase congruency (method 2) with more than one airway: it was tuned with the last slice that was created. In a synthetic case the inner radius was 2.722 instead of 2.696. |
+| AirwayInspector | Settings changed without analyzing again (**Compute Wall Automatically** off), and **Compute Wall For All Airways** with airways created with other settings: the results did not belong to the settings that were saved. |
 | RegionType | Several label maps in a session: saving the output of one could replace the file of another. |
+| RegionType | Edited output label maps: they were replaced with a copy of the input when the input or the output was selected in the panel. Check the saved files. |
 
 Every correction is a separate commit whose title starts with `BUG(results)`. Its message has the old and new behaviour, an example and the test.
 

@@ -67,17 +67,10 @@ The panel, its help and the titles of the report say that the score is a non-sta
 - The decimals of the threshold are dropped.
 - "PC - Multiple Kernels" cannot work from the panel. It now reports the failure instead of storing the values of another method. Decide whether to remove it.
 
-## C++ modules: faults that are still there
+## Other C++ modules
 
-These are errors, not decisions. A correction with a test was prepared for each one, but it is not in the repository yet.
-
-| Module | What happens | What to do until then |
-|---|---|---|
-| AirwayInspector | Phase congruency (method 2) is tuned with the last slice that was created, not with the one of the airway. In a synthetic case the inner radius was 2.722 instead of 2.696. | With this method, analyze each airway just after its slice is created. Do not use "Compute Wall For All Airways". |
-| AirwayInspector | If a setting is changed without analyzing again ("Compute Wall Automatically" is off), the table and the CSV keep the results of the previous settings. | Press **Compute Wall For Selected Airway** after every change. |
-| AirwayInspector | "Compute Wall For All Airways" saves the settings of the panel in every airway, but measures slices that were created with other settings. | Use the same settings for all the airways from the start. |
-| RegionType | If an output label map was edited, selecting its input again, or opening the panel after loading the scene, replaces it with a copy of the input. **The edits are lost.** | Save the edited label map with another name. |
-| RegionType | All the regions and types are visible again after selecting another output or loading a scene. | Select them again. |
+- **RegionType:** the edits of an output label map are kept, unless the voxels of its input change afterwards. Then the output is replaced with a copy of the input, without asking.
+- **ParticlesDisplay:** if particles of CIP are saved with the coordinate system RAS (LPS is the default), Slicer converts the positions but not the direction vectors. When that file is loaded, the glyphs have a wrong orientation.
 
 ## Rulers (PAA, RV/LV and AV ratios)
 

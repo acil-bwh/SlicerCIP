@@ -32,11 +32,9 @@ Checked in Slicer 5.12.4 on macOS, with synthetic data. [Validation.md](Validati
 
 | Module | Status | What changed for 5.12 |
 |---|---|---|
-| `AirwayInspector` | Needs a build | It does not crash without an airway, and airways are saved in the scene |
+| `AirwayInspector` | Needs a build | It does not crash without an airway, and airways are saved in the scene. The results always belong to the settings and the slice of the airway |
 | `ParticlesDisplay` | Needs a build | It loads without the module of another extension, and draws the glyphs |
-| `RegionType` | Needs a build | Correct parent class, one output for each label map |
-
-AirwayInspector and RegionType still have faults that are not corrected. See [Known issues](KnownIssues.md#c-modules-faults-that-are-still-there).
+| `RegionType` | Needs a build | Correct parent class, one output for each label map. The edits of an output are kept |
 
 ## Programs of the Chest Imaging Platform
 
