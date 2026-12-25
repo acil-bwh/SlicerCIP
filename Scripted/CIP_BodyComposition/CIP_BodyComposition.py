@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import time
+import unittest.mock
 import numpy as np
 import logging
 
@@ -511,7 +512,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.removeObservers(self.__onSegmentationModified__)
         segmentationNode = self.getCurrentSegmentationNode()
         if segmentationNode is not None:
-            if self.getCurrentLabelMapNode() is None:
+            if self.getCurrentLabelMapNode() is None and not self.isLabelmapOutdated:
                 # Nothing was painted
                 self.editor.widget.setSegmentationNode(None)
                 slicer.mrmlScene.RemoveNode(segmentationNode)
@@ -521,7 +522,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
 
     def updateLabelmap(self):
         """Copy the segmentation to the labelmap if it was modified, or if the volume was moved
-        :return: labelmap node (None if nothing has been painted)"""
+        :return: labelmap node (None if nothing has been painted, or if it could not be updated. In that case the user has already
+        been informed, and isLabelmapOutdated is True)"""
         self.labelmapTimer.stop()
         segmentationNode = self.getCurrentSegmentationNode()
         if segmentationNode is None:
@@ -531,10 +533,11 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             try:
                 exportedNode = self.editor.exportLabelmap(labelmapNode)
             except ValueError as ex:
-                # Segments that were added in another module
-                self.isLabelmapOutdated = False
+                # Segments that were added in another module, or a volume that was modified. The previous labelmap must not be used
+                self.isLabelmapOutdated = True
+                self.__clearResults__()
                 slicer.util.errorDisplay("The labelmap was not updated. {}".format(ex), windowTitle="Labelmap not updated")
-                return labelmapNode
+                return None
             self.isLabelmapOutdated = False
             self.labelMapSlices = {}
             if labelmapNode is None:
@@ -672,7 +675,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             return
         labelmapNode = self.updateLabelmap()
         if labelmapNode is None:
-            slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
+            if not self.isLabelmapOutdated:
+                slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
             return
 
         # initialize Bar
@@ -872,6 +876,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         If backwards==True, we will go to the previous slice.
         The navigation is continuous, so if we get to the beginning/end, we we will start in the other side"""
         labelmapNode = self.updateLabelmap()
+        if self.isLabelmapOutdated:
+            return
         slices = self.getCurrentSlicesForCurrentLabel(labelmapNode) if labelmapNode is not None else None
         if slices is None:
             slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
@@ -969,7 +975,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.jumpSlice(backwards=False)
 
     def onBtnSyncLabelmapClicked(self):
-        if self.updateLabelmap() is None:
+        if self.updateLabelmap() is None and not self.isLabelmapOutdated:
             slicer.util.warningDisplay("There are not any structures painted in the volume", windowTitle="No structures")
 
     def onSaveLabelmapClicked(self):
@@ -1751,6 +1757,31 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
         self.assertEqual(self.widget.updateLabelmap().GetTransformNodeID(), ct.GetTransformNodeID())
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LIVER)
+
+    def test_labelmapNotUpdated(self):
+        """ There are no results when the labelmap cannot be updated, and what was painted is not lost """
+        if not self._openModule():
+            return
+        ct = self._createCT()
+        self._showVolume(ct)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        self.widget.analysisButton.click()
+        self.assertIsNotNone(self.widget.lastAnalysisResults)
+        # Segment that is added in another module
+        segmentation = self.widget.editor.segmentationNode.GetSegmentation()
+        segmentID = segmentation.AddEmptySegment("other")
+        self._addToSegment(np.roll(mask, 1, axis=0))
+        for i in range(2):
+            with unittest.mock.patch("slicer.util.errorDisplay") as errorDisplay:
+                self.widget.analysisButton.click()
+                self.assertEqual(errorDisplay.call_count, 1)
+            self.assertIsNone(self.widget.lastAnalysisResults)
+        segmentation.RemoveSegment(segmentID)
+        self.widget.analysisButton.click()
+        self.assertEqual(self._getStats(self.widget.lastAnalysisResults, self.LEFT_PECTORALIS_MAJOR)[0].Count, 50)
 
     def test_updateLabelmapAfterPainting(self):
         """ The labelmap is updated without pressing any button, so it can be saved at any moment """
