@@ -12,9 +12,9 @@ from xml.sax.saxutils import escape
 
 import os
 import platform
+import re
 import time
 import numpy as np
-import warnings
 
 class GeometryTopologyData(object):
     # Coordinate System Constants
@@ -40,11 +40,11 @@ class GeometryTopologyData(object):
 
     @property
     def seed_id(self):
+        """ Id of the next structure that is added. It is updated automatically, so it is set only to continue the ids of another object """
         return self.__seed_id__
 
     @seed_id.setter
     def seed_id(self, value):
-        warnings.warn("This property should not be set manually. Use with caution")
         self.__seed_id__ = value
 
     @property
@@ -195,11 +195,12 @@ class GeometryTopologyData(object):
     def from_xml(xml):
         """ Build a GeometryTopologyData object from a xml string.
         All the coordinates will be float.
+        The structures without id (they were saved by the first versions) get a new one.
         remark: Use the ElementTree instead of lxml module to be compatible with Slicer
-        :param xml: xml string
+        :param xml: xml string, or bytes with the contents of a file
         :return: new GeometryTopologyData object
         """
-        root = et.fromstring(xml)
+        root = et.fromstring(GeometryTopologyData.__decode__(xml) if isinstance(xml, bytes) else xml)
         geometry_topology = GeometryTopologyData()
 
         # NumDimensions. DEPRECATED
@@ -235,20 +236,45 @@ class GeometryTopologyData(object):
                 val.append(float(node_val.text))
             geometry_topology.dimensions = np.array(val)
 
+        structures_without_id = []
         # Points
         for xml_point_node in root.findall("Point"):
             point = Point.from_xml_node(xml_point_node)
             geometry_topology.add_point(point, fill_auto_fields=False)
+            if not xml_point_node.findtext("Id"):
+                structures_without_id.append(point)
 
         # BoundingBoxes
         for xml_bb_node in root.findall("BoundingBox"):
             bb = BoundingBox.from_xml_node(xml_bb_node)
-            geometry_topology.add_bounding_box(BoundingBox.from_xml_node(xml_bb_node), fill_auto_fields=False)
+            geometry_topology.add_bounding_box(bb, fill_auto_fields=False)
+            if not xml_bb_node.findtext("Id"):
+                structures_without_id.append(bb)
 
         # Set the new seed so that every point (or bounding box) added with "add_point" has a bigger id
         geometry_topology.update_seed()
+        for structure in structures_without_id:
+            structure.__id__ = geometry_topology.__seed_id__
+            geometry_topology.__seed_id__ += 1
 
         return geometry_topology
+
+    @staticmethod
+    def __decode__(content):
+        """ Get the text of a xml file. The parser only accepts some of the names of the encodings ("utf8" and "latin-1" are not valid),
+        and the first versions saved the files with the encoding of the system in Windows, whatever the header says
+        :param content: bytes
+        :return: string
+        """
+        if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return content.decode("utf-16")
+        header = re.match(rb"\s*<\?xml[^>]*encoding\s*=\s*[\"']([\w.-]+)", content[3:] if content.startswith(b"\xef\xbb\xbf") else content)
+        for encoding in ([header.group(1).decode("ascii")] if header else []) + ["utf-8"]:
+            try:
+                return content.decode(encoding).lstrip("\ufeff")
+            except (LookupError, UnicodeDecodeError):
+                pass
+        return content.decode("latin-1")
 
     def get_hashtable(self):
         """
@@ -392,7 +418,8 @@ class Structure(object):
         :param xml_node: xml Point element coming from a "find" instruction
         :return: new instance of the structure
         """
-        id = int(xml_node.find("Id").text)
+        # The files of the first versions do not have an id. 0: not set
+        id = int(xml_node.findtext("Id") or 0)
         chest_region = int(xml_node.find("ChestRegion").text)
         chest_type = int(xml_node.find("ChestType").text)
         featureNode = xml_node.find("ImageFeature")

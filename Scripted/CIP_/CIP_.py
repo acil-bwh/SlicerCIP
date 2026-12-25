@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest.mock
+import warnings
 
 import numpy as np
 import qt
@@ -476,6 +477,32 @@ class CIP_Test(ScriptedLoadableModuleTest):
                          "<Point><Id>0</Id><ChestRegion>2</ChestRegion><ChestType>5</ChestType><ImageFeature>1</ImageFeature>"
                          "<Description>My desc</Description><Timestamp>2015-10-21 04:00:00</Timestamp><UserName>u</UserName>"
                          "<MachineName>m</MachineName><Coordinate><value>2</value><value>3.5</value><value>3</value></Coordinate></Point>")
+
+    def test_geometryTopologyDataOldFiles(self):
+        """ Files without ids and with several encodings """
+        def point(id, name):
+            return ("<Point>{}<ChestRegion>2</ChestRegion><ChestType>5</ChestType><UserName>{}</UserName>"
+                    "<Coordinate><value>1</value><value>2</value><value>3.5</value></Coordinate></Point>").format(id, name)
+
+        box = "<BoundingBox><Id></Id><ChestRegion>3</ChestRegion><ChestType>2</ChestType><Start><value>1</value></Start>" \
+              "<Size><value>1</value></Size></BoundingBox>"
+        text = "<GeometryTopologyData>" + point("", "Jos\u00e9") + point("<Id>7</Id>", "a") + point("", "b") + box + "</GeometryTopologyData>"
+        for header, encoding in (("utf8", "utf-8"), ("UTF-8", "utf-8"), ("UTF-8", "utf-8-sig"), ("utf8", "utf-8-sig"), ("latin-1", "latin-1"),
+                                 ("ISO-8859-1", "latin-1"), ("utf8", "latin-1"), ("unknown", "latin-1"), ("windows-1252", "cp1252"),
+                                 ("UTF-16", "utf-16"), (None, "utf-8"), (None, "latin-1")):
+            xml = ('<?xml version="1.0" encoding="{}"?>\n'.format(header) if header else "") + text
+            fileName = os.path.join(self.folder, "points.xml")
+            with open(fileName, "wb") as f:
+                f.write(xml.encode(encoding))
+            for g in (GeometryTopologyData.from_xml_file(fileName), GeometryTopologyData.from_xml(xml)):
+                self.assertEqual([(p.id, p.user_name) for p in g.points], [(8, "Jos\u00e9"), (7, "a"), (9, "b")], (header, encoding))
+                self.assertEqual((g.bounding_boxes[0].id, g.seed_id), (10, 11))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            g.seed_id = 20
+        p = Point(2, 5, 1, [1, 2, 3])
+        g.add_point(p)
+        self.assertEqual((p.id, g.seed_id), (20, 21))
 
     def test_pdfReporter(self):
         template = os.path.join(self.folder, "template.html")
