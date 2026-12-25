@@ -271,7 +271,10 @@ class LabelmapSegmentEditor(EventsTrigger):
     def setActiveEffect(self, effectName):
         """ Select a tool
         :param effectName: "Paint", "Draw", "Erase"... None to go back to the regular mode of the mouse
+        Nothing is done when Slicer does not have views (--no-main-window), because the effects would crash
         """
+        if effectName and slicer.app.layoutManager() is None:
+            return
         self.widget.setActiveEffectByName(effectName if effectName else "")
 
     ########## Events

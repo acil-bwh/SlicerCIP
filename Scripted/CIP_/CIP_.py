@@ -815,7 +815,8 @@ class CIP_Test(ScriptedLoadableModuleTest):
 
         # The range limits the voxels that are modified, and the labels are exclusive
         editor.setActiveEffect("Threshold")
-        effect = editor.widget.activeEffect()
+        self.assertEqual(editor.widget.activeEffect() is None, slicer.app.layoutManager() is None)
+        effect = editor.widget.effectByName("Threshold")
         mask = slicer.vtkOrientedImageData()
         mask.DeepCopy(effect.selectedSegmentLabelmap())
         full = np.zeros(array.shape, np.uint8)
