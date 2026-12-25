@@ -1,6 +1,8 @@
 '''Calibrate a CT from the mean value of an area with air and an area with blood, which are marked by the user.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
+import unittest.mock
+
 import qt, ctk, slicer
 import numpy as np
 
@@ -386,3 +388,230 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         # If the CT was filtered, the filters must not be applied to the volume without calibration
         calibratedNode.RemoveNodeReferenceIDs(PreProcessingLogic.ORIGINAL_CT_REFERENCE_ROLE)
         return calibratedNode
+
+#
+# CIP_CalibrationTest
+#
+class CIP_CalibrationTest(ScriptedLoadableModuleTest):
+    """ Self test of the module. It uses synthetic data only """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skipped = []   # Tests that could not be run, and the reason. It is displayed by Testing/run_tests_in_slicer.py
+
+    def setUp(self):
+        slicer.mrmlScene.Clear(0)
+        self.panel = None
+        self.widget = None
+
+    def tearDown(self):
+        if self.widget is not None:
+            self.widget.cleanup()
+            self.panel.deleteLater()
+        slicer.mrmlScene.Clear(0)
+
+    ########## Synthetic data
+    def _createWidget(self):
+        """ Panel for the test. The one of the user is not modified """
+        self.panel = slicer.qMRMLWidget()
+        self.panel.setLayout(qt.QVBoxLayout())
+        self.panel.setMRMLScene(slicer.mrmlScene)
+        self.widget = CIP_CalibrationWidget(self.panel)
+        self.widget.setup()
+        return self.widget
+
+    def _getMasks(self):
+        """ Areas marked as air and blood """
+        air, blood = np.zeros((6, 8, 10), bool), np.zeros((6, 8, 10), bool)
+        air[1:3, 1:3, 1:5] = True
+        blood[3:5, 4:7, 5:9] = True
+        return air, blood
+
+    def _getArray(self, airValue=-950, bloodValue=100):
+        air, blood = self._getMasks()
+        array = np.full(air.shape, -425, np.int16)
+        # The mean is airValue
+        array[air] = airValue + 10
+        array[1, 1:3, 1:5] = airValue - 10
+        array[blood] = bloodValue
+        return array
+
+    def _createVolume(self, name, array):
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", name)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.SetSpacing(0.7, 0.8, 1.5)
+        node.SetOrigin(10, 20, 30)
+        node.CreateDefaultDisplayNodes()
+        slicer.app.processEvents()
+        return node
+
+    def _createLabelmap(self):
+        air, blood = self._getMasks()
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "lm")
+        slicer.util.updateVolumeFromArray(node, (air * 1 + blood * 2).astype(np.int16))
+        return node
+
+    def _paint(self, widget):
+        """ Mark the air and the blood """
+        for label, mask in zip((1, 2), self._getMasks()):
+            slicer.util.updateSegmentBinaryLabelmapFromArray(mask.astype(np.uint8), widget.outputSegmentation,
+                                                             widget.editor.getSegmentID(label), widget.inputVolume)
+
+    def _getCalibratedVolumes(self):
+        return [node for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+                if node.GetAttribute(CIP_CalibrationLogic.GAIN_ATTRIBUTE) is not None]
+
+    def _getExpectedArray(self):
+        """ _getArray() calibrated to -1000 (air) and 50 (blood): the distance is 1050 HU before and after, so all the values change -50 """
+        return self._getArray() - 50
+
+    ########## Logic
+    def test_calibration(self):
+        """ The result is a new volume with the expected values """
+        ct = self._createVolume("ct", self._getArray())
+        logic = CIP_CalibrationLogic()
+        calibrated = logic.calibrate(ct, self._createLabelmap(), -1000, 50)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(calibrated), self._getExpectedArray())
+        self.assertEqual(slicer.util.arrayFromVolume(calibrated).dtype, np.int16)
+        self.assertEqual((calibrated.GetSpacing(), calibrated.GetOrigin()), (ct.GetSpacing(), ct.GetOrigin()))
+        self.assertEqual(float(calibrated.GetAttribute(logic.GAIN_ATTRIBUTE)), 1)
+        self.assertEqual(float(calibrated.GetAttribute(logic.OFFSET_ATTRIBUTE)), -50)
+        self.assertEqual(calibrated.GetNodeReference(logic.SOURCE_REFERENCE_ROLE), ct)
+        self.assertEqual(calibrated.GetName(), "ct_calibrated")
+        # The original volume was not modified
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), self._getArray())
+        self.assertIsNone(ct.GetAttribute(logic.GAIN_ATTRIBUTE))
+
+        # Another gain: 2 * value + 850
+        calibrated = logic.calibrate(ct, self._createLabelmap(), -1050, 1050)
+        self.assertEqual(float(calibrated.GetAttribute(logic.GAIN_ATTRIBUTE)), 2)
+        self.assertEqual(float(calibrated.GetAttribute(logic.OFFSET_ATTRIBUTE)), 850)
+        self.assertEqual(slicer.util.arrayFromVolume(calibrated)[0, 0, 0], 0)
+        self.assertNotEqual(calibrated.GetName(), "ct_calibrated")
+
+    def test_sameName(self):
+        """ The volume is not looked up by name """
+        ct = self._createVolume("CT", self._getArray())
+        otherArray = self._getArray(-900, 200)
+        other = self._createVolume("CT", otherArray)
+        calibrated = CIP_CalibrationLogic().calibrate(ct, self._createLabelmap(), -1000, 50)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(calibrated), self._getExpectedArray())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(other), otherArray)
+
+    def test_overflow(self):
+        """ The very high values (metal) are not converted to negative values """
+        array = self._getArray()
+        array[0, 0, 0:2] = 32000, -32000
+        calibrated = CIP_CalibrationLogic().calibrate(self._createVolume("ct", array), self._createLabelmap(), -1050, 1050)
+        self.assertEqual(slicer.util.arrayFromVolume(calibrated)[0, 0, 0:2].tolist(), [32767, -32768])
+
+    def test_wrongMarks(self):
+        """ The volume cannot be calibrated if the areas are missing, equal or swapped """
+        logic = CIP_CalibrationLogic()
+        labelmap = self._createLabelmap()
+        for airValue, bloodValue in ((40, 40), (100, -950)):
+            with self.assertRaises(ValueError):
+                logic.calibrate(self._createVolume("ct", self._getArray(airValue, bloodValue)), labelmap, -1000, 50)
+        ct = self._createVolume("ct", self._getArray())
+        with self.assertRaises(ValueError):
+            logic.calibrate(ct, labelmap, 50, -1000)
+        for label in (1, 2):
+            labels = slicer.util.arrayFromVolume(self._createLabelmap()).copy()
+            labels[labels == label] = 0
+            slicer.util.updateVolumeFromArray(labelmap, labels)
+            with self.assertRaises(ValueError):
+                logic.calibrate(ct, labelmap, -1000, 50)
+        self.assertEqual(self._getCalibratedVolumes(), [])
+
+    def test_filteredVolume(self):
+        """ The filters of other modules must use the calibrated volume, not the original of the filtered one """
+        original = self._createVolume("original", self._getArray())
+        filtered = self._createVolume("filtered", self._getArray())
+        filtered.SetNodeReferenceID(PreProcessingLogic.ORIGINAL_CT_REFERENCE_ROLE, original.GetID())
+        calibrated = CIP_CalibrationLogic().calibrate(filtered, self._createLabelmap(), -1000, 50)
+        self.assertEqual(PreProcessingLogic("CIP_Calibration").getOriginalCT(calibrated), calibrated)
+
+    ########## Panel
+    def test_workflow(self):
+        """ Open the module without volumes, load one, mark the areas and calibrate """
+        widget = self._createWidget()
+        widget.enter()
+        self.assertIsNone(widget.outputSegmentation)
+        self.assertFalse(widget.calibrateButton.enabled)
+        self.assertFalse(widget.resetButton.enabled)
+
+        ct = self._createVolume("ct", self._getArray())
+        self.assertEqual(widget.inputVolume, ct)
+        self.assertTrue(widget.calibrateButton.enabled)
+        segmentation = widget.outputSegmentation.GetSegmentation()
+        self.assertEqual([segmentation.GetNthSegment(i).GetName() for i in range(2)], ["Air", "Blood"])
+        self.assertEqual(widget.editor.currentLabel, 1)
+        widget.rbBlood.click()
+        self.assertEqual(widget.editor.currentLabel, 2)
+        widget.editor.selectLabel(1)
+        self.assertTrue(widget.rbAir.checked)
+
+        # Nothing was marked
+        numberOfNodes = slicer.mrmlScene.GetNumberOfNodes()
+        with unittest.mock.patch("slicer.util.warningDisplay") as warning:
+            widget.calibrateButton.click()
+            self.assertEqual(warning.call_count, 1)
+            self._paint(widget)
+            widget.txtAir.setText("")
+            widget.calibrateButton.click()
+            self.assertEqual(warning.call_count, 2)
+        self.assertEqual(self._getCalibratedVolumes(), [])
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodes(), numberOfNodes)
+        widget.txtAir.setText("-1000")
+
+        # The order of the segments is not important, and the result is the same if the calibration is repeated
+        segmentation.SetSegmentIndex(widget.editor.getSegmentID(2), 0)
+        for i in range(2):
+            widget.calibrateButton.click()
+            calibrated = self._getCalibratedVolumes()
+            self.assertEqual(len(calibrated), i + 1)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(calibrated[i]), self._getExpectedArray())
+            self.assertEqual(widget.volumeSelector.currentNode(), ct)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), self._getArray())
+
+        # The marks are kept when the user goes to another module, and a volume loaded there does not change anything
+        widget.exit()
+        self.assertIsNone(widget.editor.widget.activeEffect())
+        self._createVolume("ct2", self._getArray())
+        widget.enter()
+        self.assertEqual(widget.inputVolume, ct)
+        self.assertEqual(slicer.util.arrayFromSegmentBinaryLabelmap(
+            widget.outputSegmentation, widget.editor.getSegmentID(1), ct).sum(), self._getMasks()[0].sum())
+        # They are removed by the Reset button
+        widget.txtBlood.setText("60")
+        widget.resetButton.click()
+        self.assertEqual((widget.txtAir.text, widget.txtBlood.text), ("-1000", "50"))
+        self.assertEqual(slicer.util.arrayFromVolume(widget.editor.exportLabelmap()).max(), 0)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 1)
+
+        # When the volume is removed, the next one is used
+        slicer.mrmlScene.RemoveNode(ct)
+        self.assertNotEqual(widget.inputVolume, ct)
+        self.assertEqual(widget.inputVolume, widget.volumeSelector.currentNode())
+        self.assertIsNotNone(widget.outputSegmentation)
+
+    def test_closeScene(self):
+        """ Close the scene while the user is in the module, and in another module """
+        widget = self._createWidget()
+        for isActive in (True, False, True):
+            widget.enter()
+            ct = self._createVolume("ct", self._getArray())
+            self.assertEqual(widget.inputVolume, ct)
+            self._paint(widget)
+            if not isActive:
+                widget.exit()
+            slicer.mrmlScene.Clear(0)
+            slicer.app.processEvents()
+            self.assertIsNone(widget.inputVolume)
+            self.assertIsNone(widget.outputSegmentation)
+            self.assertFalse(widget.calibrateButton.enabled)
+            self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 0)
+        self._createVolume("ct", self._getArray())
+        self._paint(widget)
+        widget.calibrateButton.click()
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(self._getCalibratedVolumes()[0]), self._getExpectedArray())
