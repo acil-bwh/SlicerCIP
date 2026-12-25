@@ -204,6 +204,8 @@ public:
 
   /// Remove all the results of a method
   void RemoveResults(int methodName);
+  /// Remove the results of all the methods
+  void RemoveAllResults();
 
   enum AxisMode { HESSIAN, POLYDATA, VECTOR};
   enum ReconstructionMode {SMOOTH, SHARP};

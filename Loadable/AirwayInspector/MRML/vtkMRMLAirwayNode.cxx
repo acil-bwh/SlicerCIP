@@ -244,6 +244,18 @@ void vtkMRMLAirwayNode::RemoveResults(int methodName)
   this->EllipseOutside.erase(methodName);
 }
 
+//----------------------------------------------------------------------------
+void vtkMRMLAirwayNode::RemoveAllResults()
+{
+  this->Mean.clear();
+  this->Std.clear();
+  this->Min.clear();
+  this->Max.clear();
+  this->EllipseInside.clear();
+  this->EllipseOutside.clear();
+  this->Ellipse->Initialize();
+}
+
 void vtkMRMLAirwayNode::SetEllipseInside(int methodName, vtkEllipseFitting* value)
 {
   SetResult<vtkEllipseFitting>(this->EllipseInside, methodName, value);

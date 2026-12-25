@@ -84,6 +84,14 @@ class AirwayInspectorTest(unittest.TestCase):
         table = self.child("ReportTable")
         return [float(table.item(row, 0).text()) for row in range(table.rowCount) if table.item(row, 0) is not None]
 
+    def csvRows(self):
+        """ Name of the airway, method and mean inner radius of the rows of the CSV file """
+        path = os.path.join(self.folder, "rows.csv")
+        self.child("CSVFilePathEdit").setCurrentPath(path)
+        self.child("WriteCSVFileButton").pressed()
+        with open(path) as csvFile:
+            return [(row[0], int(row[1]), float(row[2])) for row in list(csv.reader(csvFile))[1:]]
+
     def pressKey(self, sliceName, ras):
         """ Press the key that creates an airway in a point of a slice view """
         sliceView = slicer.app.layoutManager().sliceWidget(sliceName).sliceView()
@@ -322,6 +330,49 @@ class AirwayInspectorTest(unittest.TestCase):
         self.assertEqual(self.child("ReportTable").horizontalHeaderItem(0).text(), "Mean")
         selector.setCurrentNode(None)
         self.assertEqual(self.table(), [])
+
+    @unittest.skipIf(slicer.app.layoutManager() is None, "The layout manager is needed")
+    def test_9_settings(self):
+        """ The results that were measured with other settings are removed """
+        volumeNode = self.createVolume()
+        self.createWidget(volumeNode)
+        airways = [self.addAirway(volumeNode, index) for index in range(2)]
+        self.child("DetectAutomaticallyCheckBox").setChecked(False)
+        self.child("ComputeAllMethodsCheckBox").setChecked(True)
+        self.child("AirwayComboBox").setCurrentNode(airways[1])
+        self.child("AnalyzeButton").pressed()
+        self.child("AirwayComboBox").setCurrentNode(airways[0])
+        otherRows = [row for row in self.csvRows() if row[0] == airways[1].GetName()]
+        self.assertEqual(len(otherRows), 3)
+
+        def toggle(name):
+            self.child(name).setChecked(not self.child(name).checked)
+
+        for change in (lambda: toggle("ReformatCheckBox"), lambda: toggle("ComputeCenterCheckBox"),
+                       lambda: toggle("RefineCenterCheckBox"), lambda: self.child("ThresholdSpinBox").setValue(-800)):
+            self.child("AnalyzeButton").pressed()
+            self.assertEqual(len(self.table()), 21)
+            self.assertEqual(len(self.csvRows()), 6)
+            change()
+            self.assertEqual(self.table(), [])
+            for method in range(4):
+                self.assertIsNone(self.results(airways[0], method))
+                self.assertIsNone(airways[0].GetEllipseInside(method))
+                self.assertIsNone(airways[0].GetEllipseOutside(method))
+            # The other airway was not changed
+            self.assertEqual(self.csvRows(), otherRows)
+
+        # Selecting an airway that has other settings does not remove its results
+        self.child("AirwayComboBox").setCurrentNode(airways[1])
+        self.assertEqual(len(self.table()), 21)
+        self.assertEqual(self.csvRows(), otherRows)
+        self.child("AirwayComboBox").setCurrentNode(airways[0])
+        self.assertEqual(self.csvRows(), otherRows)
+        # The results are measured with the new settings
+        self.child("DetectAutomaticallyCheckBox").setChecked(True)
+        toggle("ReformatCheckBox")
+        self.assertEqual(len(self.table()), 21)
+        self.assertAlmostEqual(self.table()[0], self.results(airways[0], airways[0].GetMethod())[0], places=4)
 
     def test_10_pickAirway(self):
         """ The key creates the airway in the point of the mouse, in any slice view """

@@ -406,6 +406,10 @@ void qSlicerAirwayInspectorModuleWidget::updateAirwaySlice()
     {
     this->analyzeSelected();
     }
+  else
+    {
+    this->updateReport(airwayNode);
+    }
   if (d->WriteAirwaysCheckBox->isChecked())
     {
     this->saveAirwayImage(airwayNode);
@@ -447,12 +451,7 @@ void qSlicerAirwayInspectorModuleWidget::onToggled(bool)
 //-----------------------------------------------------------------------------
 void qSlicerAirwayInspectorModuleWidget::onMethodChanged(int)
 {
-  Q_D(qSlicerAirwayInspectorModuleWidget);
-
-  vtkMRMLAirwayNode *airwayNode = vtkMRMLAirwayNode::SafeDownCast(d->AirwayComboBox->currentNode());
-
   this->updateAirwaySlice();
-  this->updateReport(airwayNode);
 }
 
 //-----------------------------------------------------------------------------
@@ -490,11 +489,21 @@ void qSlicerAirwayInspectorModuleWidget::updateMRMLFromWidget(vtkMRMLAirwayNode*
 
   if (airwayNode)
     {
+    const int computeCenter = airwayNode->GetComputeCenter();
+    const int refineCenter = airwayNode->GetRefineCenter();
+    const int threshold = airwayNode->GetThreshold();
+    const int reformat = airwayNode->GetReformat();
     airwayNode->SetComputeCenter(d->ComputeCenterCheckBox->isChecked());
     airwayNode->SetRefineCenter(d->RefineCenterCheckBox->isChecked());
     airwayNode->SetThreshold(d->ThresholdSpinBox->value());
     airwayNode->SetMethod(d->MethodComboBox->currentIndex());
     airwayNode->SetReformat(d->ReformatCheckBox->isChecked());
+    if (computeCenter != airwayNode->GetComputeCenter() || refineCenter != airwayNode->GetRefineCenter() ||
+        threshold != airwayNode->GetThreshold() || reformat != airwayNode->GetReformat())
+      {
+      // The results were measured with the previous settings
+      airwayNode->RemoveAllResults();
+      }
     }
   this->isUpdating = false;
 }
