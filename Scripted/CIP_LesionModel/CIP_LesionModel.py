@@ -14,6 +14,7 @@ from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.logic import Util, VolumeRulers
 from CIP.logic import GeometryTopologyData, Point
 from CIP.ui import CaseReportsWidget, MIPViewerWidget
+from CIP.ui.CaseReportsWidget import CaseReportsStorageError
 
 from FeatureWidgetHelperLib import FeatureExtractionLogic
 import FeatureWidgetHelperLib
@@ -61,6 +62,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.__featureClasses__ = None
         self.__storedColumnNames__ = None
         self.__analyzedSpheres__ = set()
+        self.__analysisCancelled__ = False
         self.seedCheckboxes = []        # List of tuples (checkbox, id of the control point)
 
         # Timer for dynamic zooming
@@ -824,9 +826,18 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Calculate meshgrid in parallel
             # self.logic.buildMeshgrid(self.inputVolumeSelector.currentNode())
 
-    def runAnalysis(self, volume, noduleIndex):
+    def getOtherRadius(self):
+        """ Radius of the sphere introduced by the user
+        @return: integer between 1 and the maximum radius, or None if the value is not valid
+        """
+        text = self.otherRadiusTextbox.text.strip()
+        radius = int(text) if text.isdigit() else 0
+        return radius if 1 <= radius <= self.logic.MAX_TUMOR_RADIUS else None
+
+    def runAnalysis(self, volume, noduleIndex, showConfirmation=True):
         """ Compute all the features that are currently selected, for the nodule and/or for
-        the surrounding spheres
+        the surrounding spheres, and save them
+        @return: True if the results were saved. False if there was nothing to analyze or the user cancelled the process
         """
         # build list of features and feature classes based on what is checked by the user
         self.selectedMainFeaturesKeys = set()
@@ -834,6 +845,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.analysisResults = dict()
         self.analysisResultsTiming = dict()
         self.__analyzedSpheres__ = set()
+        self.__analysisCancelled__ = False
 
         for featureClass in self.featureWidgets:
             for widget in self.featureWidgets[featureClass]:
@@ -843,34 +855,57 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Preconditions
         if volume is None:
-            # TODO: disable the button until segmentation is done
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Select a volume",
-                                   "Please select and segment an input volume")
-            return
+            slicer.util.warningDisplay("Please select and segment an input volume", windowTitle="Select a volume")
+            return False
+        if self.logic.getNthNoduleLabelmapNode(volume, noduleIndex) is None:
+            slicer.util.warningDisplay("The nodule {} does not have a labelmap. Please segment it, or select its labelmap in "
+                                       "\"Nodule labelmap\"".format(noduleIndex), windowTitle="Nodule not segmented")
+            return False
+        if len(self.selectedFeatureKeys) == 0:
+            slicer.util.warningDisplay("Please select at least one feature from the menu to calculate",
+                                       windowTitle="Select a feature")
+            return False
+        if "Parenchymal Volume" in self.selectedMainFeaturesKeys:
+            parenchymaLabelmap = self.parenchymaLabelmapSelector.currentNode()
+            if parenchymaLabelmap is None:
+                slicer.util.warningDisplay("Please select a segmented emphysema labelmap in the Parenchymal Volume tab",
+                                           windowTitle="Select a labelmap")
+                return False
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the values of the labelmap have to be the codes of the types. The labelmaps
+            # with the CIP conventions store the region and the type (region + 256 * type), and none of the types would be found
+            if parenchymaLabelmap.GetImageData() is not None and parenchymaLabelmap.GetImageData().GetScalarRange()[1] > 255:
+                slicer.util.warningDisplay("The labelmap \"{}\" contains regions and types. This analysis needs a labelmap that "
+                                           "contains only the types of emphysema".format(parenchymaLabelmap.GetName()),
+                                           windowTitle="Invalid labelmap")
+                return False
+
         # The arrays of the volume and the labelmaps are compared voxel by voxel
         labelmaps = [self.logic.getNthNoduleLabelmapNode(volume, noduleIndex)]
         if "Parenchymal Volume" in self.selectedMainFeaturesKeys:
             labelmaps.append(self.parenchymaLabelmapSelector.currentNode())
         for labelmap in labelmaps:
-            if labelmap is not None and not self.logic.hasSameGeometry(volume, labelmap):
+            if not self.logic.hasSameGeometry(volume, labelmap):
                 slicer.util.warningDisplay("The labelmap \"{}\" and the volume \"{}\" have different dimensions, spacing, origin or "
                                            "orientation. Please resample the labelmap to the geometry of the volume".format(
                                                labelmap.GetName(), volume.GetName()), windowTitle="Invalid labelmap")
-                return
-        if len(self.selectedFeatureKeys) == 0:
-            qt.QMessageBox.information(slicer.util.mainWindow(), "Select a feature",
-                                       "Please select at least one feature from the menu to calculate")
-            return
-        if "Parenchymal Volume" in self.selectedMainFeaturesKeys and self.parenchymaLabelmapSelector.currentNode() is None:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Select a labelmap",
-                                   "Please select a segmented emphysema labelmap in the Parenchymal Volume tab")
-            return
+                return False
+        if not np.any(slicer.util.arrayFromVolume(labelmaps[0])):
+            slicer.util.warningDisplay("The labelmap \"{}\" of the nodule {} is empty".format(labelmaps[0].GetName(), noduleIndex),
+                                       windowTitle="Invalid labelmap")
+            return False
+        if self.otherRadiusCheckbox.checked and self.getOtherRadius() is None:
+            slicer.util.warningDisplay("The radius of the sphere must be an integer number between 1 and {0}".format(
+                                       self.logic.MAX_TUMOR_RADIUS), windowTitle="Invalid value")
+            return False
 
-        if self.otherRadiusCheckbox.checked and int(self.otherRadiusTextbox.text) > self.logic.MAX_TUMOR_RADIUS:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Invalid value",
-                                   "The radius of the sphere must have a maximum value of {0}".format(
-                                       self.logic.MAX_TUMOR_RADIUS))
-            return
+        # Radius of all the spheres that will be analyzed
+        spheres = [r for r in self.logic.getPredefinedSpheresDict(volume) if self.spheresButtonGroup.button(int(r * 10)).isChecked()]
+        if self.otherRadiusCheckbox.checked and self.getOtherRadius() not in spheres:
+            spheres.append(self.getOtherRadius())
+        if not self.noduleCheckbox.checked and len(spheres) == 0:
+            slicer.util.warningDisplay("Please select at least one structure to analyze (the nodule or any of the spheres)",
+                                       windowTitle="Select a structure")
+            return False
 
         try:
             # Analysis for the volume and the nodule:
@@ -899,18 +934,8 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     print(("Elapsed time for the nodule analysis (TOTAL={0} seconds:".format(t2 - t1)))
                     print((self.analysisResultsTiming[keyName]))
 
-            # Check in any sphere has been selected for the analysis, because otherwise it's not necessary to calculate the distance map
-            anySphereChecked = False
-            for r in self.logic.getPredefinedSpheresDict(self.currentVolume):
-                if self.spheresButtonGroup.button(r*10).isChecked():
-                    anySphereChecked = True
-                    break
-            if self.otherRadiusCheckbox.checked and self.otherRadiusTextbox.text != "":
-                anySphereChecked = True
-
-            # if self.r15Checkbox.checked or self.r20Checkbox.checked or self.r25Checkbox.checked \
-            #         or (self.rOtherCheckbox.checked and self.otherRadiusTextbox.text != ""):
-            if anySphereChecked:
+            # If no sphere has been selected for the analysis it's not necessary to calculate the distance map
+            if len(spheres) > 0:
                 if "Parenchymal Volume" in self.selectedMainFeaturesKeys:
                     # If the parenchymal volume analysis is required, we need the numpy array represeting the whole
                     # emphysema segmentation labelmap
@@ -924,38 +949,36 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if self.logic.printTiming:
                     print(("Time to get the current distance map: {0} seconds".format(time.time() - t1)))
 
-                for r in self.logic.getPredefinedSpheresDict(self.currentVolume):
-                    if self.spheresButtonGroup.button(r*10).isChecked():
-                        self.runAnalysisSphere(volume, noduleIndex, r, labelmapWholeVolumeArray)
-                        self.__analyzedSpheres__.add((noduleIndex,r))
-                # if self.r15Checkbox.checked:
-                #     self.runAnalysisSphere(15, labelmapWholeVolumeArray)
-                #     self.__analyzedSpheres__.add(15)
-                # if self.r20Checkbox.checked:
-                #     self.runAnalysisSphere(20, labelmapWholeVolumeArray)
-                #     self.__analyzedSpheres__.add(20)
-                # if self.r25Checkbox.checked:
-                #     self.runAnalysisSphere(25, labelmapWholeVolumeArray)
-                #     self.__analyzedSpheres__.add(25)
-                if self.otherRadiusCheckbox.checked:
-                    r = int(self.otherRadiusTextbox.text)
+                for r in spheres:
                     self.runAnalysisSphere(volume, noduleIndex, r, labelmapWholeVolumeArray)
-                    self.__analyzedSpheres__.add((noduleIndex,r))
+                    self.__analyzedSpheres__.add((noduleIndex, r))
 
             t = time.time() - start
             if self.logic.printTiming:
                 print(("********* TOTAL ANALYSIS TIME: {0} SECONDS".format(t)))
 
-            # Save the results in the report widget
-            qt.QMessageBox.information(slicer.util.mainWindow(), "Process finished",
-                                       "Analysis finished. Total time: {0} seconds. Click the \"Open\" button to see the results".format(t))
-
-            self.refreshGUI()
         except StopIteration:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Process cancelled",
-                                   "The process has been cancelled by the user")
-        finally:
+            self.__analysisCancelled__ = True
+        except Exception:
+            # Do not lose the results of the structures that were already analyzed
             self.saveReport(volume, noduleIndex, showConfirmation=False)
+            raise
+        finally:
+            # The spheres can be displayed
+            self.refreshGUI()
+
+        # Save the results in the report widget
+        saved = self.saveReport(volume, noduleIndex, showConfirmation=False)
+        if self.__analysisCancelled__:
+            message = "The process has been cancelled by the user."
+            if saved:
+                message += " The features that had already been calculated were saved"
+            slicer.util.warningDisplay(message, windowTitle="Process cancelled")
+            return False
+        if saved and showConfirmation:
+            slicer.util.infoDisplay("Analysis finished. Total time: {0:.1f} seconds. "
+                                    "Click the \"Open\" button to see the results".format(t), windowTitle="Process finished")
+        return saved
 
     def runAnalysisSphere(self, volume, noduleIndex, radius, parenchymaWholeVolumeArray=None):
         """ Run the selected features for an sphere of radius r (excluding the nodule itself)
@@ -975,6 +998,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             for key in self.selectedFeatureKeys:
                 results[key] = 0
             self.analysisResults[keyName] = results
+            self.analysisResultsTiming[keyName] = collections.OrderedDict()
         else:
             logic = FeatureExtractionLogic(volume, labelmapArray, self.selectedMainFeaturesKeys,
                                            self.selectedFeatureKeys, "_r{}_{}".format(radius, noduleIndex), parenchymaWholeVolumeArray)
@@ -1000,25 +1024,24 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     #     self.saveReport(self.currentVolume, self.currentNoduleIndex)
 
     def saveReport(self, volume, noduleIndex, showConfirmation=True):
-        """ Save the current values in a persistent csv file
+        """ Save the current values in the database of the module. All the structures are saved, or none of them
+        @return: True if the values were saved
         """
-        #keyName = self.inputVolumeSelector.currentNode().GetName()
-        keyName = "{}_{}".format(volume.GetName(), noduleIndex)
-        self.__saveSubReport__(keyName, volume, noduleIndex)
+        rows = self.__getSubReport__("{}_{}".format(volume.GetName(), noduleIndex), volume, noduleIndex)
         # Get all the spheres for this nodule
         for r in (s[1] for s in self.__analyzedSpheres__ if s[0]==noduleIndex):
             keyName = "{}_r{}_{}".format(volume.GetName(), r, noduleIndex)
-            self.__saveSubReport__(keyName, volume, noduleIndex, r)
-        # keyName = self.inputVolumeSelector.currentNode().GetName() + "__r15"
-        # self.__saveSubReport__(keyName)
-        # keyName = self.inputVolumeSelector.currentNode().GetName() + "__r20"
-        # self.__saveSubReport__(keyName)
-        # keyName = self.inputVolumeSelector.currentNode().GetName() + "__r25"
-        # self.__saveSubReport__(keyName)
-        # keyName = "{0}__r{1}".format(self.inputVolumeSelector.currentNode().GetName(), self.otherRadiusTextbox.text)
-        # self.__saveSubReport__(keyName)
+            rows += self.__getSubReport__(keyName, volume, noduleIndex, r)
+        if len(rows) == 0:
+            return False
+        try:
+            self.reportsWidget.insertRows(rows)
+        except CaseReportsStorageError as ex:
+            slicer.util.errorDisplay("The results of the nodule {} could not be saved: {}".format(noduleIndex, ex))
+            return False
         if showConfirmation:
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+            slicer.util.infoDisplay("The data were saved successfully", windowTitle="Data saved")
+        return True
 
     def getSeedsFilePaths(self, volume):
         """ Files where the seeds of a volume can be stored
@@ -1176,7 +1199,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """
         inputVolumeId = self.inputVolumeSelector.currentNodeID
         if inputVolumeId == '':
-            qt.QMessageBox.warning(slicer.util.mainWindow(), 'Warning', 'Please select an input volume')
+            slicer.util.warningDisplay("Please select an input volume")
             return False
         return True
 
@@ -1187,19 +1210,19 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
 
         if buttonId == -2:
-            buttonId = self.otherRadiusTextbox.text
-        else:
+            radius = self.getOtherRadius()
+        elif buttonId % 10 == 0:
             # To adapt the button id to the name of the labelmap (radius of the sphere)
-            if buttonId % 10 == 0:
-                # Integer radius
-                buttonId /= 10
-            else:
-                # Decimal number
-                buttonId /= 10.0
+            radius = buttonId // 10
+        else:
+            # Decimal number
+            radius = buttonId / 10.0
 
-        lm = self.logic.getNthSphereLabelmapNode(self.currentVolume, self.currentNoduleIndex, buttonId)
+        lm = self.logic.getNthSphereLabelmapNode(self.currentVolume, self.currentNoduleIndex, radius)
         if lm is not None:
             SlicerUtil.displayForegroundVolume(lm.GetID(), 0.5)
+        else:
+            slicer.util.warningDisplay("This sphere has not been analyzed yet for the current nodule", windowTitle="Sphere not found")
 
     def __removeFiducialsFrames__(self):
         """ Remove all the possible fiducial frames that can remain obsolete (for example after closing a scene)
@@ -1219,23 +1242,25 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for event in (slicer.vtkMRMLMarkupsNode.PointRemovedEvent, slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent):
             self.addObserver(fiducialsNode, event, self.__onSeedsModified__)
 
-    def __saveSubReport__(self, keyName, volume, noduleIndex, sphereRadius=None):
-        """ Save a report in Case Reports Widget for this case and a concrete radius
+    def __getSubReport__(self, keyName, volume, noduleIndex, sphereRadius=None):
+        """ Get the rows for the Case Reports Widget for this case and a concrete radius
         @param keyName: CaseId[__rXX] where XX = sphere radius
         @param noduleIndex: nodule id
-        @param date: timestamp global to all records
+        @return: list of dictionaries. It is empty if this structure was not analyzed
         """
+        rows = []
         if keyName in self.analysisResults and self.analysisResults[keyName] is not None \
                 and len(self.analysisResults[keyName]) > 0:
             self.__saveBasicData__(keyName, volume, noduleIndex, sphereRadius=sphereRadius)
-            self.reportsWidget.insertRow(**self.analysisResults[keyName])
+            rows.append(self.analysisResults[keyName])
 
             if self.logic.printTiming:
                 # Save also timing report
                 # self.analysisResultsTiming[keyName]["CaseId"] = keyName + "_timing"
                 # self.analysisResultsTiming[keyName]["Date"] = date
                 self.__saveBasicData__(keyName, volume, noduleIndex, isTiming=True, sphereRadius=sphereRadius)
-                self.reportsWidget.insertRow(**self.analysisResultsTiming[keyName])
+                rows.append(self.analysisResultsTiming[keyName])
+        return rows
 
     def __saveBasicData__(self, keyName, volume, noduleIndex, isTiming=False, sphereRadius=None):
         date = time.strftime("%Y/%m/%d %H:%M:%S")
@@ -1440,19 +1465,28 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def __onRunAnalysisButtonClicked__(self):
         if self.analyzeAllNodulesCheckbox.isChecked():
-            if qt.QMessageBox.question(slicer.util.mainWindow(), "Analyze all nodules",
-                                "Are you sure you want to analyze ALL the available nodules?",
-                                qt.QMessageBox.Yes | qt.QMessageBox.No) == qt.QMessageBox.Yes:
-                for nodule in self.logic.getAllNoduleKeys(self.currentVolume):
-                    if self.logic.getNthNoduleLabelmapNode(self.currentVolume, nodule) is not None:
-                        self.runAnalysis(self.currentVolume, nodule)
+            if slicer.util.confirmYesNoDisplay("Are you sure you want to analyze ALL the available nodules?",
+                                               windowTitle="Analyze all nodules"):
+                volume = self.currentVolume
+                nodules = [nodule for nodule in self.logic.getAllNoduleKeys(volume)
+                           if self.logic.getNthNoduleLabelmapNode(volume, nodule) is not None]
+                saved = []
+                for nodule in nodules:
+                    result = False
+                    with slicer.util.tryWithErrorDisplay("The analysis of the nodule {} failed.".format(nodule)):
+                        result = self.runAnalysis(volume, nodule, showConfirmation=False)
+                    if result:
+                        saved.append(nodule)
+                    elif self.__analysisCancelled__:
+                        break
+                slicer.util.infoDisplay("{} of {} nodules were analyzed and saved. Click the \"Open\" button to see the "
+                                        "results".format(len(saved), len(nodules)), windowTitle="Process finished")
         else:
-            self.runAnalysis(self.currentVolume, self.currentNoduleIndex)
+            with slicer.util.tryWithErrorDisplay("The analysis of the nodule failed."):
+                self.runAnalysis(self.currentVolume, self.currentNoduleIndex)
 
     def __onRemoveNoduleButtonClicked__(self):
-        if  qt.QMessageBox.question(slicer.util.mainWindow(), "Remove nodule?",
-                    "Are you sure you want to clear this nodule?",
-                    qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
+        if slicer.util.confirmYesNoDisplay("Are you sure you want to clear this nodule?", windowTitle="Remove nodule?"):
             if self.logic.removeNthNodule(self.currentVolume, self.currentNoduleIndex):
                 # Remove the item from the combobox
                 self.nodulesComboBox.removeItem(self.nodulesComboBox.currentIndex)
