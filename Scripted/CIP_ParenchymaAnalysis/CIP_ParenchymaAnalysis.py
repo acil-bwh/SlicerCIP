@@ -7,6 +7,7 @@ import SimpleITK as sitk
 import sitkUtils
 
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 from CIP.ui import CaseReportsWidget
 from CIP.ui import PreProcessingWidget
@@ -42,10 +43,11 @@ See <a href=\"$a/Documentation/$b.$c/Modules/ParenchymaAnalysis\">$a/Documentati
 # qSlicerPythonModuleExampleWidget
 #
 
-class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
+class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def __init__(self, parent=None):
         ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
 
         self.chartOptions = (
             "LAA%-950", "LAA%-925", "LAA%-910", "LAA%-856", "HAA%-700", "HAA%-600", "HAA%-500", "HAA%-250",
@@ -320,11 +322,24 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.RMTHistCheckBox.connect('clicked()', self.onHistogram)
         self.RLTHistCheckBox.connect('clicked()', self.onHistogram)
 
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+
         self.updateResultsState()
 
     def cleanup(self):
+        self.removeObservers()
+        self.CTSelector.disconnect('currentNodeChanged(vtkMRMLNode*)', self.onCTSelect)
+        self.labelSelector.disconnect('currentNodeChanged(vtkMRMLNode*)', self.onLabelSelect)
+        if self.logic is not None:
+            self.logic.removeHistogram()
+            self.logic = None
         self.reportsWidget.cleanup()
         self.reportsWidget = None
+
+    def onSceneEndClose(self, caller, event):
+        """ The nodes of the results do not exist any more """
+        self.createdLungMaskID = None
+        self.clearResults()
 
     def onCTSelect(self, node):
         self.CTNode = node
