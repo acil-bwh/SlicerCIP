@@ -161,6 +161,12 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.applyButton.setFixedSize(300, 30)
         self.parent.layout().addWidget(self.applyButton, 0, 4)
 
+        # Case of the results that are displayed. It can be different from the volume that is selected now
+        self.resultsLabel = qt.QLabel()
+        self.resultsLabel.objectName = "resultsLabel"
+        self.resultsLabel.setWordWrap(True)
+        self.parent.layout().addWidget(self.resultsLabel)
+
         # model and view for stats table
         self.view = qt.QTableView()
         self.view.sortingEnabled = True
@@ -311,6 +317,8 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.RMTHistCheckBox.connect('clicked()', self.onHistogram)
         self.RLTHistCheckBox.connect('clicked()', self.onHistogram)
 
+        self.updateResultsState()
+
     def cleanup(self):
         self.reportsWidget.cleanup()
         self.reportsWidget = None
@@ -334,6 +342,26 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.preProcessingWidget.enableFilteringFrame(bool(self.CTNode))
         self.preProcessingWidget.enableLMFrame(self.lungMaskNode is None)
         self.preProcessingWidget.filterApplication.setEnabled(self.lungMaskNode is None)
+
+    def updateResultsState(self):
+        """ The results can be used only after clicking Apply. They belong to the volume that was analyzed """
+        hasResults = self.logic is not None
+        self.resultsLabel.setText("Results of: {}".format(self.logic.caseName) if hasResults else "")
+        self.resultsLabel.setVisible(hasResults)
+        self.HistSection.enabled = hasResults
+        self.chartBox.enabled = hasResults
+        self.reportsWidget.enableSaveButton(hasResults)
+        self.reportsWidget.saveButton.toolTip = "Save the current table" if hasResults else "Click Apply to get the results first"
+        self.reportsWidget.printButton.setEnabled(hasResults)
+        self.reportsWidget.printButton.toolTip = "Print report" if hasResults else "Click Apply to get the results first"
+
+    def clearResults(self):
+        """ Remove the results from the panel """
+        self.logic = None
+        self.view.setModel(None)
+        for checkBox in self.histogramCheckBoxes:
+            checkBox.hide()
+        self.updateResultsState()
 
     def inputVolumesAreValid(self):
         """Verify that volumes are compatible with label calculation
@@ -440,10 +468,9 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         if not self.inputVolumesAreValid():
             return
 
-        self.HistSection.enabled = False
+        # If there is any problem, the results of the previous case must not be displayed
+        self.clearResults()
         self.applyButton.enabled = False
-        for i in range(len(self.histogramCheckBoxes)):
-            self.histogramCheckBoxes[i].hide()
 
         if self.preProcessingWidget.filterOnRadioButton.checked and self.preProcessingWidget.filterApplication.checked:
             self.filterInputCT()
@@ -467,8 +494,7 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
                 self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].show()
                 self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].setChecked(True)
 
-        self.HistSection.enabled = True
-        self.chartBox.enabled = True
+        self.updateResultsState()
         self.applyButton.enabled = True
         self.applyButton.text = "Apply"
 
@@ -501,18 +527,25 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.logic.createStatsChart(valueToPlot)
 
     def onSaveReport(self):
-        """ Save the current values in a persistent csv file
+        """ Save the current values in the database. If they cannot be saved, the reports widget displays the error
         """
-        self.logic.statsAsCSV(self.reportsWidget, self.CTNode)
+        if self.logic is None:
+            slicer.util.warningDisplay("There are no results. Please click Apply first", windowTitle="Data not existing")
+            return
+        self.logic.statsAsCSV(self.reportsWidget)
+        slicer.util.infoDisplay('The data were saved successfully', windowTitle='Data saved')
 
     def onPrintReport(self):
         """
         Print a pdf report
         """
+        if self.logic is None:
+            slicer.util.warningDisplay("There are no results. Please click Apply first", windowTitle="Data not existing")
+            return
         emphysema_image_path, ct_slice_path = self.logic.writeEmphysemaOnSliceToFiles(op=0.5)
         pdfReporter = PdfReporter()
         # Get the values that are going to be inserted in the html template
-        caseName = self.CTNode.GetName()
+        caseName = self.logic.caseName
 
         values = dict()
         values["@@PATH_TO_STATIC@@"] = os.path.join(os.path.dirname(os.path.realpath(__file__)), "Resources/")
@@ -594,8 +627,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
     Nodes are passed in as arguments.
     Results are stored as 'statistics' instance variable.
     """
-    __preventDialogs__ = False
-
     statsColumnKeys = ["LAA%-950", "LAA%-925", "LAA%-910", "LAA%-856", "HAA%-700", "HAA%-600", "HAA%-500", "HAA%-250",
                      "HAA%-600-250", "Perc10", "Perc15", "Mean", "Std", "Kurtosis", "Skewness",
                      "Ventilation Heterogeneity", "Mass", "Volume"]
@@ -650,8 +681,14 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
     # When a voxel belongs to several segments, the last one has priority. "other" (trachea, etc.) is not analyzed
     segmentLabels = (("right lung", 2), ("left lung", 3), ("other", 69))
 
-    def __init__(self, CTNode, lungMaskNode, freq_by_region_volume=True):
-
+    def __init__(self, CTNode, lungMaskNode, freq_by_region_volume=True, caseName=None):
+        """ Analyze a volume
+        :param CTNode: volume that is analyzed
+        :param lungMaskNode: vtkMRMLLabelMapVolumeNode or vtkMRMLSegmentationNode
+        :param freq_by_region_volume: multiply the histograms by the volume of the region
+        :param caseName: name of the case in the reports (by default, the name of the volume)
+        """
+        self.caseName = caseName or CTNode.GetName()
         self.regionTags = [] # Found regions
         self.regionColors = {} # map regionTag to RGB color
         self.regionValues = {}  # map regionTag to label value range
@@ -874,22 +911,21 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
 
         return pheno_val
 
-    def statsAsCSV(self, repWidget, CTNode):
-        if self.labelStats is None:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Data not existing", "No statistics calculated")
-            return
-
+    def statsAsCSV(self, repWidget):
+        """ Save the results of all the regions (or nothing, if there is an error) with the name of the case that was analyzed.
+        A CaseReportsStorageError is raised if they cannot be saved
+        :param repWidget: CaseReportsWidget
+        """
+        rows = []
         for regionTag in self.regionTags:
             e = {}
-            e['Volume Name'] = CTNode.GetName()
+            e['Volume Name'] = self.caseName
             e['Region'] = regionTag
             for statsColumnKey in CIP_ParenchymaAnalysisLogic.statsColumnKeys:
                 e[statsColumnKey] = self.labelStats[statsColumnKey, regionTag]
 
-            repWidget.insertRow(**e)
-
-        if not self.__preventDialogs__:
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
+            rows.append(e)
+        repWidget.insertRows(rows)
 
     def createStatsChart(self, valueToPlot):
         """Make a MRML chart of the current stats
