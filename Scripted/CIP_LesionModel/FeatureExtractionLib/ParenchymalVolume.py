@@ -59,10 +59,6 @@ class ParenchymalVolume:
 
     def EvaluateFeatures(self, printTiming = False, checkStopProcessFunction=None):
         # Evaluate dictionary elements corresponding to user-selected keys
-        # Remove all the keys that must not be evaluated
-        for key in set(self.parenchymalVolumeStatistics.keys()).difference(self.keys):
-            self.parenchymalVolumeStatistics[key] = None
-
         types = self.getAllEmphysemaTypes()
 
         if not printTiming:
@@ -74,8 +70,8 @@ class ParenchymalVolume:
 
         else:
             import time
-            t1 = time.time()
             for key in self.keysToAnalyze:
+                t1 = time.time()
                 self.parenchymalVolumeStatistics[key] = self.analyzeType(types[key])
                 self.parenchymalVolumeStatisticsTiming[key] = time.time() - t1
                 if checkStopProcessFunction is not None:

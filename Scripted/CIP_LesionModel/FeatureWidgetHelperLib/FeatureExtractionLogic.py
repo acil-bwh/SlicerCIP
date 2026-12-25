@@ -59,7 +59,17 @@ class FeatureExtractionLogic:
         :return:
             If printTiming==False: Dictionary of Feature-Value with all the features analyzed
             else: tuple with 2 dictionaries (1 of Feature-Value and another one with Feature-Timing)
+        If the region of interest does not have any voxel, all the features are 0
         """
+        try:
+            return self.__run__(resultsStorage, printTiming, resultsStorageTiming)
+        finally:
+            # Also when the user cancels the process or there is an error
+            self.progressBar.close()
+            self.progressBar.deleteLater()
+            self.progressBar = None
+
+    def __run__(self, resultsStorage, printTiming, resultsStorageTiming):
         self.progressBar.show()
         self.progressBar.setValue(0)
         self.progressBar.setMaximum(len(self.featureKeys))
@@ -77,6 +87,15 @@ class FeatureExtractionLogic:
         if printTiming:
             print(("Time to calculate tumorVoxelsAndCoordinates: {0} seconds".format(time.time() - t1)))
         self.checkStopProcess()
+        self.__analysisResultsDict__ = resultsStorage
+        if printTiming:
+            self.__analysisTimingDict__ = resultsStorageTiming
+
+        if len(self.targetVoxels) == 0:
+            # Nothing to analyze. There is not a histogram, and most of the features are not defined
+            for key in self.featureKeys:
+                self.__analysisResultsDict__[key] = 0
+            return self.__analysisResultsDict__ if not printTiming else (self.__analysisResultsDict__, self.__analysisTimingDict__)
 
         # create a padded, rectangular matrix with shape equal to the shape of the tumor
         t1 = time.time()
@@ -93,11 +112,6 @@ class FeatureExtractionLogic:
         self.checkStopProcess()
 
         ########
-        # self.__analysisResultsDict__ = collections.OrderedDict()
-        # self.__analysisTimingDict__ = collections.OrderedDict()
-        self.__analysisResultsDict__ = resultsStorage
-        if printTiming:
-            self.__analysisTimingDict__ = resultsStorageTiming
         progressBarDesc = self.volumeNode.GetName() + self.additionalProgressbarDesc
 
         # First Order Statistics
@@ -203,10 +217,7 @@ class FeatureExtractionLogic:
             else:
                 self.__analysisResultsDict__.update(results)
 
-        # close progress bar
         self.updateProgressBar(progressBarDesc, "Populating Summary Table", len(self.__analysisResultsDict__))
-        self.progressBar.close()
-        self.progressBar = None
 
         # filter for user-queried features only
         self.__analysisResultsDict__ = collections.OrderedDict((k, self.__analysisResultsDict__[k]) for k in self.featureKeys)
@@ -263,6 +274,5 @@ class FeatureExtractionLogic:
     def checkStopProcess(self):
         slicer.app.processEvents()
         if self.progressBar.wasCanceled:
-            self.progressBar.deleteLater()
             raise StopIteration("Progress cancelled!!!")
 
