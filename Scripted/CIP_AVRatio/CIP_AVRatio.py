@@ -591,7 +591,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             # This type of ruler already exists in the current set. Start a new one
             currentSet += 1
         ruler = self.logic.startRulerPlacement(volumeId, rulerType, currentSet)
-        self.logic.rulers.addObserver(ruler, self.onRulerPlaced)
+        self.logic.rulers.addObserver(ruler, self.onRulerUpdated)
 
     def getCurrentSelectedStructure(self):
         """ Get the current selected structure id
@@ -715,13 +715,14 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             shortcut.setEnabled(False)
 
     def updateRulers(self):
-        """ Refresh the measurements for the rulers of the selected volume """
+        """ Observe the rulers of the selected volume and refresh the measurements """
         # A ruler that was not finished could belong to another volume
         self.logic.rulers.removeIncomplete()
         self.activeRuler = None
         self.resetAVButtonsColor()
         for shortcut in self.shortcuts:
             shortcut.setEnabled(True)
+        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
         self.refreshTextboxes()
 
     def nextRuler(self):
@@ -760,11 +761,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         SlicerUtil.changeContrastWindow(1500, -450)
         self.updateRulers()
 
-    def onRulerPlaced(self, node, event):
+    def onRulerUpdated(self, node, event):
+        """ The points of a ruler have been placed, moved or removed """
         if self.logic.rulers.isComplete(node):
-            self.logic.rulers.removeObservers(node)
             self.resetAVButtonsColor()
-            self.refreshTextboxes()
+        self.refreshTextboxes()
 
     def resetAVButtonsColor(self):
         self.placeLongAirwayRulerButton.setStyleSheet("background-color: white; font-weight:bold")
@@ -1186,6 +1187,16 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
         if longDiameter is None or shortDiameter is None:
             return None
         return round((longDiameter + shortDiameter) / 2.0, 2)
+
+    def observeRulers(self, volumeId, callback):
+        """ Call a function every time that any of the rulers of the volume is modified
+        :param volumeId:
+        :param callback: function(node, event)
+        """
+        self.rulers.removeObservers()
+        if volumeId:
+            for node in self.rulers.findAll(volumeId):
+                self.rulers.addObserver(node, callback)
 
     def hideAllRulers(self):
         """
