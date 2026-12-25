@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
 import logging
-from collections import OrderedDict
+import os
+import shutil
+import tempfile
+import unittest.mock
 
+import numpy as np
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
 from CIP.logic import Util, VolumeRulers
-from CIP.ui import CaseReportsWidget
+from CIP.ui import CaseReportsWidget, CaseReportsStorageError
 
 #
 # CIP_PAARatio
@@ -878,91 +882,333 @@ class CIP_PAARatioLogic(ScriptedLoadableModuleLogic):
 
 
 class CIP_PAARatioTest(ScriptedLoadableModuleTest):
-    @classmethod
-    def setUpClass(cls):
-        """ Executed once for all the tests """
-        slicer.util.selectModule('CIP_PAARatio')
+    """ Self test of the module. It uses synthetic data only: no network, external data or CLI modules are needed """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skipped = []   # Tests that could not be run, and the reason. It is displayed by Testing/run_tests_in_slicer.py
 
     def setUp(self):
-        """ Do whatever is needed to reset the state - typically a scene clear will be enough.
-        """
         slicer.mrmlScene.Clear(0)
+        self.folder = tempfile.mkdtemp(prefix="CIP_PAARatioTest")
+        # The results of the user are never modified
+        SlicerUtil.setSettingsDataFolderOverride(os.path.join(self.folder, "data"))
+        self.messages = []      # Name of the function and text of the messages displayed to the user
+        self.patches = []
+        for name in ("infoDisplay", "warningDisplay", "errorDisplay", "confirmYesNoDisplay"):
+            self._patch(slicer.util, name, lambda text, name=name, **kwargs: self.messages.append((name, text)) or True)
+        self.widget = None
 
-    def runTest(self):
-        """Run as few or as many tests as needed here.
-        """
-        self.setUp()
-        self.test_CIP_PAARatio()
+    def tearDown(self):
+        self._closeWidget()
+        for patch in self.patches:
+            patch.stop()
+        SlicerUtil.setSettingsDataFolderOverride(None)
+        slicer.mrmlScene.Clear(0)
+        shutil.rmtree(self.folder, ignore_errors=True)
 
-    def test_CIP_PAARatio(self):
-        self.assertIsNotNone(slicer.modules.cip_paaratio)
+    def _skip(self, reason):
+        self.skipped.append(reason)
+        logging.warning("Test skipped: {}".format(reason))
 
-        # Get the widget
-        widget = slicer.modules.cip_paaratio.widgetRepresentation()
-        volume = SlicerUtil.downloadVolumeForTests(widget=widget)
+    def _patch(self, target, name, function):
+        patch = unittest.mock.patch.object(target, name, function)
+        patch.start()
+        self.patches.append(patch)
 
-        self.assertFalse(volume is None)
+    def _openWidget(self):
+        """ Open a panel of the module that stores the results in the folder of the test """
+        self.parentWidget = slicer.qMRMLWidget()
+        self.parentWidget.setLayout(qt.QVBoxLayout())
+        self.parentWidget.setMRMLScene(slicer.mrmlScene)
+        self.widget = CIP_PAARatioWidget(self.parentWidget)
+        self.widget.setup()
+        self.widget.enter()
+        return self.widget
 
-        # Get the logic
-        logging.info("Getting logic...")
-        logic = widget.self().logic
+    def _closeWidget(self):
+        if self.widget is not None:
+            self.widget.exit()
+            self.widget.cleanup()
+            self.widget = None
+            self.parentWidget.deleteLater()
 
-        # Actions
-        # Make sure that the right volume is selected
-        volumeSelector = SlicerUtil.findChildren(widget=widget, name='paa_volumeSelector')[0]
-        volumeSelector.setCurrentNode(volume)
-        button = SlicerUtil.findChildren(widget=widget, name='jumptToTemptativeSliceButton')[0]
-        # Place default rulers
-        button.click()
-        logging.info("Default rulers placed...OK")
-        # Get rulers
-        aorta = logic.getRulerNodeForVolumeAndStructure(volume.GetID(), logic.AORTA, createIfNotExist=False)[0]
-        pa = logic.getRulerNodeForVolumeAndStructure(volume.GetID(), logic.PA, createIfNotExist=False)[0]
-        # Make sure that rulers are in default color
-        color = aorta.GetNthDisplayNode(0).GetColor()
-        for i in range(3):
-            self.assertEqual(color[i], logic.defaultColor[i])
-        logging.info("Default color...OK")
-        # Check that the rulers are properly positioned
-        coordsAorta1 = [0,0,0]
-        coordsPa1 = [0,0,0]
-        aorta.GetPosition1(coordsAorta1)
-        pa.GetPosition1(coordsPa1)
-        # Aorta ruler should be on the left
-        self.assertTrue(coordsAorta1[0] > coordsPa1[0])
-        # Aorta and PA should be in the same slice
-        self.assertTrue(coordsAorta1[2] == coordsPa1[2])
-        logging.info("Default position...OK")
+    def _createVolume(self, name):
+        """ Volume with the axes of a regular axial CT and slices of 2.5 mm between S = 0 and S = 47.5 """
+        volume = slicer.util.addVolumeFromArray(np.zeros((20, 512, 512), np.int16), name=name)
+        volume.SetIJKToRASDirections(-1, 0, 0, 0, -1, 0, 0, 0, 1)
+        volume.SetSpacing(0.5, 0.5, 2.5)
+        volume.SetOrigin(128, 128, 0)
+        return volume
 
-        # Change Slice of the Aorta ruler
+    def _getRows(self):
+        """ Saved results: list of dictionaries by column name """
+        logic = self.widget.reportsWidget.logic
+        return [dict((name, logic.tableNode.GetCellText(row, i)) for i, name in enumerate(logic.columnsDict.values()))
+                for row in range(logic.tableNode.GetNumberOfRows())]
+
+    def _saveScene(self, volumes, fileName):
+        """ Save a scene in the current format (.mrb), or in .mrml to keep the nodes of the Annotations module """
+        filePath = os.path.join(self.folder, fileName)
+        if fileName.endswith(".mrb"):
+            self.assertTrue(slicer.util.saveScene(filePath))
+        else:
+            slicer.mrmlScene.SetRootDirectory(self.folder)
+            for volume in volumes:
+                self.assertTrue(slicer.util.saveNode(volume, os.path.join(self.folder, volume.GetName() + ".nrrd")))
+            self.assertTrue(slicer.mrmlScene.Commit(filePath))
+        return filePath
+
+    def _createAnnotationRuler(self, volume, suffix, name, start, end):
+        """ Ruler in the hierarchy that was created by the versions of the module that used the Annotations module """
+        parentName = volume.GetID() + suffix
+        parent = slicer.mrmlScene.GetFirstNodeByName(parentName)
+        if parent is None:
+            parent = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLAnnotationHierarchyNode", parentName)
+        ruler = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLAnnotationRulerNode")
+        ruler.SetName(name)
+        ruler.SetPosition1(start)
+        ruler.SetPosition2(end)
+        wrapper = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLAnnotationHierarchyNode")
+        wrapper.SetParentNodeID(parent.GetID())
+        wrapper.SetAssociatedNodeID(ruler.GetID())
+
+    AORTA_DEFAULT = 0.5 * (55 ** 2 + 5 ** 2) ** 0.5
+    PA_DEFAULT = 0.5 * (40 ** 2 + 15 ** 2) ** 0.5
+
+    def _setLength(self, volume, structure, length):
+        """ Emulate that the user has edited a ruler """
+        logic = self.widget.logic
+        logic.rulers.setEndpoints(logic.getRuler(volume.GetID(), structure), [10, 20, 5], [10 + length, 20, 5])
+
+    def _checkBoxes(self, pa, aorta, ratio, alarm=False):
+        """ Check the values displayed (None if the box has to be empty) """
+        for box, value in ((self.widget.paTextBox, pa), (self.widget.aortaTextBox, aorta), (self.widget.ratioTextBox, ratio)):
+            if value is None:
+                self.assertEqual(box.text, "")
+            else:
+                self.assertAlmostEqual(float(box.text), value, places=4)
+        self.assertEqual("rgb(255, 0, 0)" in self.widget.ratioTextBox.styleSheet, alarm)
+
+    def _placeRulers(self, volume):
+        """ Create the rulers without the slice view """
+        for structure in (self.widget.logic.PA, self.widget.logic.AORTA):
+            self.widget.logic.placeRulerInSlice(volume.GetID(), structure, 5, self.widget.onRulerUpdated)
+
+    def test_ratio(self):
+        """ The ratio is PA / aorta, and there is an alarm when the pulmonary artery is larger than the aorta """
+        ct = self._createVolume("ct")
+        widget = self._openWidget()
+        logic = widget.logic
+        self.assertEqual(widget.currentVolumeId, ct.GetID())
+        self._checkBoxes(None, None, None)
+        self._placeRulers(ct)
+        # Default positions: 55 x 5 voxels (aorta) and 40 x 15 voxels (PA) of 0.5 mm
+        self._checkBoxes(self.PA_DEFAULT, self.AORTA_DEFAULT, self.PA_DEFAULT / self.AORTA_DEFAULT)
+        self._setLength(ct, logic.PA, 40)
+        self._setLength(ct, logic.AORTA, 50)
+        self._checkBoxes(40, 50, 0.8)
+        self._setLength(ct, logic.AORTA, 40)
+        self._checkBoxes(40, 40, 1)
+        self._setLength(ct, logic.AORTA, 32)
+        self._checkBoxes(40, 32, 1.25, alarm=True)
+        for node in logic.rulers.findAll(ct):
+            self.assertEqual(node.GetDisplayNode().GetSelectedColor(), tuple(logic.defaultWarningColor))
+        self._setLength(ct, logic.AORTA, 50)
+        self._checkBoxes(40, 50, 0.8)
+        for node in logic.rulers.findAll(ct):
+            self.assertEqual(node.GetDisplayNode().GetSelectedColor(), tuple(logic.defaultColor))
+        # The user removes one of the rulers in another panel, and places only its first point again
+        slicer.mrmlScene.RemoveNode(logic.getRuler(ct.GetID(), logic.AORTA))
+        self._checkBoxes(40, None, None)
+        ruler = logic.rulers.getOrCreate(ct, logic.ROLES[logic.AORTA])[0]
+        ruler.AddControlPointWorld(vtk.vtkVector3d(1, 2, 3))
+        widget.updateRulers()
+        self._checkBoxes(40, None, None)
+        widget.onRemoveRulerClicked()
+        self._checkBoxes(None, None, None)
+        self.assertEqual(slicer.util.getNodesByClass("vtkMRMLMarkupsLineNode"), [])
+
+    def test_slices(self):
+        """ Place and move the rulers with the buttons of the panel """
         layoutManager = slicer.app.layoutManager()
-        redWidget = layoutManager.sliceWidget('Red')
-        style = redWidget.interactorStyle()
-        style.MoveSlice(1)
-        # Click in the radio button
-        button = SlicerUtil.findChildren(widget=widget, name='aortaRadioButton')[0]
+        if layoutManager is None:
+            return self._skip("The buttons that depend on the current slice need the main window")
+        ct = self._createVolume("ct")
+        widget = self._openWidget()
+        logic = widget.logic
+        sliceNode = layoutManager.sliceWidget("Red").mrmlSliceNode()
+        button = SlicerUtil.findChild(self.parentWidget, name="jumptToTemptativeSliceButton")
         button.click()
-        # click in the place ruler button
-        button = SlicerUtil.findChildren(widget=widget, name='placeRulersButton')[0]
+        # 20 slices of 2.5 mm: int(19.5 * 0.6) = 11
+        self.assertAlmostEqual(sliceNode.GetSliceOffset(), 2.5 * 11, places=4)
+        fieldOfView = sliceNode.GetFieldOfView()
         button.click()
-        # Make sure that the slice of the ruler has changed
-        aorta.GetPosition1(coordsAorta1)
-        self.assertTrue(coordsAorta1[2] != coordsPa1[2])
-        logging.info("Position changed...OK")
+        np.testing.assert_allclose(sliceNode.GetFieldOfView(), fieldOfView)
+        # There are no rulers yet: the slice does not change
+        widget.moveUpButton.click()
+        self.assertAlmostEqual(sliceNode.GetSliceOffset(), 2.5 * 11, places=4)
+        self.assertEqual([m[0] for m in self.messages], ["warningDisplay"])
 
-        # Force PAA ratio > 1
-        coordsAorta2 = [0,0,0]
-        coordsPa2 = [0,0,0]
-        aorta.GetPosition2(coordsAorta2)
-        pa.GetPosition2(coordsPa2)
-        currentRatio = pa.GetDistanceMeasurement() / aorta.GetDistanceMeasurement()
-        # Calculate how much do we have to increase the position of the pa marker
-        delta = 1 - currentRatio + 0.2
-        pa.SetPosition2(coordsPa2[0] + coordsPa2[0]*delta, coordsPa2[1], coordsPa2[2])
+        sliceNode.SetSliceOffset(20)
+        widget.placeRulersButton.click()
+        def getSlices():
+            slices = [[point[2] for point in logic.getRulerEndpoints(ct.GetID(), structure)] for structure in (logic.PA, logic.AORTA)]
+            self.assertEqual([len(set(s)) for s in slices], [1, 1])
+            return [s[0] for s in slices]
+        np.testing.assert_allclose(getSlices(), [20, 20], atol=1e-4)
+        self._checkBoxes(self.PA_DEFAULT, self.AORTA_DEFAULT, self.PA_DEFAULT / self.AORTA_DEFAULT)
+        widget.moveUpButton.click()
+        np.testing.assert_allclose(getSlices() + [sliceNode.GetSliceOffset()], [22.5, 22.5, 22.5], atol=1e-4)
+        # Only one ruler
+        SlicerUtil.findChild(self.parentWidget, name="paRadioButton").click()
+        widget.moveDownButton.click()
+        np.testing.assert_allclose(getSlices() + [sliceNode.GetSliceOffset()], [20, 22.5, 20], atol=1e-4)
+        self._checkBoxes(self.PA_DEFAULT, self.AORTA_DEFAULT, self.PA_DEFAULT / self.AORTA_DEFAULT)
+        # A ruler that already exists is moved to the current slice, and its shape is kept
+        self._setLength(ct, logic.PA, 7)
+        sliceNode.SetSliceOffset(30)
+        widget.placeRulersButton.click()
+        np.testing.assert_allclose(logic.getRulerEndpoints(ct.GetID(), logic.PA), [[10, 20, 30], [17, 20, 30]], atol=1e-4)
 
-        # Make sure that rulers are red now
-        color = aorta.GetNthDisplayNode(0).GetColor()
-        for i in range(3):
-            self.assertEqual(color[i], logic.defaultWarningColor[i])
-        logging.info("Red color...OK")
-        self.delayDisplay('Test passed!')
+    def test_save(self):
+        """ The values stored are the ones of the rulers, and nothing is stored for the rulers that do not exist """
+        ct = self._createVolume("ct")
+        widget = self._openWidget()
+        logic = widget.logic
+        widget.reportsWidget.saveButton.click()
+        self.assertEqual(self._getRows(), [])
+        self.assertEqual([m[0] for m in self.messages], ["warningDisplay"])
+
+        self._placeRulers(ct)
+        self._setLength(ct, logic.PA, 50)
+        self._setLength(ct, logic.AORTA, 40)
+        widget.reportsWidget.saveButton.click()
+        expected = {"caseId": "ct", "paDiameterMm": 50, "aortaDiameterMm": 40}
+        for name, r in (("pa1", 10), ("pa2", 60), ("a1", 10), ("a2", 50)):
+            expected.update({name + "r": r, name + "a": 20, name + "s": 5})
+        def check(row, expected):
+            for name, value in expected.items():
+                if isinstance(value, str):
+                    self.assertEqual(row[name], value, name)
+                else:
+                    self.assertAlmostEqual(float(row[name]), value, places=4, msg=name)
+        check(self._getRows()[0], expected)
+        self.assertEqual([m[0] for m in self.messages], ["warningDisplay", "infoDisplay"])
+
+        slicer.mrmlScene.RemoveNode(logic.getRuler(ct.GetID(), logic.PA))
+        widget.reportsWidget.saveButton.click()
+        for name in expected:
+            if name.startswith("pa") and name[len("pa")] in "12" or name == "paDiameterMm":
+                expected[name] = ""
+        rows = self._getRows()
+        self.assertEqual(len(rows), 2)
+        check(rows[1], expected)
+
+        # The data cannot be saved: the user is not told that they were
+        del self.messages[:]
+        def insertRow(**kwargs):
+            raise CaseReportsStorageError("read only")
+        self._patch(widget.reportsWidget, "insertRow", insertRow)
+        widget.reportsWidget.saveButton.click()
+        self.assertEqual([m[0] for m in self.messages], ["errorDisplay"])
+
+    def test_twoVolumes(self):
+        """ The rulers and the results of each volume are independent """
+        cts = [self._createVolume(name) for name in ("ct1", "ct2")]
+        widget = self._openWidget()
+        logic = widget.logic
+        for i, ct in enumerate(cts):
+            widget.volumeSelector.setCurrentNode(ct)
+            self._checkBoxes(None, None, None)
+            self._placeRulers(ct)
+            self._setLength(ct, logic.PA, 30 + i)
+            self._setLength(ct, logic.AORTA, 40)
+        for i in (0, 1):
+            widget.volumeSelector.setCurrentNode(cts[i])
+            self._checkBoxes(30 + i, 40, (30 + i) / 40.0)
+            for j in (0, 1):
+                self.assertEqual([n.GetDisplayVisibility() for n in logic.rulers.findAll(cts[j])], [int(i == j)] * 2)
+            if slicer.app.layoutManager() is not None:
+                self.assertEqual(SlicerUtil.getActiveVolumeIdInRedSlice(), cts[i].GetID())
+            widget.onSaveReport()
+        rows = self._getRows()
+        self.assertEqual([row["caseId"] for row in rows], ["ct1", "ct2"])
+        np.testing.assert_allclose([float(row["paDiameterMm"]) for row in rows], [30, 31], atol=1e-4)
+        # Edit a ruler of the volume that is not selected
+        self._setLength(cts[0], logic.PA, 20)
+        self._checkBoxes(31, 40, 31 / 40.0)
+        widget.onRemoveRulerClicked()
+        self.assertEqual([len(logic.rulers.findAll(ct)) for ct in cts], [2, 0])
+        # The module is closed: the rulers are hidden and they are not observed
+        widget.volumeSelector.setCurrentNode(cts[0])
+        widget.exit()
+        self.assertEqual([n.GetDisplayVisibility() for n in logic.rulers.findAll()], [0, 0])
+        self._setLength(cts[0], logic.PA, 25)
+        self._checkBoxes(20, 40, 0.5)
+        widget.enter()
+        self._checkBoxes(25, 40, 0.625)
+
+    def test_scenes(self):
+        """ The rulers are available after loading a scene, also the ones that were saved by old versions of the module """
+        cts = [self._createVolume(name) for name in ("ct1", "ct2")]
+        widget = self._openWidget()
+        logic = widget.logic
+        for i, ct in enumerate(cts):
+            self._placeRulers(ct)
+            self._setLength(ct, logic.PA, 20 + i)
+            self._setLength(ct, logic.AORTA, 40)
+        newScene = self._saveScene(cts, "new.mrb")
+
+        slicer.mrmlScene.Clear(0)
+        self._checkBoxes(None, None, None)
+        cts = [self._createVolume(name) for name in ("ct1", "ct2")]
+        for i, ct in enumerate(cts):
+            self._createAnnotationRuler(ct, "_paaRulersNode", "PA", [0, 0, 0], [20 + i, 0, 0])
+            self._createAnnotationRuler(ct, "_paaRulersNode", "A", [0, 0, 0], [0, 40, 0])
+        oldScene = self._saveScene(cts, "old.mrml")
+
+        slicer.mrmlScene.Clear(0)
+        for scene in (newScene, oldScene):
+            # The module is open while the scene is loaded
+            slicer.util.loadScene(scene)
+            self.assertNotEqual(widget.currentVolumeId, "")
+            for i, name in enumerate(("ct1", "ct2")):
+                ct = slicer.util.getNode(name)
+                widget.volumeSelector.setCurrentNode(ct)
+                self._checkBoxes(20 + i, 40, (20 + i) / 40.0)
+                self._setLength(ct, logic.PA, 60)
+                self._checkBoxes(60, 40, 1.5, alarm=True)
+            # The rulers of the last volume are displayed when the module is opened
+            self._closeWidget()
+            widget = self._openWidget()
+            logic = widget.logic
+            self.assertNotEqual(widget.currentVolumeId, "")
+            self._checkBoxes(60, 40, 1.5, alarm=True)
+            slicer.mrmlScene.Clear(0)
+
+    def test_module(self):
+        """ Open, leave and reload the panel of the module """
+        ct = self._createVolume("ct")
+        if slicer.app.layoutManager() is None:
+            slicer.modules.cip_paaratio.widgetRepresentation()
+        else:
+            slicer.util.selectModule("CIP_PAARatio")
+        slicer.util.reloadScriptedModule("CIP_PAARatio")
+        slicer.app.processEvents()
+        widget = slicer.modules.CIP_PAARatioWidget
+        self.assertEqual(widget.currentVolumeId, ct.GetID())
+        if slicer.app.layoutManager() is None:
+            return
+        self.assertGreater(len(widget.observers), 0)
+        slicer.util.selectModule("Welcome")
+        self.assertEqual(widget.observers, [])
+        # The scene changes while the module is not active
+        slicer.mrmlScene.Clear(0)
+        ct2 = self._createVolume("ct2")
+        widget.volumeSelector.setCurrentNode(ct2)
+        self.assertEqual(widget.observers, [])
+        slicer.util.selectModule("CIP_PAARatio")
+        self.assertEqual(widget.currentVolumeId, ct2.GetID())
+        self.assertGreater(len(widget.observers), 0)
+        slicer.util.selectModule("Welcome")
