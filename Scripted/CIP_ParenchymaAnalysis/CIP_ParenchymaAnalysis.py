@@ -468,13 +468,15 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
             logic = CIP_ParenchymaAnalysisLogic(volumeToAnalyze, self.lungMaskNode, self.HistogramFreqOption.checked,
                                                 caseName=self.CTNode.GetName())
             if not logic.regionTags:
+                logic.removeTemporaryNodes()
                 slicer.util.warningDisplay("{} does not have any lung region".format(self.lungMaskNode.GetName()),
                                            windowTitle="Parenchyma Analysis")
                 return
             logic.computeEmphysemaOnSlice(volumeToAnalyze, logic.labelNode)
+            logic.removeTemporaryNodes()
             self.logic = logic
             self.populateStats()
-            self.logic.createHistogram(self.logic.labelNode)
+            self.logic.createHistogram()
         except (CLINotAvailableError, CLIExecutionError) as ex:
             slicer.util.errorDisplay(str(ex), windowTitle="Parenchyma Analysis")
             return
@@ -491,7 +493,6 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.updateResultsState()
 
         slicer.util.setSliceViewerLayers(background=self.CTNode)
-        self.labelSelector.setCurrentNode(self.logic.labelNode)
 
     def changeHistDisplay(self):
         histList = []
@@ -1028,14 +1029,15 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         labelmapNode.GetDisplayNode().SetAndObserveColorNodeID(colorTableNode.GetID())
         return labelmapNode, colorTableNode
 
-    def deleteLabelNode(self):
-        # cleanup
-        if self.labelNode:
+    def removeTemporaryNodes(self):
+        """ Remove the labelmap that was created from a segmentation. The labelmap of the user is not removed """
+        if self.colorTableNode:
             slicer.mrmlScene.RemoveNode(self.labelNode)
-        if self.colorTableNode: 
             slicer.mrmlScene.RemoveNode(self.colorTableNode)
+            self.colorTableNode = None
+        self.labelNode = None
 
-    def createHistogram(self, labelNode):
+    def createHistogram(self):
         self.setHistogramLayout()
 
         histogramViewNode = SlicerUtil.getNode('HistogramView')
