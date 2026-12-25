@@ -335,7 +335,11 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         """ The calibrate button has been pressed"""
 
         self.labelmapVolumeNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
-        slicer.modules.segmentations.logic().ExportAllSegmentsToLabelmapNode(self.outputSegmentation, self.labelmapVolumeNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY)
+        # The value of each segment is explicit, because the user can change the order of the segments
+        array = np.zeros(slicer.util.arrayFromVolume(self.inputVolume).shape, np.uint8)
+        for segmentID, label in (("Air", CIP_CalibrationLogic.AIR_LABEL), ("Blood", CIP_CalibrationLogic.BLOOD_LABEL)):
+            array[slicer.util.arrayFromSegmentBinaryLabelmap(self.outputSegmentation, segmentID, self.inputVolume) > 0] = label
+        slicer.util.updateVolumeFromArray(self.labelmapVolumeNode, array)
         try:
             calibratedNode = self.logic.calibrate(self.inputVolume, self.labelmapVolumeNode, int(self.txtAir.text), int(self.txtBlood.text))
         except ValueError as ex:
@@ -426,6 +430,10 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
 # This class makes all the operations not related with the user interface (download and handle volumes, etc.)
 #
 class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
+    # Values of the labelmap
+    AIR_LABEL = 1
+    BLOOD_LABEL = 2
+
     # Attributes of a calibrated volume. Calibrated value = gain * original value + offset
     GAIN_ATTRIBUTE = "CIP.CalibrationGain"
     OFFSET_ATTRIBUTE = "CIP.CalibrationOffset"
@@ -465,21 +473,22 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         s = slicer.util.arrayFromVolume(scalarNode)
         lm = slicer.util.arrayFromVolume(labelmapNode)
 
-        mask = lm == 1
+        mask = lm == self.AIR_LABEL
         if not np.any(mask):
             raise ValueError("Please mark some area corresponding to air in the volume")
         air_input = np.mean(s[mask])
 
-        mask = lm == 2
+        mask = lm == self.BLOOD_LABEL
         if not np.any(mask):
             raise ValueError("Please mark some area corresponding to blood in the volume")
         blood_input = np.mean(s[mask])
 
         # Find the line that passes through these points
         d = float(blood_input - air_input)
-        if d == 0:
-            # Prevent overflow
-            d = 0.0000001
+        if d <= 0 or blood_output <= air_output:
+            raise ValueError("The volume cannot be calibrated because the value of the blood must be higher than the value of the air.\n"
+                             "Mean of the area marked as air: {:.1f} (expected: {}). Mean of the area marked as blood: {:.1f} (expected: {})"
+                             .format(air_input, air_output, blood_input, blood_output))
         m = (blood_output - air_output) / d
         b = air_output - (m * air_input)
 
