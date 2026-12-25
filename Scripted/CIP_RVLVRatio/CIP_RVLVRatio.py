@@ -264,11 +264,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         # Start listening again to scene events
         self.__addSceneObservables__()
 
-        volumeId = self.volumeSelector.currentNodeID
-        if volumeId:
-            SlicerUtil.displayBackgroundVolume(volumeId)
-            # Show the current rulers (if existing)
-            self.logic.rulersVisible(volumeId, visible=True)
+        # Show the current volume and its rulers (if existing)
         self.updateRulers()
 
         # This module always works in Axial
@@ -411,6 +407,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
             slicer.util.warningDisplay('Please select RV, LV or both to place the right ruler/s', windowTitle='Review structure')
             return
 
+        self.__displayVolume__(volumeId)
         # Get the current slice
         currentSlice = self.getCurrentRedWindowSlice()
 
@@ -467,9 +464,21 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         self.refreshTextboxes(reset=True)
 
 
+    def __displayVolume__(self, volumeId):
+        """ Display a volume in the slice views """
+        volume = slicer.mrmlScene.GetNodeByID(volumeId) if volumeId else None
+        # The volumes do not have a display node while they are being loaded
+        if volume is not None and volume.GetDisplayNode() is not None:
+            SlicerUtil.displayBackgroundVolume(volumeId)
+
     def updateRulers(self):
-        """ Observe the rulers of the selected volume and refresh the measurements """
-        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
+        """ Display the selected volume with its rulers, and refresh the measurements """
+        volumeId = self.volumeSelector.currentNodeID
+        # The rulers have to be placed over the image of the selected volume, and the rulers of the other volumes must not be visible
+        self.__displayVolume__(volumeId)
+        self.logic.hideAllRulers()
+        self.logic.rulersVisible(volumeId, True)
+        self.logic.observeRulers(volumeId, self.onRulerUpdated)
         self.refreshTextboxes()
 
     def getCurrentRedWindowSlice(self):
@@ -560,9 +569,9 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         if not self.observers:
             # The module is not active. Everything will be updated in the enter method
             return
+        self.updateRulers()
         # Preferred contrast (TODO: set right level)
         SlicerUtil.changeContrastWindow(1144, 447)
-        self.updateRulers()
 
     def onJumpToTemptativeSliceButtonClicked(self):
         volumeId = self.volumeSelector.currentNodeID

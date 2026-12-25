@@ -427,19 +427,13 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         # Start listening again to scene events
         self.__addSceneObservables__()
 
-        volumeId = self.volumeSelector.currentNodeID
-        if volumeId:
-            SlicerUtil.displayBackgroundVolume(volumeId)
-
+        self.updateRulers()
+        if self.volumeSelector.currentNodeID:
             SlicerUtil.changeLayout(3)
             SlicerUtil.centerAllVolumes()
 
-            # Show the current rulers (if existing)
-            self.logic.rulersVisible(volumeId, visible=True)
-
         SlicerUtil.changeLayoutToAxial()
         self.changeToDefaultContrastLevel()
-        self.updateRulers()
 
     def exit(self):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
@@ -584,6 +578,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
         button.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
         self.activeRuler = rulerType
+        self.__displayVolume__(volumeId)
         # Do not keep the rulers that were not finished
         self.logic.rulers.removeIncomplete()
         currentSet = self.logic.getCurrentSet(volumeId)
@@ -711,15 +706,27 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         for shortcut in self.shortcuts:
             shortcut.setEnabled(False)
 
+    def __displayVolume__(self, volumeId):
+        """ Display a volume in the slice views """
+        volume = slicer.mrmlScene.GetNodeByID(volumeId) if volumeId else None
+        # The volumes do not have a display node while they are being loaded
+        if volume is not None and volume.GetDisplayNode() is not None:
+            SlicerUtil.displayBackgroundVolume(volumeId)
+
     def updateRulers(self):
-        """ Observe the rulers of the selected volume and refresh the measurements """
+        """ Display the selected volume with its rulers, and refresh the measurements """
         # A ruler that was not finished could belong to another volume
         self.logic.rulers.removeIncomplete()
         self.activeRuler = None
         self.resetAVButtonsColor()
         for shortcut in self.shortcuts:
             shortcut.setEnabled(True)
-        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
+        volumeId = self.volumeSelector.currentNodeID
+        # The rulers have to be placed over the image of the selected volume, and the rulers of the other volumes must not be visible
+        self.__displayVolume__(volumeId)
+        self.logic.hideAllRulers()
+        self.logic.rulersVisible(volumeId, True)
+        self.logic.observeRulers(volumeId, self.onRulerUpdated)
         self.refreshTextboxes()
 
     def nextRuler(self):
@@ -752,11 +759,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         if not self.observers:
             # The module is not active. Everything will be updated in the enter method
             return
+        self.updateRulers()
         # Preferred contrast
         SlicerUtil.centerAllVolumes()
         self.zoomed = False
         SlicerUtil.changeContrastWindow(1500, -450)
-        self.updateRulers()
 
     def onRulerUpdated(self, node, event):
         """ The points of a ruler have been placed, moved or removed """
