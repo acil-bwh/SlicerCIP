@@ -1,4 +1,5 @@
 import vtk, qt, ctk, slicer
+import numpy as np
 
 from slicer.ScriptedLoadableModule import *
 from slicer.util import VTKObservationMixin
@@ -876,3 +877,350 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
         CTNode.SetNodeReferenceID(self.LOBES_REFERENCE_ROLE, outputVolume.GetID())
         slicer.app.applicationLogic().PropagateLabelVolumeSelection(0)
         return outputVolume
+
+
+class CIP_InteractiveLobeSegmentationTest(ScriptedLoadableModuleTest):
+    """ Tests with synthetic volumes.
+    The programs that segment the lungs and the lobes are part of the Chest Imaging Platform and they could be missing, so they are
+    ALWAYS replaced by simple functions: these tests check the data that they receive and the use of the result, not the segmentation
+    """
+    LEFT = ((1, 2, 3), (4, 5, 6), (7, 8, 10))
+    RIGHT_OBLIQUE = ((11, 2, 3), (14, 5, 6), (17, 8, 10))
+    RIGHT_HORIZONTAL = ((21, 2, 3), (24, 5, 6), (27, 8, 10))
+
+    def setUp(self):
+        slicer.mrmlScene.Clear(0)
+        self.originalFunctions = (SlicerUtil.isCLIAvailable, SlicerUtil.runCLI)
+        self.originalConfirm = slicer.util.confirmYesNoDisplay
+        self.answer = True
+        self.questions = []
+        slicer.util.confirmYesNoDisplay = self.confirm
+        self.missingCLIs = []
+        self.failingCLIs = []
+        self.calls = []
+        SlicerUtil.isCLIAvailable = staticmethod(self.isCLIAvailable)
+        SlicerUtil.runCLI = staticmethod(self.runCLI)
+        self.widget = self.createWidget()
+
+    def tearDown(self):
+        self.widget.cleanup()
+        SlicerUtil.isCLIAvailable, SlicerUtil.runCLI = [staticmethod(f) for f in self.originalFunctions]
+        slicer.util.confirmYesNoDisplay = self.originalConfirm
+        slicer.mrmlScene.Clear(0)
+
+    ########## Tools
+    def createWidget(self):
+        return slicer.modules.cip_interactivelobesegmentation.createNewWidgetRepresentation().self()
+
+    def confirm(self, text, *args, **kwargs):
+        """ Replacement of the user, who answers the questions """
+        self.questions.append(text)
+        return self.answer
+
+    def isCLIAvailable(self, name):
+        if name in ("SegmentLungLobes", "GeneratePartialLungLabelMap"):
+            return name not in self.missingCLIs
+        return self.originalFunctions[0](name)
+
+    def runCLI(self, name, parameters):
+        """ Replacement of the programs that could be missing """
+        if name in self.missingCLIs:
+            raise CLINotAvailableError("{} is missing".format(name))
+        if name in self.failingCLIs:
+            raise CLIExecutionError("{} failed".format(name))
+        if name == "GeneratePartialLungLabelMap":
+            # The lung is everything under -500 HU
+            ct = slicer.mrmlScene.GetNodeByID(parameters["ctFileName"])
+            result = slicer.mrmlScene.GetNodeByID(parameters["outputLungMaskFileName"])
+            array = (slicer.util.arrayFromVolume(ct) < -500).astype(np.int16)
+        elif name == "SegmentLungLobes":
+            ct = slicer.mrmlScene.GetNodeByID(parameters["inLabelMapFileName"])
+            result = slicer.mrmlScene.GetNodeByID(parameters["outLabelMapFileName"])
+            array = slicer.util.arrayFromVolume(ct) * 4
+            # What the real program receives: all the points of the node in its own coordinates
+            points = dict((key, [tuple(round(x, 3) for x in node.GetNthControlPointPosition(i))
+                                 for i in range(node.GetNumberOfControlPoints())])
+                          for key, node in parameters.items() if key.endswith("Fiducials"))
+            self.calls.append((ct, points))
+        else:
+            self.originalFunctions[1](name, parameters)
+            return
+        ijkToRAS = vtk.vtkMatrix4x4()
+        ct.GetIJKToRASMatrix(ijkToRAS)
+        result.SetIJKToRASMatrix(ijkToRAS)
+        slicer.util.updateVolumeFromArray(result, array)
+
+    def createCT(self, name, origin=(0, 0, 0)):
+        """ CT with a lung (-850 HU) of 10x10x10 voxels that has a small vessel (0 HU) """
+        array = np.full((20, 30, 40), 40, np.int16)
+        array[5:15, 10:20, 10:20] = -850
+        array[10, 15, 15] = 0
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", name)
+        node.SetOrigin(origin)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.CreateDefaultDisplayNodes()
+        return node
+
+    def createLabelmap(self, ct, name):
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", name)
+        node.SetOrigin(ct.GetOrigin())
+        slicer.util.updateVolumeFromArray(node, (slicer.util.arrayFromVolume(ct) < -500).astype(np.int16))
+        return node
+
+    def placePoints(self, fissure, points):
+        """ Press the button of a fissure, place the points and press it again """
+        self.widget.fissureButtons[fissure].click()
+        node = slicer.mrmlScene.GetNodeByID(slicer.app.applicationLogic().GetSelectionNode().GetActivePlaceNodeID())
+        for point in points:
+            node.AddControlPoint(vtk.vtkVector3d(point))
+        self.widget.fissureButtons[fissure].click()
+        return node
+
+    def getTable(self):
+        table = self.widget.visualizationWidget.tableWidget
+        return [[table.item(row, column).text() if table.item(row, column) else "" for column in range(3)]
+                for row in range(table.rowCount)]
+
+    def apply(self):
+        self.assertTrue(self.widget.applyButton.enabled, self.widget.problemLabel.text)
+        self.widget.applyButton.click()
+        self.assertEqual(self.widget.applyButton.text, "Apply")
+
+    ########## Tests
+    def test_selector(self):
+        """ The CTs can be selected, and the labelmaps cannot """
+        ct = self.createCT("ct")
+        self.createLabelmap(ct, "lungs")
+        self.assertEqual(self.widget.CTSelector.nodeCount(), 1)
+        self.assertEqual(self.widget.labelSelector.nodeCount(), 1)
+        self.assertFalse(self.widget.AddLeftListButton.enabled)
+        # The CT that is displayed is selected by default
+        SlicerUtil.displayBackgroundVolume(ct.GetID())
+        self.widget.enter()
+        if slicer.app.layoutManager() is not None:
+            self.assertIs(self.widget.CTSelector.currentNode(), ct)
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.assertTrue(self.widget.AddLeftListButton.enabled)
+
+    def test_segmentation(self):
+        """ The program receives the points of each fissure, and the result belongs to the CT """
+        # The other volumes that are displayed are not used
+        SlicerUtil.displayBackgroundVolume(self.createCT("other").GetID())
+        ct = self.createCT("case1")
+        voxels = slicer.util.arrayFromVolume(ct).copy()
+        self.widget.CTSelector.setCurrentNode(ct)
+        labelmap = self.createLabelmap(ct, "any name")
+        self.widget.labelSelector.setCurrentNode(labelmap)
+        self.assertFalse(self.widget.applyButton.enabled)
+        self.placePoints("LO", self.LEFT)
+        self.apply()
+        self.assertEqual(self.calls.pop(), (labelmap, {"leftObliqueFiducials": list(self.LEFT)}))
+        result = self.widget.outputSelector.currentNode()
+        self.assertEqual(result.GetName(), "case1_interactiveLobeSegmentation")
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(result), slicer.util.arrayFromVolume(labelmap) * 4)
+
+        # The right lung needs two fissures
+        self.placePoints("RO", self.RIGHT_OBLIQUE)
+        self.assertFalse(self.widget.applyButton.enabled)
+        self.assertIn("right horizontal fissure", self.widget.problemLabel.text)
+        node = self.placePoints("RH", self.RIGHT_HORIZONTAL[:2])
+        self.assertFalse(self.widget.applyButton.enabled)
+        self.assertIn("at least 3 points", self.widget.problemLabel.text)
+        self.placePoints("RH", self.RIGHT_HORIZONTAL[2:])
+        # The point that follows the mouse is not used
+        node.AddControlPoint(vtk.vtkVector3d(100, 100, 100))
+        node.UnsetNthControlPointPosition(3)
+        self.assertEqual(self.getTable(), [["LO-1", "RO-1", "RH-1"], ["LO-2", "RO-2", "RH-2"], ["LO-3", "RO-3", "RH-3"]])
+        self.apply()
+        self.assertEqual(self.calls.pop(), (labelmap, {"leftObliqueFiducials": list(self.LEFT),
+                                                       "rightObliqueFiducials": list(self.RIGHT_OBLIQUE),
+                                                       "rightHorizontalFiducials": list(self.RIGHT_HORIZONTAL)}))
+        self.assertIs(self.widget.outputSelector.currentNode(), result)
+        # There are not temporary lists in the scene, and the CT was not modified
+        self.assertEqual(len(slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode")), 3)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), voxels)
+
+        # A labelmap that does not match the CT has to be confirmed
+        self.assertEqual(self.questions, [])
+        self.answer = False
+        result.SetOrigin(1, 0, 0)
+        labelmap.SetOrigin(1, 0, 0)
+        self.apply()
+        self.assertEqual((self.calls, len(self.questions)), ([], 1))
+
+        # The result cannot replace the input
+        self.widget.outputSelector.setCurrentNode(labelmap)
+        self.assertFalse(self.widget.applyButton.enabled)
+
+    def test_pointsOfEachCT(self):
+        """ The points, the labelmap and the result of a CT are never used for another one """
+        ct1, ct2 = self.createCT("patient1"), self.createCT("patient2", (100, 0, 0))
+        labelmap1, labelmap2 = self.createLabelmap(ct1, "lungs1"), self.createLabelmap(ct2, "lungs2")
+        self.widget.CTSelector.setCurrentNode(ct1)
+        self.widget.labelSelector.setCurrentNode(labelmap1)
+        list1 = self.placePoints("LO", self.LEFT)
+        self.apply()
+        result1 = self.widget.outputSelector.currentNode()
+
+        self.widget.CTSelector.setCurrentNode(ct2)
+        self.assertEqual(self.getTable(), [])
+        self.assertIsNone(self.widget.labelSelector.currentNode())
+        self.assertIsNone(self.widget.outputSelector.currentNode())
+        self.assertFalse(self.widget.applyButton.enabled)
+        self.assertFalse(list1.GetDisplayVisibility())
+        self.widget.labelSelector.setCurrentNode(labelmap2)
+        self.placePoints("LO", self.RIGHT_OBLIQUE)
+        self.widget.outputSelector.setCurrentNode(result1)
+        self.assertFalse(self.widget.applyButton.enabled)
+        self.assertIn("patient1", self.widget.problemLabel.text)
+        self.widget.outputSelector.setCurrentNode(None)
+        self.apply()
+        self.assertEqual(self.calls[-1], (labelmap2, {"leftObliqueFiducials": list(self.RIGHT_OBLIQUE)}))
+        self.assertIsNot(self.widget.outputSelector.currentNode(), result1)
+        self.assertEqual(self.widget.outputSelector.currentNode().GetName(), "patient2_interactiveLobeSegmentation")
+
+        # Go back to the first one
+        self.widget.CTSelector.setCurrentNode(ct1)
+        self.assertEqual(self.getTable(), [["LO-1", "", ""], ["LO-2", "", ""], ["LO-3", "", ""]])
+        self.assertTrue(list1.GetDisplayVisibility())
+        self.assertIs(self.widget.labelSelector.currentNode(), labelmap1)
+        self.assertIs(self.widget.outputSelector.currentNode(), result1)
+        self.assertEqual(result1.GetName(), "patient1_interactiveLobeSegmentation")
+        self.apply()
+        self.assertEqual(self.calls[-1], (labelmap1, {"leftObliqueFiducials": list(self.LEFT)}))
+
+    def test_otherMarkups(self):
+        """ The markups of other modules are neither modified nor used """
+        ct = self.createCT("ct")
+        self.widget.CTSelector.setCurrentNode(ct)
+        landmarks = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "MyLandmarks")
+        landmarks.AddControlPoint(vtk.vtkVector3d(1, 1, 1), "carina")
+        slicer.app.applicationLogic().GetSelectionNode().SetReferenceActivePlaceNodeID(landmarks.GetID())
+        node = self.placePoints("LO", self.LEFT)
+        slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", "MyLine")
+        slicer.app.processEvents()
+        self.assertEqual((landmarks.GetName(), landmarks.GetNthControlPointLabel(0)), ("MyLandmarks", "carina"))
+
+        # Delete a point in the middle, and then all of them
+        self.widget.visualizationWidget.tableWidget.setCurrentCell(1, 0)
+        self.widget.visualizationWidget.deleteButton.click()
+        self.assertEqual(self.getTable(), [["LO-1", "", ""], ["LO-3", "", ""]])
+        self.assertEqual(node.GetNumberOfControlPoints(), 2)
+        self.answer = False
+        self.widget.visualizationWidget.deleteAllButton.click()
+        self.assertEqual(len(self.getTable()), 2)
+        self.answer = True
+        self.widget.visualizationWidget.deleteAllButton.click()
+        self.assertEqual(self.getTable(), [])
+        self.assertEqual([n.GetName() for n in slicer.util.getNodesByClass("vtkMRMLMarkupsNode")], ["MyLandmarks", "MyLine"])
+        self.assertEqual(landmarks.GetNumberOfControlPoints(), 1)
+
+    def test_placement(self):
+        """ State of the buttons and of the mouse """
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self.widget.CTSelector.setCurrentNode(self.createCT("ct"))
+        self.widget.AddLeftListButton.click()
+        self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+        self.assertEqual([b.checked for b in self.widget.fissureButtons.values()], [True, False, False])
+        self.widget.AddRight1ListButton.click()
+        self.assertEqual([b.checked for b in self.widget.fissureButtons.values()], [False, True, False])
+        # The user stops with the mouse
+        interactionNode.SwitchToViewTransformMode()
+        self.assertEqual([b.checked for b in self.widget.fissureButtons.values()], [False, False, False])
+        self.widget.AddRight2ListButton.click()
+        self.widget.exit()
+        self.assertNotEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+        # The empty lists are removed
+        self.assertEqual(self.widget.logic.getPointLists(), [])
+
+    def test_createLungLabelmap(self):
+        """ The lung labelmap is created from the CT, or from the filtered CT if the user asks for it """
+        ct = self.createCT("case1")
+        voxels = slicer.util.arrayFromVolume(ct).copy()
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.placePoints("LO", self.LEFT)
+        self.answer = False
+        self.apply()
+        self.assertEqual((self.calls, len(self.questions)), ([], 1))
+        self.assertIsNone(self.widget.labelSelector.currentNode())
+        self.answer = True
+        self.apply()
+        labelmap = self.widget.labelSelector.currentNode()
+        self.assertEqual(labelmap.GetName(), "case1_partialLungLabelMap")
+        # 10x10x10 without the vessel
+        self.assertEqual(slicer.util.arrayFromVolume(labelmap).sum(), 999)
+        self.assertIs(self.calls[-1][0], labelmap)
+
+        self.widget.labelSelector.setCurrentNode(None)
+        self.widget.preProcessingWidget.filterOnRadioButton.setChecked(True)
+        self.widget.preProcessingWidget.MedianFilterRadioButton.setChecked(True)
+        self.apply()
+        array = slicer.util.arrayFromVolume(self.widget.labelSelector.currentNode())
+        # The vessel was removed by the filter
+        self.assertEqual(array[10, 15, 15], 1)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(ct), voxels)
+        self.assertEqual([n.GetName() for n in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode") if "Cloned" in n.GetName()], [])
+
+    def test_transform(self):
+        """ The points are sent in the coordinate system of the labelmap, and the result is over the CT """
+        ct = self.createCT("moved")
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        matrix = vtk.vtkMatrix4x4()
+        matrix.SetElement(0, 3, 50)
+        transform.SetMatrixTransformToParent(matrix)
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.placePoints("LO", [(x + 50, y, z) for x, y, z in self.LEFT])
+        self.apply()
+        self.assertEqual(self.calls[-1][1], {"leftObliqueFiducials": list(self.LEFT)})
+        for node in (self.widget.labelSelector.currentNode(), self.widget.outputSelector.currentNode()):
+            self.assertEqual(node.GetTransformNodeID(), transform.GetID())
+
+    def test_missingOrFailingPrograms(self):
+        """ The user knows why the lobes cannot be segmented, and there are not empty results """
+        ct = self.createCT("ct")
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.placePoints("LO", self.LEFT)
+        for name in ("SegmentLungLobes", "GeneratePartialLungLabelMap"):
+            self.missingCLIs = [name]
+            self.widget.updateApplyButton()
+            self.assertFalse(self.widget.applyButton.enabled)
+            self.assertIn(name, self.widget.problemLabel.text)
+            self.assertIn(name, self.widget.applyButton.toolTip)
+        self.missingCLIs = []
+        self.widget.updateApplyButton()
+        for name, numberOfLabelmaps in (("GeneratePartialLungLabelMap", 0), ("SegmentLungLobes", 1)):
+            self.failingCLIs = [name]
+            self.apply()
+            self.assertEqual(len(slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode")), numberOfLabelmaps)
+            self.assertIsNone(self.widget.outputSelector.currentNode())
+        self.assertEqual(self.calls, [])
+
+    def test_scene(self):
+        """ Save, close and load the scene, and reload the module """
+        ct = self.createCT("saved")
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.widget.labelSelector.setCurrentNode(self.createLabelmap(ct, "lungs"))
+        node = self.placePoints("LO", self.LEFT)
+        # The new panel, like after reloading the module, displays the same points
+        self.widget.cleanup()
+        self.assertEqual(self.widget.Observations, [])
+        self.widget = self.createWidget()
+        self.widget.CTSelector.setCurrentNode(ct)
+        self.assertEqual(len(self.getTable()), 3)
+        self.assertEqual(self.widget.labelSelector.currentNode().GetName(), "lungs")
+
+        reference = (node.GetAttribute(self.widget.logic.FISSURE_ATTRIBUTE), node.GetNodeReferenceID(self.widget.logic.CT_REFERENCE_ROLE))
+        self.assertEqual(reference, ("LO", ct.GetID()))
+        self.widget.AddLeftListButton.click()
+        slicer.mrmlScene.Clear(0)
+        slicer.app.processEvents()
+        self.assertEqual(self.getTable(), [])
+        self.assertFalse(self.widget.AddLeftListButton.enabled)
+
+        # Lists of the previous versions, that did not have a reference to the CT
+        for name in ("LO", "MyPoints"):
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+            node.AddControlPoint(vtk.vtkVector3d(1, 2, 3))
+        self.widget.CTSelector.setCurrentNode(self.createCT("old"))
+        self.assertEqual(self.getTable(), [["LO-1", "", ""]])
