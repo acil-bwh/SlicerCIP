@@ -209,6 +209,9 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         if ctVolumeNode is None:
             raise ValueError("A CT volume is required for HU-based density.")
+        if ribSegmentationNode.GetAttribute("CIP_RibAnalysis.Role"):
+            raise ValueError(f"'{ribSegmentationNode.GetName()}' was created by this module to display the ribs. "
+                             "Select the original segmentation.")
 
         ct_array = slicer.util.arrayFromVolume(ctVolumeNode)  # (k, j, i)
         spacing = ctVolumeNode.GetSpacing()
@@ -256,7 +259,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             self.SOURCE_ATTRIBUTE, f"CT: {ctVolumeNode.GetName()}, segmentation: {ribSegmentationNode.GetName()}")
         # Do not leave the density of a previous analysis if there are no true ribs in this one
         self.setAnnotation3D("")
-        self._colorRibsByDensity3D(ribSegmentationNode, ribMetrics, ctVolumeNode.GetName())
+        self._showRibs3D(ribSegmentationNode, ribMetrics, ctVolumeNode.GetName())
         self._showRegionDensityChart(ribMetrics, ctVolumeNode.GetName())
         logging.info("Rib analysis complete")
         return ribMetrics
@@ -351,10 +354,13 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         return pheno_val
 
-    def _colorRibsByDensity3D(self, ribSegmentationNode, ribMetrics, caseName):
-        """Show all rib segments in the 3D view. Highlight the ribs used for the main metrics.
-        True Rib levels (2-7) are colored a single flat blue color; all other rib levels (1, and 8-12) 
+    def _showRibs3D(self, ribSegmentationNode, ribMetrics, caseName):
+        """Show all the measured ribs in the 3D view. Highlight the ribs used for the main metrics.
+        True Rib levels (2-7) are colored a single flat blue color; all other rib levels (1, and 8-12)
         are colored a flat neutral gray. Both groups are visible together.
+
+        The ribs are displayed with a segmentation node of this module, which has only their surfaces. The
+        segmentation of the user (colors, visibility and representations) is not modified.
 
         Also shows a 3D corner annotation with the True Rib Region average density,
         which is the main metric used in the paper.
@@ -363,64 +369,34 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         GRAY = (0.7, 0.7, 0.7)              # flat gray for every other rib level
 
         trueLevels = set(range(2, 8))
-        otherLevels = {1} | set(range(8, 13))  # level 1 (excluded), plus False (8-10) and Floating (11-12)
-
         trueRibs = {key: m for key, m in ribMetrics.items() if key[1] in trueLevels}
-        otherRibs = {key: m for key, m in ribMetrics.items() if key[1] in otherLevels}
+
+        ribsNode = self._getOwnNode("vtkMRMLSegmentationNode", "ribs3D")
+        ribsNode.SetName(f"{ribSegmentationNode.GetName()} - Rib regions")
+        ribsNode.GetSegmentation().RemoveAllSegments()
+        ribsNode.SetSourceRepresentationToClosedSurface()
+        ribsNode.CreateDefaultDisplayNodes()
+        # Same position as the original, also if its transform is modified later
+        ribsNode.SetAndObserveTransformNodeID(ribSegmentationNode.GetTransformNodeID())
+
+        segmentIds = self._getRibSegmentIds(ribSegmentationNode.GetSegmentation())
+        logic = slicer.modules.segmentations.logic()
+        for key in sorted(ribMetrics):
+            surface = vtk.vtkPolyData()
+            if not logic.GetSegmentClosedSurfaceRepresentation(ribSegmentationNode, segmentIds[key], surface, False):
+                raise RuntimeError(f"The surface of the segment {segmentIds[key]} could not be created")
+            name = ribSegmentationNode.GetSegmentation().GetSegment(segmentIds[key]).GetName()
+            color = TRUE_RIB_COLOR if key in trueRibs else GRAY
+            ribsNode.AddSegmentFromClosedSurfaceRepresentation(surface, name, color, segmentIds[key])
+
+        # The slice views already have the segmentation of the user
+        ribsNode.GetDisplayNode().SetVisibility2D(False)
+        ribsNode.GetDisplayNode().SetVisibility3D(True)
+        slicer.util.resetThreeDViews()
 
         if not trueRibs:
-            logging.warning("No True Rib segments (levels 2-7) found; skipping 3D display.")
+            logging.warning("No True Rib segments (levels 2-7) found; their density is not displayed.")
             return
-
-        segmentation = ribSegmentationNode.GetSegmentation()
-        displayNode = ribSegmentationNode.GetDisplayNode()
-        if displayNode is None:
-            ribSegmentationNode.CreateDefaultDisplayNodes()
-            displayNode = ribSegmentationNode.GetDisplayNode()
-
-        # Build a lookup from (level) back to the actual segment ID, since
-        # ribMetrics is keyed by (level) but display colors are set per segment ID.
-        keyToSegmentId = self._getRibSegmentIds(segmentation)
-        allSegmentIds = segmentation.GetSegmentIDs()
-
-        ribSegmentIds = set(keyToSegmentId.values())
-
-        # This segmentation may contain non-rib structures (e.g. lungs, vertebrae,
-        # sternum) if it came from a broader TotalSegmentator run. Hide everything
-        # that isn't one of the 24 rib segments so only ribs appear in the 3D view.
-        for segId in allSegmentIds:
-            if segId not in ribSegmentIds:
-                displayNode.SetSegmentVisibility3D(segId, False)
-
-        # True ribs (2-7): flat color, shown in 3D.
-        for key in trueRibs:
-            segId = keyToSegmentId.get(key)
-            if segId is None:
-                continue
-            displayNode.SetSegmentOverrideColor(segId, *TRUE_RIB_COLOR)
-            displayNode.SetSegmentVisibility3D(segId, True)
-
-        # All other ribs (1, 8-12): flat gray, also shown in 3D.
-        for key in otherRibs:
-            segId = keyToSegmentId.get(key)
-            if segId is None:
-                continue
-            displayNode.SetSegmentOverrideColor(segId, *GRAY)
-            displayNode.SetSegmentVisibility3D(segId, True)
-
-        # The segmentation only has 3D geometry once a "Closed surface" representation
-        # has been generated -- SetVisibility3D alone does nothing if this doesn't
-        # exist yet (e.g. fresh TotalSegmentator output, which is binary-labelmap-only).
-        if not segmentation.ContainsRepresentation("Closed surface"):
-            logging.info("Generating closed surface representation for 3D display...")
-            segmentation.CreateRepresentation("Closed surface")
-
-        # Make sure the segmentation is actually shown in 3D and a 3D view is visible.
-        displayNode.SetVisibility3D(True)
-        slicer.util.resetThreeDViews()
-        layoutManager = slicer.app.layoutManager()
-        if layoutManager is not None:
-            layoutManager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
 
         # Show the True Rib Region average density as a 3D corner annotation.
         trueDensities = [m['density'] for m in trueRibs.values()]
