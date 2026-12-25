@@ -447,7 +447,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             return None
         name = volumeNode.GetName() + self.labelmapNodeNameExtension
         nodes = [node for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode") if node.GetName() == name]
-        if len(nodes) != 1 or LabelmapSegmentEditor.checkLabelmapGeometry(volumeNode, nodes[0]):
+        if len(nodes) != 1 or LabelmapSegmentEditor.checkLabelmapGeometry(volumeNode, nodes[0]) \
+                or self.logic.checkLabelmapValues(nodes[0]):
             return None
         return nodes[0]
 
@@ -480,9 +481,13 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
     def setCurrentLabelMapNode(self, node):
         """Edit the structures of a labelmap in the current volume. The current labelmap is updated before.
         :param node: vtkMRMLLabelMapVolumeNode, or None to start a new one
-        :return: False if the labelmap does not have the same geometry as the volume"""
+        :return: False if the labelmap is not valid or does not have the same geometry as the volume. Then nothing is modified"""
         self.updateLabelmap()
         try:
+            # Check it before the editor removes the current structures
+            message = self.logic.checkLabelmapValues(node) if node is not None else ""
+            if message:
+                raise ValueError(message)
             self.editor.loadLabelmap(node, self.getCurrentSegmentationNode())
         except ValueError as ex:
             slicer.util.errorDisplay(str(ex), windowTitle="Labelmap not valid")
@@ -1101,6 +1106,16 @@ class CIP_BodyCompositionLogic(ScriptedLoadableModuleLogic):
 
         slicer.app.settings().setValue(settingName, settingDefaultValue)
         return settingDefaultValue
+
+    def checkLabelmapValues(self, labelmapNode):
+        """Check if a labelmap contains labels (ex: it is not a CT that was loaded as a labelmap)
+        :return: text with the error (empty if the labelmap is valid)"""
+        if labelmapNode.GetImageData() is None:
+            return ""
+        array = slicer.util.arrayFromVolume(labelmapNode)
+        if array.min() < 0 or (np.issubdtype(array.dtype, np.floating) and np.any(array != np.floor(array))):
+            return "The volume {} is not a labelmap, because it has values that are negative or not integer".format(labelmapNode.GetName())
+        return ""
 
     def getLabelmapSlices(self, labelmapNode):
         """For each label map, get the slices where it appears. Store the result in labelmapSlices object
@@ -1864,6 +1879,41 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         self.widget.labelmapSelector.setCurrentNode(None)
         self.assertIsNone(self.widget.getCurrentLabelMapNode())
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), labels)
+
+    def test_labelmapNotValid(self):
+        """ The structures are kept when the user selects a volume that is not a labelmap (ex: a CT loaded as a labelmap) """
+        if not self._openModule():
+            return
+        ct = self._createCT()
+        self._showVolume(ct)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1:3, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        labelmap = self.widget.updateLabelmap()
+        self.widget.analysisButton.click()
+        hu = slicer.util.arrayFromVolume(ct)
+        for i, array in enumerate((hu, np.where(mask, 0.5, 0).astype(np.float32))):
+            other = self._createVolume(array, "other{}".format(i), "vtkMRMLLabelMapVolumeNode")
+            with unittest.mock.patch("slicer.util.errorDisplay") as errorDisplay:
+                self.widget.labelmapSelector.setCurrentNode(other)
+                self.assertEqual(errorDisplay.call_count, 1)
+            self.assertEqual(self.widget.labelmapSelector.currentNode(), labelmap)
+            self.assertIn(self.LEFT_PECTORALIS_MAJOR, self.widget.editor.getLabels())
+            self.assertIsNotNone(self.widget.lastAnalysisResults)
+            self.assertFalse(self.widget.labelmapTimer.isActive())
+            self.widget.isLabelmapOutdated = True
+            self.assertEqual(self.widget.updateLabelmap(), labelmap)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LEFT_PECTORALIS_MAJOR)
+
+        # It is not used either because of its name
+        self._createVolume(hu, "ct2_interactiveBodyComposition", "vtkMRMLLabelMapVolumeNode")
+        ct2 = self._createCT("ct2")
+        self._showVolume(ct2)
+        self.assertEqual(self.widget.getCurrentGrayscaleNode(), ct2)
+        self.assertIsNone(self.widget.getCurrentLabelMapNode())
+        self._addToSegment(mask)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(self.widget.updateLabelmap()), mask * self.LEFT_PECTORALIS_MAJOR)
 
     def test_repeatedNames(self):
         """ The labelmap is not selected by its name if it could belong to another volume """
