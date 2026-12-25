@@ -65,9 +65,11 @@ private:
   void updateRegionAndTypeLists();
   /// Get the output that belongs to a labelmap, or NULL if there is not any
   vtkMRMLRegionTypeNode* findRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
-  /// Copy the image and the geometry of the labelmap to the output, and link them
+  /// Link the labelmap to the output, and copy to it the image, the geometry and the transform of the labelmap.
+  /// If the output has an image, only what has changed in the labelmap since the last copy is copied,
+  /// to keep the changes that were made in the output.
   void copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
-  /// Set the output, show it in the widgets and make it the active labelmap
+  /// Set the output, show it in the widgets and make it the active labelmap.
   void setRegionTypeNode(vtkMRMLRegionTypeNode* node);
 
   vtkWeakPointer<vtkMRMLRegionTypeNode> regionTypeNode;

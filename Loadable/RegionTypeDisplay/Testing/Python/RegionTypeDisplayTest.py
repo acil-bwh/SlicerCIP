@@ -15,12 +15,8 @@ class RegionTypeDisplayTest(unittest.TestCase):
     def setUp(self):
         slicer.mrmlScene.Clear(0)
         self.folder = tempfile.mkdtemp()
-        self.widget = slicer.modules.regiontype.createNewWidgetRepresentation()
-        self.widget.setMRMLScene(slicer.mrmlScene)
-        self.inputSelector = slicer.util.findChild(self.widget, "InputVolumeComboBox")
-        self.outputSelector = slicer.util.findChild(self.widget, "OutputVolumeComboBox")
-        self.regions = slicer.util.findChild(self.widget, "RegionLabelsComboBox")
-        self.types = slicer.util.findChild(self.widget, "TypeLabelsComboBox")
+        self.widget = None
+        self.createWidget()
 
     def tearDown(self):
         self.widget.delete()
@@ -29,6 +25,19 @@ class RegionTypeDisplayTest(unittest.TestCase):
         shutil.rmtree(self.folder, ignore_errors=True)
 
     # ------------------------------------------------------------------ Helpers
+    def createWidget(self):
+        """ Create the panel of the module, instead of the current one """
+        if self.widget is not None:
+            self.widget.setMRMLScene(None)
+            self.widget.delete()
+        self.widget = slicer.modules.regiontype.createNewWidgetRepresentation()
+        self.widget.setMRMLScene(slicer.mrmlScene)
+        self.inputSelector = slicer.util.findChild(self.widget, "InputVolumeComboBox")
+        self.outputSelector = slicer.util.findChild(self.widget, "OutputVolumeComboBox")
+        self.regions = slicer.util.findChild(self.widget, "RegionLabelsComboBox")
+        self.types = slicer.util.findChild(self.widget, "TypeLabelsComboBox")
+        slicer.app.processEvents()
+
     def createLabelMap(self, values, name="labelmap", spacing=(1., 1., 1.), origin=(0., 0., 0.), dtype=np.uint16):
         array = np.zeros((4, 5, 6), dtype)
         array.flat[:len(values)] = values
@@ -163,6 +172,45 @@ class RegionTypeDisplayTest(unittest.TestCase):
         nodes[0].GetDisplayNode().Modified()
         self.assertEqual(self.displayedColor(nodes[0], 515), color)
         self.assertEqual(self.displayedColor(nodes[0], 2)[3], 0)
+
+    def test_changesOfOutputAreKept(self):
+        """ Showing an output again does not replace the changes that were made in it """
+        labelMap = self.createLabelMap([2, 515], "A", (0.703125, 0.703125, 1.2345678), (-123.456789, 98.7654321, 3.3))
+        output = self.selectInput(labelMap)
+        path = os.path.join(self.folder, "scene.mrb")
+        vtk_to_numpy(output.GetImageData().GetPointData().GetScalars())[:] = 3
+        output.GetImageData().Modified()
+        self.assertEqual(self.selectInput(labelMap).GetID(), output.GetID())
+        self.assertEqual(self.values(output), [3])
+
+        # The scene is loaded while the panel is open, and the panel is opened after it is loaded
+        self.assertTrue(slicer.util.saveScene(path))
+        slicer.mrmlScene.Clear(0)
+        slicer.util.loadScene(path)
+        slicer.app.processEvents()
+        for _ in range(2):
+            self.assertEqual([self.values(node) for node in slicer.util.getNodesByClass("vtkMRMLRegionTypeNode")], [[3]])
+            self.createWidget()
+            self.assertIsNotNone(self.inputSelector.currentNode())
+        output = slicer.util.getNode("A_RegionType")
+        labelMap = slicer.util.getNode("A")
+
+        # The geometry and the transform of the labelmap are followed
+        labelMap.SetOrigin(10., 20., 30.)
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        labelMap.SetAndObserveTransformNodeID(transform.GetID())
+        self.selectInput(labelMap)
+        self.assertEqual(output.GetOrigin(), (10., 20., 30.))
+        self.assertEqual(output.GetTransformNodeID(), transform.GetID())
+        self.assertEqual(self.values(output), [3])
+        # The labels are copied again if those of the labelmap have changed, also when the panel was not open
+        self.widget.setMRMLScene(None)
+        slicer.util.arrayFromVolume(labelMap)[0, 0, 0] = 1
+        slicer.util.arrayFromVolumeModified(labelMap)
+        self.createWidget()
+        self.selectInput(labelMap)
+        self.assertEqual(self.values(output), [0, 1, 515])
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLRegionTypeNode"), 1)
 
     def test_logic(self):
         logic = slicer.modules.regiontype.logic()

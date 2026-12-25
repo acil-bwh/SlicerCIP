@@ -31,15 +31,91 @@
 #include <vtkMRMLLabelMapVolumeNode.h>
 #include <vtkMRMLScene.h>
 #include <vtkMRMLSelectionNode.h>
+#include <vtkMRMLTransformNode.h>
 
 // VTK includes
+#include <vtkDataArray.h>
 #include <vtkImageData.h>
+#include <vtkMatrix4x4.h>
 #include <vtkNew.h>
+#include <vtkPointData.h>
+#include <vtkType.h>
+
+// STD includes
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <string>
 
 namespace
 {
 /// Role of the reference from the output to the labelmap that it comes from
 const char* const InputReferenceRole = "inputLabelMap";
+/// Transform, image and geometry of the labelmap when it was copied to the output. They are saved in the scene.
+const char* const InputTransformReferenceRole = "inputLabelMapTransform";
+const char* const InputImageAttribute = "RegionType.InputImage";
+const char* const InputGeometryAttribute = "RegionType.InputGeometry";
+
+//-----------------------------------------------------------------------------
+/// FNV-1a hash of the values. It does not depend on the type of the voxels, which may change in a file.
+template <class T>
+vtkTypeUInt64 HashValues(const T* values, vtkIdType numberOfValues)
+{
+  vtkTypeUInt64 hash = 14695981039346656037ULL;
+  for (vtkIdType i = 0; i < numberOfValues; i++)
+    {
+    hash = (hash ^ static_cast<vtkTypeUInt64>(static_cast<vtkTypeInt64>(values[i]))) * 1099511628211ULL;
+    }
+  return hash;
+}
+
+//-----------------------------------------------------------------------------
+/// Text that identifies the dimensions and the voxels of an image
+std::string GetImageText(vtkImageData* image)
+{
+  int dimensions[3];
+  image->GetDimensions(dimensions);
+  vtkTypeUInt64 hash = 0;
+  vtkDataArray* scalars = image->GetPointData()->GetScalars();
+  if (scalars)
+    {
+    switch (scalars->GetDataType())
+      {
+      vtkTemplateMacro(hash = HashValues(static_cast<const VTK_TT*>(scalars->GetVoidPointer(0)), scalars->GetNumberOfValues()));
+      }
+    }
+  std::ostringstream text;
+  text << dimensions[0] << " " << dimensions[1] << " " << dimensions[2] << " " << std::hex << hash;
+  return text.str();
+}
+
+//-----------------------------------------------------------------------------
+std::string GetGeometryText(vtkMatrix4x4* matrix)
+{
+  std::ostringstream text;
+  text << std::setprecision(17);
+  for (int i = 0; i < 16; i++)
+    {
+    text << (i > 0 ? " " : "") << matrix->GetElement(i / 4, i % 4);
+    }
+  return text.str();
+}
+
+//-----------------------------------------------------------------------------
+/// The tolerance is for the rounding of the files
+bool IsSameGeometry(const char* text, vtkMatrix4x4* matrix)
+{
+  std::istringstream values(text);
+  for (int i = 0; i < 16; i++)
+    {
+    double value = 0;
+    if (!(values >> value) || std::fabs(value - matrix->GetElement(i / 4, i % 4)) > 1e-4)
+      {
+      return false;
+      }
+    }
+  return true;
+}
 }
 
 //-----------------------------------------------------------------------------
@@ -253,12 +329,35 @@ void qSlicerRegionTypeModuleWidget::copyInputToRegionTypeNode(vtkMRMLLabelMapVol
     {
     return;
     }
-  vtkNew<vtkImageData> imageData;
-  imageData->DeepCopy( labelMap->GetImageData() );
+  const std::string imageText = GetImageText(labelMap->GetImageData());
+  vtkNew<vtkMatrix4x4> ijkToRAS;
+  labelMap->GetIJKToRASMatrix(ijkToRAS);
+  const char* copiedImage = this->regionTypeNode->GetAttribute(InputImageAttribute);
+  const char* copiedGeometry = this->regionTypeNode->GetAttribute(InputGeometryAttribute);
+
+  const bool copyImage = !this->regionTypeNode->GetImageData() || (copiedImage && imageText != copiedImage);
+  const bool copyGeometry = copyImage || (copiedGeometry && !IsSameGeometry(copiedGeometry, ijkToRAS));
+  const bool copyTransform = copyImage || (copiedImage &&
+    this->regionTypeNode->GetNodeReference(InputTransformReferenceRole) != labelMap->GetParentTransformNode());
+
   this->regionTypeNode->SetNodeReferenceID(InputReferenceRole, labelMap->GetID());
-  this->regionTypeNode->CopyOrientation(labelMap);
-  this->regionTypeNode->SetAndObserveTransformNodeID(labelMap->GetTransformNodeID());
-  this->regionTypeNode->SetAndObserveImageData( imageData.GetPointer() );
+  this->regionTypeNode->SetNodeReferenceID(InputTransformReferenceRole, labelMap->GetTransformNodeID());
+  this->regionTypeNode->SetAttribute(InputImageAttribute, imageText.c_str());
+  this->regionTypeNode->SetAttribute(InputGeometryAttribute, GetGeometryText(ijkToRAS).c_str());
+  if (copyGeometry)
+    {
+    this->regionTypeNode->CopyOrientation(labelMap);
+    }
+  if (copyTransform)
+    {
+    this->regionTypeNode->SetAndObserveTransformNodeID(labelMap->GetTransformNodeID());
+    }
+  if (copyImage)
+    {
+    vtkNew<vtkImageData> imageData;
+    imageData->DeepCopy( labelMap->GetImageData() );
+    this->regionTypeNode->SetAndObserveImageData( imageData.GetPointer() );
+    }
   // It must not have the display and storage nodes of the input: saving it would replace the file of the input
   this->regionTypeNode->CreateDefaultDisplayNodes();
 }
