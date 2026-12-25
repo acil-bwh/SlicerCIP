@@ -23,7 +23,7 @@ class RegionTypeDisplayTest(unittest.TestCase):
         self.types = slicer.util.findChild(self.widget, "TypeLabelsComboBox")
 
     def tearDown(self):
-        self.widget.deleteLater()
+        self.widget.delete()
         slicer.mrmlScene.Clear(0)
         slicer.app.processEvents()
         shutil.rmtree(self.folder, ignore_errors=True)

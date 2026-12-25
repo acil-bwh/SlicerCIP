@@ -28,7 +28,7 @@ class AirwayInspectorTest(unittest.TestCase):
     def tearDown(self):
         if self.widget is not None:
             self.widget.setMRMLScene(None)
-            self.widget.deleteLater()
+            self.widget.delete()
         slicer.mrmlScene.Clear(0)
         slicer.app.processEvents()
         shutil.rmtree(self.folder, ignore_errors=True)

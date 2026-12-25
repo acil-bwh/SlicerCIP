@@ -195,7 +195,7 @@ class ParticlesDisplayTest(unittest.TestCase):
         self.assertEqual(displayNode.GetScaleFactor(), 2.)
         slicer.mrmlScene.Clear(0)
         self.assertFalse(color.enabled)
-        widget.deleteLater()
+        widget.delete()
 
 
 if __name__ == "__main__":
