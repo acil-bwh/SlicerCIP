@@ -1,4 +1,4 @@
-import logging, os
+import html, logging, os, tempfile
 from collections import OrderedDict
 
 import numpy as np
@@ -89,8 +89,6 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationM
         self.lungMaskNode = None  # segmentation node or labelmap volume node of the lung
         self.createdLungMaskID = None   # last labelmap that was created by the module
         self.isRunning = False
-        self.fileName = None
-        self.fileDialog = None
 
         if not parent:
             self.setup()
@@ -550,14 +548,21 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationM
         if self.logic is None:
             slicer.util.warningDisplay("There are no results. Please click Apply first", windowTitle="Data not existing")
             return
-        emphysema_image_path, ct_slice_path = self.logic.writeEmphysemaOnSliceToFiles(op=0.5)
+        with tempfile.TemporaryDirectory() as imagesFolder:
+            self.printReport(imagesFolder)
+
+    def printReport(self, imagesFolder):
+        """ Create the pdf
+        :param imagesFolder: folder for the images. They are not needed when the pdf has been created
+        """
+        emphysema_image_path, ct_slice_path = self.logic.writeEmphysemaOnSliceToFiles(imagesFolder, op=0.5)
         pdfReporter = PdfReporter()
         # Get the values that are going to be inserted in the html template
         caseName = self.logic.caseName
 
         values = dict()
         values["@@PATH_TO_STATIC@@"] = os.path.join(os.path.dirname(os.path.realpath(__file__)), "Resources/")
-        values["@@SUBJECT@@"] = "Subject: " + str(caseName)
+        values["@@SUBJECT@@"] = "Subject: " + html.escape(caseName)
         values["@@GLOBAL_LEVEL@@"] = "{:.2f}%".format(self.logic.labelStats['LAA%-950','WholeLung'])
         values["@@SUMMARY@@"] = "Emphysema per region: "
 
@@ -586,9 +591,6 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationM
     def reportPrinted(self, reportPath):
         logging.info(f"PDF report generated: {reportPath}")
         Util.openFile(reportPath)
-
-    def onFileSelected(self, fileName):
-        self.logic.saveStats(fileName)
 
     def populateStats(self):
         if not self.logic:
@@ -730,22 +732,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         # TODO: progress and status updates
         # this->InvokeEvent(vtkParenchymaAnalysisLogic::StartLabelStats, (void*)"start label stats")
 
-        ## Call CLI to compute parenchyma phenotypes
-        ## CT scan
-        # GenerateRegionHistogramsAndParenchymaPhenotypes --max 0 --min -1200 --op CTpheno.csv --oh CThisto.csv -l labelNode -c CTNode
-        CTPhenoFile = '/var/tmp/CTpheno.csv'
-        CTHistoFile = '/var/tmp/CThisto.csv'
-
-        parameters = dict()
-        parameters['max'] = 0
-        parameters['min'] = -1200
-        parameters['ipl'] = self.labelNode.GetID()
-        parameters['ic'] = CTNode.GetID()
-        parameters['op'] = CTPhenoFile
-        parameters['oh'] = CTHistoFile
-
-        # cliNode = slicer.cli.run(slicer.modules.generateregionhistogramsandparenchymaphenotypes,None,parameters,wait_for_completion=True)
-
         ## Get data from numpy
         import vtk.util.numpy_support, numpy
 
@@ -760,6 +746,8 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         datalabel_arr = vtk.util.numpy_support.vtk_to_numpy(self.labelNode.GetImageData().GetPointData().GetScalars())
         data_arr = vtk.util.numpy_support.vtk_to_numpy(CTNode.GetImageData().GetPointData().GetScalars())
 
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the voxels whose label has also a type (region + 256 * type) are not in any region.
+        # When a labelmap has the right lung in several ways (label 2, lobes, thirds), only the last one is used for "RightLung"
         for value, regionTag in zip(CIP_ParenchymaAnalysisLogic.allRegionValues, CIP_ParenchymaAnalysisLogic.allRegionTags):
             data = data_arr[(datalabel_arr >= value[0]) & (datalabel_arr <= value[1])]
 
@@ -776,12 +764,11 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
                 self.labelStats['HAA%-250', regionTag] = 100.0 * (data > -250).sum() / float(data.size)
                 self.labelStats['HAA%-600-250', regionTag] = 100.0 * (numpy.logical_and(data > -600,
                                                                                   data < -250)).sum() / float(data.size)
-                # self.labelStats[cycle,'Perc10',regionTag]=self.percentile(data,.1)
-                # self.labelStats[cycle,'Perc15',regionTag]=self.percentile(data,.15)
                 self.labelStats['Perc10',regionTag]=numpy.percentile(data,10)
                 self.labelStats['Perc15',regionTag]=numpy.percentile(data,15)
                 self.labelStats['Mean', regionTag] = mean_data
                 self.labelStats['Std', regionTag] = std_data
+                # KNOWN ISSUE (see Docs/KnownIssues.md): the estimators of the kurtosis and the skewness are not the ones of CIP
                 self.labelStats['Kurtosis', regionTag] = self.kurt(data, mean_data, std_data)
                 self.labelStats['Skewness', regionTag] = self.skew(data, mean_data, std_data)
                 self.labelStats['Ventilation Heterogeneity', regionTag] =  self.vh(data)
@@ -805,47 +792,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
                 self.regionColors[regionTag] = [rgb[0], rgb[1], rgb[2]]
 
                 self.regionValues[regionTag] = value
-
-                ## Read files and populate array
-
-                # add an entry to the LabelStats list
-                # self.labelStats["Labels"].append(i)
-                # self.labelStats[i,"Index"] = i
-                # self.labelStats[i,"Count"] = stat1.GetVoxelCount()
-                # self.labelStats[i,"Volume mm^3"] = self.labelStats[i,"Count"] * cubicMMPerVoxel
-                # self.labelStats[i,"Volume cc"] = self.labelStats[i,"Volume mm^3"] * ccPerCubicMM
-                # self.labelStats[i,"Min"] = stat1.GetMin()[0]
-                # self.labelStats[i,"Max"] = stat1.GetMax()[0]
-                # self.labelStats[i,"Mean"] = stat1.GetMean()[0]
-                # self.labelStats[i,"StdDev"] = stat1.GetStandardDeviation()[0]
-
-                # this.InvokeEvent(vtkParenchymaAnalysisLogic::LabelStatsInnerLoop, (void*)"1")
-
-                # this.InvokeEvent(vtkParenchymaAnalysisLogic::EndLabelStats, (void*)"end label stats")
-
-    @staticmethod
-    def percentile(N, percent, key=lambda x: x):
-        """
-          Find the percentile of a list of values.
-
-          @parameter N - is a list of values. Note N MUST BE already sorted.
-          @parameter percent - a float value from 0.0 to 1.0.
-          @parameter key - optional key function to compute value from each element of N.
-
-          @return - the percentile of the values
-          """
-        import math
-        N.sort()
-        if not N:
-            return None
-        k = (len(N) - 1) * percent
-        f = math.floor(k)
-        c = math.ceil(k)
-        if f == c:
-            return key(N[int(k)])
-        d0 = key(N[int(f)]) * (c - k)
-        d1 = key(N[int(c)]) * (k - f)
-        return d0 + d1
 
     def vh(self, data):
         import numpy
@@ -943,9 +889,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
     def createStatsChart(self, valueToPlot):
         """Make a MRML chart of the current stats
         """
-        # self.setChartLayout()
-        #chartViewNode = SlicerUtil.getNode('ChartView')
-
         tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", valueToPlot +" data")
         col1=tableNode.AddColumn()
         col1.SetName("Label")
@@ -1176,59 +1119,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         layoutManager.layoutLogic().GetLayoutNode().AddLayoutDescription(customLayoutId, customLayout)
         layoutManager.setLayout(customLayoutId)
 
-    def setChartLayout(self):
-        customLayout = ("<layout type=\"vertical\" split=\"false\" >"
-                        " <item>"
-                        "  <layout type=\"horizontal\">"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLViewNode\" singletontag=\"1\">"
-                        "     <property name=\"viewlabel\" action=\"default\">1</property>"
-                        "    </view>"
-                        "   </item>"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLPlotViewNode\" singletontag=\"HistogramView\">"
-                        "     <property name=\"viewlabel\" action=\"default\">HV</property>"
-                        "    </view>"
-                        "   </item>"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLChartViewNode\" singletontag=\"ChartView\">"
-                        "     <property name=\"viewlabel\" action=\"default\">CV</property>"
-                        "    </view>"
-                        "   </item>"
-                        "  </layout>"
-                        " </item>"
-                        " <item>"
-                        "  <layout type=\"horizontal\">"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLSliceNode\" singletontag=\"Red\">"
-                        "     <property name=\"orientation\" action=\"default\">Axial</property>"
-                        "     <property name=\"viewlabel\" action=\"default\">R</property>"
-                        "     <property name=\"viewcolor\" action=\"default\">#F34A33</property>"
-                        "    </view>"
-                        "   </item>"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLSliceNode\" singletontag=\"Yellow\">"
-                        "     <property name=\"orientation\" action=\"default\">Sagittal</property>"
-                        "     <property name=\"viewlabel\" action=\"default\">Y</property>"
-                        "     <property name=\"viewcolor\" action=\"default\">#EDD54C</property>"
-                        "    </view>"
-                        "   </item>"
-                        "   <item>"
-                        "    <view class=\"vtkMRMLSliceNode\" singletontag=\"Green\">"
-                        "     <property name=\"orientation\" action=\"default\">Coronal</property>"
-                        "     <property name=\"viewlabel\" action=\"default\">G</property>"
-                        "     <property name=\"viewcolor\" action=\"default\">#6EB04B</property>"
-                        "    </view>"
-                        "   </item>"
-                        "  </layout>"
-                        " </item>"
-                        "</layout>")
-
-        layoutManager = slicer.app.layoutManager()
-        customLayoutId = 502
-        layoutManager.layoutLogic().GetLayoutNode().AddLayoutDescription(customLayoutId, customLayout)
-        layoutManager.setLayout(customLayoutId)
-
     def computeEmphysemaOnSlice(self, CTNode, labelNode):
         """Get a center slice of the CT and the emphysema label and save into
         self.sitk_ct_slice and self.sitk_emph_slice.
@@ -1264,7 +1154,7 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
 
         self.sitk_emph_slice = sitk.GetImageFromArray(emph_slice.transpose())
 
-    def writeEmphysemaOnSliceToFiles(self, op=0.2):
+    def writeEmphysemaOnSliceToFiles(self, tmpFolder, op=0.2):
 
         label_overlay = sitk.LabelOverlay(self.sitk_ct_slice, self.sitk_emph_slice, opacity=op, colormap=[255, 51, 51])
         # label_overlay = sitk.LabelOverlay(sitk_ct_slice, sitk_emph_slice, opacity=op)
@@ -1272,8 +1162,6 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         label_ovelay_img = sitk.Flip(label_overlay, flipAxes=(False, True))
         ct_img = sitk.Flip(self.sitk_ct_slice, flipAxes=(False, True))
 
-        import tempfile
-        tmpFolder = tempfile.mkdtemp()
         img_path = os.path.join(tmpFolder, "tmpImg__.png")
         img_path_CT = os.path.join(tmpFolder, "tmpImgCT__.png")
 
