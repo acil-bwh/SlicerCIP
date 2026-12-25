@@ -55,7 +55,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and not slicer.mrmlScene.IsImporting():
                 self.volumeSelector.setCurrentNode(callData)
                 SlicerUtil.changeContrastWindow(350, 40)
-                self.initialFOV = self.getInitialFOV()
 
         self.__onNodeAddedObserver__ = partial(__onNodeAddedObserver__, self)
         self.__onNodeAddedObserver__.CallDataType = vtk.VTK_OBJECT
@@ -76,10 +75,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
         self.interactor = None
 
-        self.initialFOV = self.getInitialFOV()
+        self.initialFOV = None      # Field of view before the zoom
         # self.initialRAS = self.getInitialRAS()
         self.initialRAS = [0.0, 0.0, 0.0]
         self.zoomed = False
+        self.savedLayout = None
 
         self.shortcuts = []
         self.activeRuler = None
@@ -755,6 +755,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             return
         # Preferred contrast
         SlicerUtil.centerAllVolumes()
+        self.zoomed = False
         SlicerUtil.changeContrastWindow(1500, -450)
         self.updateRulers()
 
@@ -1006,6 +1007,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
     def zoomToPosition(self, observee, event):
         if event == 'LeftButtonPressEvent' and not self.zoomed:
             self.initialRAS = self.getInitialRAS()
+            self.initialFOV = self.getInitialFOV()
             sliceNode = self.getSliceNode()
 
             xy = self.interactor.GetLastEventPosition()
@@ -1064,9 +1066,19 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         """
         Zoom to the area around the clicked point
         """
-        self.zoomBack()
-        SlicerUtil.jumpToSeed(self.initialRAS)
+        self.zoomToSeedTimer.stop()
         self.removeZoomObserver()
+        if self.zoomed:
+            self.zoomBack()
+            SlicerUtil.jumpToSeed(self.initialRAS)
+        else:
+            # The field of view before the zoom is unknown. Display the current slices completely
+            layoutManager = slicer.app.layoutManager()
+            for name in layoutManager.sliceViewNames():
+                sliceLogic = layoutManager.sliceWidget(name).sliceLogic()
+                offset = sliceLogic.GetSliceOffset()
+                sliceLogic.FitSliceToAll()
+                sliceLogic.SetSliceOffset(offset)
 
     def __onSceneClosed__(self, arg1, arg2):
         """ Scene closed. Reset currently loaded volumes
