@@ -1544,6 +1544,10 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
         self.zoomToSeedTimer.stop()
         self.removeObservers()
+        for selector in (self.inputVolumeSelector, self.noduleLabelmapVolumeSelector, self.parenchymaLabelmapSelector):
+            # They would still follow the changes in the scene until they are deleted
+            selector.blockSignals(True)
+            selector.setMRMLScene(None)
         self.logic.cleanup()
         self.mipViewer.cleanup()
         self.reportsWidget.cleanup()
