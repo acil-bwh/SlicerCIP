@@ -867,6 +867,137 @@ class CIP_Test(ScriptedLoadableModuleTest):
         editor.exit()
         editor.cleanup()
 
+    def _createTransform(self, isLinear=True):
+        """ Transform that moves the volumes of the tests completely out of their original position """
+        if isLinear:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+            node.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(
+                np.array([[0, -1, 0, 500], [1, 0, 0, 20], [0, 0, 1, 7], [0, 0, 0, 1]], float)))
+            return node
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLGridTransformNode")
+        grid = vtk.vtkImageData()
+        grid.SetDimensions(2, 2, 2)
+        grid.SetOrigin(-1000, -1000, -1000)
+        grid.SetSpacing(2000, 2000, 2000)
+        grid.AllocateScalars(vtk.VTK_DOUBLE, 3)
+        for i, displacement in enumerate((60, -40, 33)):
+            grid.GetPointData().GetScalars().FillComponent(i, displacement)
+        transform = slicer.vtkOrientedGridTransform()
+        transform.SetDisplacementGridData(grid)
+        node.SetAndObserveTransformToParent(transform)
+        return node
+
+    def test_labelmapSegmentEditorTransforms(self):
+        """ The labels stay in the same voxels of the volume when its position changes, before or after the labelmap is loaded """
+        labels = np.zeros((6, 8, 10), np.int16)
+        labels[1:3, 2:4, 3:6], labels[4, 5:7, 8], labels[5, 7, 9] = 20508, 13591, 7
+        editor = LabelmapSegmentEditor(None, "CIP_Test")
+
+        def load(transform=None, labelmapTransform=None):
+            slicer.mrmlScene.Clear(0)
+            nodes = [self._createVolume(np.zeros(labels.shape), "ct", (0.5, 0.75, 2)),
+                     self._createVolume(labels, "lm", (0.5, 0.75, 2), "vtkMRMLLabelMapVolumeNode")]
+            for node in nodes:
+                node.SetOrigin(10, -20, 30)
+                node.SetIJKToRASDirections(-0.8, 0.6, 0, -0.6, -0.8, 0, 0, 0, 1)
+            transformNode = None if transform is None else self._createTransform(transform == "linear")
+            if transformNode is not None:
+                nodes[0].SetAndObserveTransformNodeID(transformNode.GetID())
+            if labelmapTransform:
+                nodes[1].SetAndObserveTransformNodeID((transformNode or self._createTransform()).GetID())
+            editor.setSourceVolume(nodes[0])
+            return nodes[0], editor.loadLabelmap(nodes[1]), transformNode
+
+        def check(ct, expected=labels):
+            exported = editor.exportLabelmap()
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(exported), expected)
+            self.assertTrue(editor.hasVolumeGeometry(exported))
+            for node in (exported, editor.segmentationNode):
+                self.assertEqual(node.GetTransformNodeID(), ct.GetTransformNodeID())
+            slicer.mrmlScene.RemoveNode(exported)
+
+        for transform in ("linear", "nonlinear"):
+            for labelmapTransform in (False, True):
+                ct, segmentationNode, transformNode = load(transform, labelmapTransform)
+                check(ct)
+            ct.SetAndObserveTransformNodeID(None)
+            check(ct)
+            # Apply the transform while the labels are being edited
+            ct.SetAndObserveTransformNodeID(transformNode.GetID())
+            self.assertEqual(segmentationNode.GetTransformNodeID(), transformNode.GetID())
+            check(ct)
+
+        # Harden the transform. The voxels of the volume are modified only if it is not linear. In this case, compare the result with
+        # the labelmap that Slicer creates
+        deformed = self._createVolume(labels, "deformed", (0.5, 0.75, 2), "vtkMRMLLabelMapVolumeNode")
+        deformed.CopyOrientation(ct)
+        deformed.SetAndObserveTransformNodeID(transformNode.GetID())
+        deformed.HardenTransform()
+        ct.HardenTransform()
+        self.assertEqual(ct.GetOrigin(), deformed.GetOrigin())
+        check(ct, slicer.util.arrayFromVolume(deformed))
+        for order in ((0, ), (1, ), (0, 1), (1, 0)):
+            nodes = load("linear")
+            for i in order:
+                nodes[i].HardenTransform()
+            check(nodes[0])
+        # The same, but the user is editing another volume
+        for order in ((0, ), (1, ), (0, 1), (1, 0)):
+            nodes = load("linear")
+            editor.setSourceVolume(self._createVolume(np.zeros((3, 3, 3)), "other"))
+            editor.loadLabelmap()
+            for i in order:
+                nodes[i].HardenTransform()
+            editor.setSourceVolume(nodes[0])
+            editor.editSegmentation(nodes[1])
+            check(nodes[0])
+
+        # Other changes in the position
+        ct, segmentationNode, _ = load()
+        segmentationNode.SetAndObserveTransformNodeID(self._createTransform().GetID())
+        slicer.app.processEvents()
+        self.assertIsNone(segmentationNode.GetTransformNodeID())
+        check(ct)
+        exported = editor.exportLabelmap()
+        ct.SetSpacing(1, 1, 3)
+        self.assertFalse(editor.hasVolumeGeometry(exported))
+        check(ct)
+        ct.SetOrigin(500, 0, 0)
+        check(ct)
+
+        # The position is saved with the scene
+        ct = load("linear")[0]
+        ct.CreateDefaultStorageNode()
+        fileName = os.path.join(self.folder, "scene.mrb")
+        self.assertTrue(slicer.util.saveScene(fileName))
+        slicer.mrmlScene.Clear(0)
+        slicer.util.loadScene(fileName)
+        ct = slicer.util.getFirstNodeByClassByName("vtkMRMLScalarVolumeNode", "ct")
+        editor.setSourceVolume(ct)
+        editor.editSegmentation(slicer.util.getNodesByClass("vtkMRMLSegmentationNode")[0])
+        check(ct)
+        ct.HardenTransform()
+        check(ct)
+
+        # The changes that cannot be followed are errors. The labels are never lost silently
+        with self.assertRaisesRegex(ValueError, "different transforms"):
+            load(None, True)
+        ct, segmentationNode, _ = load("nonlinear")
+        segmentationNode.HardenTransform()
+        with self.assertRaisesRegex(ValueError, "was hardened"):
+            editor.exportLabelmap()
+        ct = load()[0]
+        slicer.util.updateVolumeFromArray(ct, np.zeros((7, 8, 10)))
+        with self.assertRaisesRegex(ValueError, "number of voxels"):
+            editor.exportLabelmap()
+        segmentationNode = load()[1]
+        transform = vtk.vtkTransform()
+        transform.Translate(1000, 0, 0)
+        segmentationNode.GetSegmentation().ApplyLinearTransform(transform)
+        with self.assertRaisesRegex(ValueError, "is out of the volume"):
+            editor.exportLabelmap()
+        editor.cleanup()
+
     ########## Preprocessing
     def test_preProcessingFilter(self):
         """ The CT is filtered only once, only when the user asks for it, and the original volume is never modified """

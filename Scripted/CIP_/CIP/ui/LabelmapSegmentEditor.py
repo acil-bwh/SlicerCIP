@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import qt
 import slicer
@@ -22,11 +24,17 @@ class LabelmapSegmentEditor(EventsTrigger):
         ...
         self.editor.exportLabelmap(labelmapNode)
     The module has to call enter, exit and cleanup from its own methods.
+
+    The labels belong to the voxels of the source volume. If the position of the volume is modified (a transform is applied, removed or
+    hardened, or its origin, spacing or orientation change), the segmentation moves with it, so the labels stay in the same voxels.
     """
     # Events. The callback receives the label that is selected (None if there is not any)
     EVENT_LABEL_SELECTED = 1
 
     LABEL_TAG = "CIP.LabelValue"
+    # Attribute of the segmentation with the position of the volume the last time that it was checked. It is saved with the scene
+    GEOMETRY_ATTRIBUTE = "CIP.VolumeGeometry"
+    REFERENCE_GEOMETRY_PARAMETER = "Reference image geometry"
 
     def __init__(self, parentWidget, ownerName, effectNames=None):
         """
@@ -42,8 +50,11 @@ class LabelmapSegmentEditor(EventsTrigger):
         self.__sourceVolume__ = None
         self.__intensityRanges__ = {}
         self.__updating__ = False
+        self.__isFollowing__ = False    # The segmentation is being moved by this class
         self.__maskLabel__ = None       # Label whose intensity range is in the editor
         self.__nodeObserver__ = None
+        self.__geometryObservers__ = []     # List of (node, observer)
+        self.__images__ = {}                # Voxels of the volume of each segmentation (weak references). Key: id of the segmentation
 
         self.widget = slicer.qMRMLSegmentEditorWidget()
         self.widget.setMRMLScene(slicer.mrmlScene)
@@ -86,6 +97,7 @@ class LabelmapSegmentEditor(EventsTrigger):
     def cleanup(self):
         """ The module will not be used any more """
         self.exit()
+        self.__removeGeometryObservers__()
         self.segmentEditorNode.RemoveObserver(self.__nodeObserver__)
         self.widget.setMRMLSegmentEditorNode(None)
         slicer.mrmlScene.RemoveNode(self.segmentEditorNode)
@@ -112,6 +124,7 @@ class LabelmapSegmentEditor(EventsTrigger):
         if node is not None and node.GetNodeReference(node.GetReferenceImageGeometryReferenceRole()) != volumeNode:
             self.widget.setSegmentationNode(None)
         self.__sourceVolume__ = volumeNode
+        self.__addGeometryObservers__()
 
     def setColorNode(self, colorNode):
         """ Color table with the names and the colors of the labels
@@ -121,7 +134,8 @@ class LabelmapSegmentEditor(EventsTrigger):
 
     def loadLabelmap(self, labelmapNode=None, segmentationNode=None):
         """ Start editing a labelmap. The labelmap node is not modified until exportLabelmap is called
-        :param labelmapNode: labelmap with the same geometry as the source volume. If it is None, start with an empty segmentation
+        :param labelmapNode: labelmap with the same geometry as the source volume. If it is None, start with an empty segmentation.
+            Its transform must be the one of the volume. It can also have none, because the files do not contain it
         :param segmentationNode: node that will be used (its segments are removed). By default, a new one
         :return: vtkMRMLSegmentationNode
         """
@@ -129,7 +143,7 @@ class LabelmapSegmentEditor(EventsTrigger):
         if volumeNode is None:
             raise ValueError("The source volume has not been selected")
         if labelmapNode is not None:
-            message = slicer.modules.volumes.logic().CheckForLabelVolumeValidity(volumeNode, labelmapNode)
+            message = self.checkLabelmapGeometry(volumeNode, labelmapNode)
             if message:
                 raise ValueError("The labelmap {} does not match the volume {}. {}".format(
                     labelmapNode.GetName(), volumeNode.GetName(), message))
@@ -139,9 +153,11 @@ class LabelmapSegmentEditor(EventsTrigger):
             segmentationNode.SetName("{}_segmentation".format(volumeNode.GetName()))
         segmentationNode.GetSegmentation().RemoveAllSegments()
         segmentationNode.CreateDefaultDisplayNodes()
+        # Start with the current position of the volume. The transform must be set before the reference geometry, which is relative to it
+        segmentationNode.RemoveAttribute(self.GEOMETRY_ATTRIBUTE)
+        segmentationNode.SetAndObserveTransformNodeID(volumeNode.GetTransformNodeID())
         segmentationNode.SetReferenceImageGeometryParameterFromVolumeNode(volumeNode)
-        self.widget.setSegmentationNode(segmentationNode)
-        self.widget.setSourceVolumeNode(volumeNode)
+        self.editSegmentation(segmentationNode)
 
         if labelmapNode is not None and labelmapNode.GetImageData() is not None:
             array = slicer.util.arrayFromVolume(labelmapNode)
@@ -152,6 +168,15 @@ class LabelmapSegmentEditor(EventsTrigger):
                                                                      segmentID, volumeNode)
         return segmentationNode
 
+    def editSegmentation(self, segmentationNode):
+        """ Continue editing a segmentation of the source volume that was created before by loadLabelmap
+        :param segmentationNode: vtkMRMLSegmentationNode
+        """
+        self.widget.setSegmentationNode(segmentationNode)
+        self.widget.setSourceVolumeNode(self.sourceVolume)
+        self.__addGeometryObservers__()
+        self.__onGeometryModified__(None, None)
+
     def exportLabelmap(self, labelmapNode=None):
         """ Save the segmentation in a labelmap with the geometry of the source volume, using the explicit value of each label.
         :param labelmapNode: node that will be overwritten. By default, a new one
@@ -160,6 +185,7 @@ class LabelmapSegmentEditor(EventsTrigger):
         volumeNode, segmentationNode = self.sourceVolume, self.segmentationNode
         if volumeNode is None or segmentationNode is None:
             raise ValueError("There is not any segmentation to export")
+        self.__followVolume__()
         labels = self.getLabels()
         segmentation = segmentationNode.GetSegmentation()
         if len(labels) != segmentation.GetNumberOfSegments():
@@ -168,8 +194,9 @@ class LabelmapSegmentEditor(EventsTrigger):
         dataType = np.int16 if max(labels, default=0) <= np.iinfo(np.int16).max else np.int32
         array = np.zeros(slicer.util.arrayFromVolume(volumeNode).shape, dataType)
         for label in labels:
-            mask = slicer.util.arrayFromSegmentBinaryLabelmap(segmentationNode, self.getSegmentID(label), volumeNode)
-            array[mask > 0] = label
+            mask = self.__getSegmentArray__(self.getSegmentID(label), *self.__getGeometry__(volumeNode))
+            if mask is not None:
+                array[mask > 0] = label
 
         if labelmapNode is None:
             labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode",
@@ -183,6 +210,215 @@ class LabelmapSegmentEditor(EventsTrigger):
         if self.colorNode is not None and self.colorNode.GetScene() is not None:
             labelmapNode.GetDisplayNode().SetAndObserveColorNodeID(self.colorNode.GetID())
         return labelmapNode
+
+    def __getSegmentArray__(self, segmentID, dimensions, ijkToRAS):
+        """ Voxels of the source volume that belong to a segment. The transforms are not used, because the volume and the segmentation
+        have the same one
+        :param segmentID: id of the segment
+        :param dimensions: dimensions of the volume
+        :param ijkToRAS: IJK to RAS matrix of the volume
+        :return: numpy array with the shape of the volume, or None if the segment is empty
+        """
+        segmentationNode = self.segmentationNode
+        image = slicer.vtkOrientedImageData()
+        extent = [0, -1, 0, -1, 0, -1]
+        if not segmentationNode.GetBinaryLabelmapRepresentation(segmentID, image) or image.IsEmpty() \
+                or not slicer.vtkOrientedImageDataResample.CalculateEffectiveExtent(image, extent):
+            return None
+        # Check that the segment is not out of the volume. Otherwise, the labels would be lost without any error
+        segmentToWorld = vtk.vtkMatrix4x4()
+        image.GetImageToWorldMatrix(segmentToWorld)
+        corners = np.array([(i, j, k, 1) for i in (extent[0] - 0.5, extent[1] + 0.5) for j in (extent[2] - 0.5, extent[3] + 0.5)
+                            for k in (extent[4] - 0.5, extent[5] + 0.5)])
+        corners = (np.linalg.inv(ijkToRAS) @ slicer.util.arrayFromVTKMatrix(segmentToWorld) @ corners.T)[:3]
+        if np.any(corners.max(axis=1) <= -0.5) or np.any(corners.min(axis=1) >= np.array(dimensions) - 0.5):
+            raise ValueError("The segment {} is out of the volume {}".format(
+                segmentationNode.GetSegmentation().GetSegment(segmentID).GetName(), self.sourceVolume.GetName()))
+
+        reference = slicer.vtkOrientedImageData()
+        reference.SetExtent(0, dimensions[0] - 1, 0, dimensions[1] - 1, 0, dimensions[2] - 1)
+        reference.SetImageToWorldMatrix(slicer.util.vtkMatrixFromArray(ijkToRAS))
+        resampled = slicer.vtkOrientedImageData()
+        if not slicer.vtkOrientedImageDataResample.ResampleOrientedImageToReferenceOrientedImage(image, reference, resampled):
+            raise RuntimeError("The segment {} could not be exported".format(segmentID))
+        array = vtk.util.numpy_support.vtk_to_numpy(resampled.GetPointData().GetScalars())
+        return array.reshape(dimensions[::-1])
+
+    ########## Position of the volume
+    @staticmethod
+    def __getGeometry__(volumeNode):
+        """ Get a tuple with the dimensions of a volume and its IJK to RAS matrix in a numpy array (without the parent transform) """
+        ijkToRAS = vtk.vtkMatrix4x4()
+        volumeNode.GetIJKToRASMatrix(ijkToRAS)
+        return list(volumeNode.GetImageData().GetDimensions()), slicer.util.arrayFromVTKMatrix(ijkToRAS)
+
+    @staticmethod
+    def __isMoved__(matrix, newMatrix, dimensions):
+        """ True if a voxel changes its position more than a thousandth of a voxel """
+        difference = np.abs(np.linalg.inv(matrix) @ newMatrix - np.eye(4))[:3]
+        return bool(np.any(difference @ np.append(dimensions, 1) > 1e-3))
+
+    @staticmethod
+    def checkLabelmapGeometry(volumeNode, labelmapNode):
+        """ Check if a labelmap has the same voxels as a volume. CheckForLabelVolumeValidity cannot be used with the nodes, because it
+        reports a mismatch when they have a transform, also if it is the same one
+        :return: text with the differences (empty if there are not any)
+        """
+        if labelmapNode.GetTransformNodeID() and labelmapNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
+            return "They have different transforms"
+        # Compare two nodes without transform that share the voxels
+        nodes = []
+        for node in (volumeNode, labelmapNode):
+            copy = slicer.vtkMRMLLabelMapVolumeNode() if node.IsA("vtkMRMLLabelMapVolumeNode") else slicer.vtkMRMLScalarVolumeNode()
+            copy.SetAndObserveImageData(node.GetImageData())
+            ijkToRAS = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(ijkToRAS)
+            copy.SetIJKToRASMatrix(ijkToRAS)
+            nodes.append(copy)
+        return slicer.modules.volumes.logic().CheckForLabelVolumeValidity(*nodes)
+
+    def hasVolumeGeometry(self, labelmapNode):
+        """ True if a labelmap is in the current position of the source volume, with the same transform. Otherwise it has to be exported
+        again, although the segmentation has not been edited """
+        volumeNode = self.sourceVolume
+        if volumeNode.GetImageData() is None or labelmapNode.GetImageData() is None \
+                or labelmapNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
+            return False
+        (dimensions, matrix), (labelmapDimensions, labelmapMatrix) = self.__getGeometry__(volumeNode), self.__getGeometry__(labelmapNode)
+        return dimensions == labelmapDimensions and not self.__isMoved__(matrix, labelmapMatrix, dimensions)
+
+    def __addGeometryObservers__(self):
+        """ Observe the position of the current volume and its segmentation """
+        self.__removeGeometryObservers__()
+        transformModifiedEvent = slicer.vtkMRMLTransformableNode.TransformModifiedEvent
+        for node, event, callback in ((self.sourceVolume, vtk.vtkCommand.ModifiedEvent, self.__onGeometryModified__),
+                                      (self.sourceVolume, transformModifiedEvent, self.__onGeometryModified__),
+                                      (self.segmentationNode, transformModifiedEvent, self.__onSegmentationTransformModified__)):
+            if node is not None:
+                self.__geometryObservers__.append((node, node.AddObserver(event, callback)))
+
+    def __removeGeometryObservers__(self):
+        for node, observer in self.__geometryObservers__:
+            node.RemoveObserver(observer)
+        self.__geometryObservers__ = []
+
+    def __onSegmentationTransformModified__(self, caller, event):
+        """ The segmentation was moved. Slicer crashes if the transform is modified again before it finishes, so do it later """
+        if not self.__isFollowing__:
+            qt.QTimer.singleShot(0, lambda: self.__onGeometryModified__(None, None))
+
+    def __onGeometryModified__(self, caller, event):
+        """ The volume or its segmentation may have moved """
+        if self.__isFollowing__ or self.segmentEditorNode is None or slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
+            return
+        try:
+            self.__followVolume__(True)
+        except ValueError:
+            # The labels cannot follow the volume. The user will be informed when they are exported
+            pass
+
+    def __followVolume__(self, isEvent=False):
+        """ Move the segmentation to the position of its volume if this has changed, so that the labels stay in the same voxels.
+        A ValueError is raised if it is not possible
+        :param isEvent: True if the position could be changing right now (ex: the transform is being hardened)
+        """
+        volumeNode, segmentationNode = self.sourceVolume, self.segmentationNode
+        if volumeNode is None or segmentationNode is None or volumeNode.GetImageData() is None:
+            return
+        segmentation = segmentationNode.GetSegmentation()
+        dimensions, matrix = self.__getGeometry__(volumeNode)
+        # Position of the voxels of the volume in the segmentation
+        position = matrix
+        attribute = segmentationNode.GetAttribute(self.GEOMETRY_ATTRIBUTE)
+        self.__isFollowing__ = True
+        try:
+            if attribute:
+                state = json.loads(attribute)
+                if state["dimensions"] != dimensions:
+                    raise ValueError("The number of voxels of the volume {} has changed. The labels do not match the new ones".format(
+                        volumeNode.GetName()))
+                position = np.array(state["matrix"])
+                # When a transform is hardened, Slicer also moves the reference geometry of the segmentation
+                reference = segmentation.GetConversionParameter(self.REFERENCE_GEOMETRY_PARAMETER)
+                isHardened = state["transform"] is not None and segmentationNode.GetParentTransformNode() is None \
+                    and reference != state["reference"]
+                if state["transform"] == "linear":
+                    if isHardened:
+                        position = self.__getReferenceMatrix__(reference) @ np.linalg.inv(self.__getReferenceMatrix__(state["reference"])) \
+                            @ position
+                elif state["transform"] is not None:
+                    previousImage = self.__images__.get(segmentationNode.GetID())
+                    isVolumeHardened = volumeNode.GetParentTransformNode() is None and previousImage is not None \
+                        and previousImage.Get() is not volumeNode.GetImageData()
+                    if isVolumeHardened:
+                        # Slicer created new voxels for the deformed volume, so the labels must be deformed too
+                        self.__hardenSegmentation__(dimensions, position)
+                        position = matrix
+                    elif isEvent and (isHardened or (volumeNode.GetParentTransformNode() is not None
+                                                     and self.__isMoved__(position, matrix, dimensions))):
+                        # The transform is being hardened. Wait until it finishes
+                        return
+                    elif isHardened:
+                        raise ValueError("The transform of the segmentation was hardened. Please harden also the transform of the volume {}"
+                                         .format(volumeNode.GetName()))
+            if self.__isMoved__(position, matrix, dimensions):
+                transform = vtk.vtkTransform()
+                transform.SetMatrix(slicer.util.vtkMatrixFromArray(matrix @ np.linalg.inv(position)))
+                segmentation.ApplyLinearTransform(transform)
+                self.__clearUndoStates__()
+                position = matrix
+            if segmentationNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
+                segmentationNode.SetAndObserveTransformNodeID(volumeNode.GetTransformNodeID())
+            transformNode = volumeNode.GetParentTransformNode()
+            state = {"dimensions": dimensions, "matrix": position.tolist(),
+                     "transform": None if transformNode is None else "linear" if transformNode.IsTransformToWorldLinear() else "nonlinear",
+                     "reference": segmentation.GetConversionParameter(self.REFERENCE_GEOMETRY_PARAMETER)}
+            attribute = json.dumps(state)
+            if attribute != segmentationNode.GetAttribute(self.GEOMETRY_ATTRIBUTE):
+                segmentationNode.SetAttribute(self.GEOMETRY_ATTRIBUTE, attribute)
+            self.__images__[segmentationNode.GetID()] = vtk.vtkWeakReference()
+            self.__images__[segmentationNode.GetID()].Set(volumeNode.GetImageData())
+        finally:
+            self.__isFollowing__ = False
+
+    def __hardenSegmentation__(self, dimensions, ijkToRAS):
+        """ Harden the transform of the segmentation, with the same voxels that Slicer creates when it hardens the one of the volume
+        :param dimensions: dimensions of the volume
+        :param ijkToRAS: IJK to RAS matrix of the volume before the transform was hardened
+        """
+        segmentationNode = self.segmentationNode
+        transformID = segmentationNode.GetTransformNodeID()
+        if transformID is None:
+            # The user has already hardened it
+            return
+        arrays = [(segmentID, self.__getSegmentArray__(segmentID, dimensions, ijkToRAS))
+                  for segmentID in segmentationNode.GetSegmentation().GetSegmentIDs()]
+        segmentationNode.SetAndObserveTransformNodeID(None)
+        segmentationNode.SetReferenceImageGeometryParameterFromVolumeNode(self.sourceVolume)
+        for segmentID, array in arrays:
+            if array is None:
+                continue
+            labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "__temp__")
+            try:
+                slicer.util.updateVolumeFromArray(labelmapNode, array)
+                labelmapNode.SetIJKToRASMatrix(slicer.util.vtkMatrixFromArray(ijkToRAS))
+                labelmapNode.SetAndObserveTransformNodeID(transformID)
+                labelmapNode.HardenTransform()
+                slicer.util.updateSegmentBinaryLabelmapFromArray(slicer.util.arrayFromVolume(labelmapNode), segmentationNode, segmentID,
+                                                                 labelmapNode)
+            finally:
+                slicer.mrmlScene.RemoveNode(labelmapNode)
+        self.__clearUndoStates__()
+
+    def __clearUndoStates__(self):
+        """ The undo states have the previous position of the segments """
+        self.widget.setUndoEnabled(False)
+        self.widget.setUndoEnabled(True)
+
+    @staticmethod
+    def __getReferenceMatrix__(reference):
+        """ Get the matrix of a reference geometry of a segmentation (16 values of the matrix and the extent, separated by ;) """
+        return np.array([float(value) for value in reference.split(";")[:16]]).reshape(4, 4)
 
     ########## Labels
     def __getSegmentLabel__(self, segmentID):
