@@ -1,6 +1,9 @@
 '''Calibrate a CT from the mean value of an area with air and an area with blood, which are marked by the user.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
+import os
+import shutil
+import tempfile
 import unittest.mock
 
 import qt, ctk, slicer
@@ -40,6 +43,7 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.inputVolume = None             # Volume whose air and blood are being marked
         self.outputSegmentation = None      # Air and blood of inputVolume
         self.isActive = False               # The user is in the module
+        self.isSelectionLost = False        # The volume selector was empty for a moment
 
     ################
     # Main methods
@@ -172,13 +176,17 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
             volumeNode = None
 
         segmentation = self.outputSegmentation
-        if volumeNode is None or volumeNode != self.inputVolume or segmentation is None or segmentation.GetScene() is None \
-                or self.editor.segmentationNode != segmentation:
+        if volumeNode is None or volumeNode != self.inputVolume or segmentation is None or segmentation.GetScene() is None:
             self.removeOutputSegmentation()
             self.inputVolume = volumeNode
             if volumeNode is not None:
                 self._createSegmentation_()
                 slicer.app.applicationLogic().FitSliceToAll()
+        elif self.editor.segmentationNode != segmentation:
+            # The editor loses the segmentation when a scene is added to the current one. Continue with the same marks
+            label = self.typeRadioButtonGroup.checkedId()
+            self.editor.editSegmentation(segmentation)
+            self.editor.selectLabel(label)
 
         if self.outputSegmentation is not None:
             # Set paint effect
@@ -220,6 +228,21 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         :param newVolumeNode:
         :return:
         """
+        if newVolumeNode is None:
+            self.isSelectionLost = True
+        # The selector may be updating its list of nodes. Slicer crashes if the scene is modified before it finishes, so do it later
+        qt.QTimer.singleShot(0, self._updateSelection_)
+
+    def _updateSelection_(self):
+        """ Get ready to mark the volume that is selected, once the selector and the scene have been updated """
+        if slicer.mrmlScene.IsImporting():
+            # It will be called again when the scene has been loaded
+            return
+        if self.isSelectionLost:
+            self.isSelectionLost = False
+            if self.inputVolume is not None and self.inputVolume.GetScene() is not None:
+                # When a scene is added to the current one, the selector is reset and it jumps to the first volume
+                self.volumeSelector.setCurrentNode(self.inputVolume)
         self._updateSegmentation_()
 
     def _onImageDataModified_(self, volumeNode, event):
@@ -309,7 +332,7 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         """
         Called when a scene has been imported.
         """
-        self._updateSegmentation_()
+        qt.QTimer.singleShot(0, self._updateSelection_)
 
     def cleanup(self):
         """
@@ -318,6 +341,7 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.removeObservers()
         self.volumeSelector.disconnect('currentNodeChanged(vtkMRMLNode*)', self._onMainVolumeChanged_)
         self.isActive = False
+        self.isSelectionLost = False
         self.removeOutputSegmentation()
         self.inputVolume = None
         self.editor.removeAllObservables()
@@ -591,6 +615,7 @@ class CIP_CalibrationTest(ScriptedLoadableModuleTest):
 
         # When the volume is removed, the next one is used
         slicer.mrmlScene.RemoveNode(ct)
+        slicer.app.processEvents()
         self.assertNotEqual(widget.inputVolume, ct)
         self.assertEqual(widget.inputVolume, widget.volumeSelector.currentNode())
         self.assertIsNotNone(widget.outputSegmentation)
@@ -639,3 +664,56 @@ class CIP_CalibrationTest(ScriptedLoadableModuleTest):
         self._paint(widget)
         widget.calibrateButton.click()
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(self._getCalibratedVolumes()[0]), self._getExpectedArray())
+
+    def test_addScene(self):
+        """ Add a scene to the current one. Slicer does not crash, and the user continues with the same volume and the same marks """
+        folder = tempfile.mkdtemp(prefix="CIP_CalibrationTest")
+        try:
+            self._createVolume("other", self._getArray(-900, 200))
+            scene = os.path.join(folder, "scene.mrb")
+            self.assertTrue(slicer.util.saveScene(scene))
+        finally:
+            slicer.mrmlScene.Clear(0)
+        try:
+            widget = self._createWidget()
+            widget.enter()
+            # The first volume of the list is not the one that is being calibrated
+            self._createVolume("first", self._getArray(-900, 200))
+            ct = self._createVolume("ct", self._getArray())
+            widget.volumeSelector.setCurrentNode(ct)
+            slicer.app.processEvents()
+            self.assertEqual(widget.inputVolume, ct)
+            self._paint(widget)
+            widget.rbBlood.click()
+            segmentation = widget.outputSegmentation
+            for isActive in (True, False):
+                # Also when the user is in another module
+                if not isActive:
+                    widget.exit()
+                slicer.util.loadScene(scene)
+                slicer.app.processEvents()
+                if not isActive:
+                    widget.enter()
+                self.assertEqual((widget.volumeSelector.currentNode(), widget.inputVolume), (ct, ct))
+                self.assertEqual((widget.outputSegmentation, widget.editor.segmentationNode), (segmentation, segmentation))
+                self.assertEqual((widget.typeRadioButtonGroup.checkedId(), widget.editor.currentLabel), (2, 2))
+                self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 1)
+            self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLScalarVolumeNode"), 4)
+            widget.calibrateButton.click()
+            calibrated = self._getCalibratedVolumes()
+            self.assertEqual(len(calibrated), 1)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(calibrated[0]), self._getExpectedArray())
+
+            # The user can still change the volume
+            other = slicer.util.getNode("first")
+            widget.volumeSelector.setCurrentNode(other)
+            slicer.app.processEvents()
+            self.assertEqual(widget.inputVolume, other)
+            self.assertNotEqual(widget.outputSegmentation, segmentation)
+            # Load the scene in place of the current one
+            slicer.util.loadScene(scene, {"clear": True})
+            slicer.app.processEvents()
+            self.assertEqual((widget.inputVolume.GetName(), widget.volumeSelector.nodeCount()), ("other", 1))
+            self.assertEqual(widget.editor.segmentationNode, widget.outputSegmentation)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
