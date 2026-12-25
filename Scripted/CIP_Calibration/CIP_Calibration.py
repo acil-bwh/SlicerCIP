@@ -4,14 +4,13 @@ It also performs a set of operations to analyze the different structures of
 the volume based on its label map, like Area, Mean, Std.Dev., etc.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
-import qt, vtk, ctk, slicer
+import qt, ctk, slicer
 import numpy as np
 
 from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
-import CIP.ui as CIPUI
-from CIP.ui import PreProcessingLogic
+from CIP.ui import LabelmapSegmentEditor, PreProcessingLogic
 from slicer.util import VTKObservationMixin
 
 
@@ -28,29 +27,20 @@ class CIP_Calibration(ScriptedLoadableModule):
         self.parent.helpText = "Calibrate a scan with air and blood"
         self.parent.acknowledgementText = SlicerUtil.ACIL_AcknowledgementText
 
-######################################
-# CIP_StructuresDetectionWidget
-#######################################
+#
+# CIP_CalibrationWidget
+#
 class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
     """GUI object"""
     def __init__(self, parent):
         ScriptedLoadableModuleWidget.__init__(self, parent)
         # needed for event observation:
         VTKObservationMixin.__init__(self)  
-        self.activeEditorTools = None
-        self.inputVolume = None
-        self.outputSegmentation = None
-        self.labelmapVolumeNode = None
-        self.segmentEditorNode = None
-        self.segmentEditorWidget = None
         self.logic = None
-        self._parameterNode = None
-        self._updatingGUIFromParameterNode = False
-
-    @property
-    def labelmapNodeNameExtension(self):
-        return "calibrationLabelMap"
-
+        self.editor = None
+        self.inputVolume = None             # Volume whose air and blood are being marked
+        self.outputSegmentation = None      # Air and blood of inputVolume
+        self.isActive = False               # The user is in the module
 
     ################
     # Main methods
@@ -70,14 +60,12 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.layout.addWidget(self.mainAreaCollapsibleButton)
         self.mainLayout = qt.QFormLayout(self.mainAreaCollapsibleButton)
 
-        row = 0
-
         # Node selector
         volumeLabel = qt.QLabel("Active volume: ")
         volumeLabel.setStyleSheet("margin-left:5px")
 
         self.volumeSelector = slicer.qMRMLNodeComboBox()
-        self.volumeSelector.nodeTypes = ("vtkMRMLScalarVolumeNode", "")
+        self.volumeSelector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
         self.volumeSelector.selectNodeUponCreation = True
         self.volumeSelector.autoFillBackground = True
         self.volumeSelector.addEnabled = False
@@ -89,19 +77,16 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.volumeSelector.setMinimumWidth(150)
         self.mainLayout.addRow(volumeLabel, self.volumeSelector)
         self.volumeSelector.connect('currentNodeChanged(vtkMRMLNode*)', self._onMainVolumeChanged_)
-        self.inputVolume = self.volumeSelector.currentNode()
 
-        row += 1
         lb = qt.QLabel("Click to select the calibration type and, if needed, modify the HU value expected for that area")
         lb.setStyleSheet("margin:10px 0 10px 5px")
         self.mainLayout.addRow(lb)
 
         self.typeRadioButtonGroup = qt.QButtonGroup()
         self.typeRadioButtonGroup.connect("buttonClicked (QAbstractButton*)", self.__onTypeRadioButtonClicked__)
-        row += 1
         self.rbAir = qt.QRadioButton("Air")
         self.rbAir.setStyleSheet("margin-left:10px; margin-top: 5px")
-        self.typeRadioButtonGroup.addButton(self.rbAir, 1)
+        self.typeRadioButtonGroup.addButton(self.rbAir, CIP_CalibrationLogic.AIR_LABEL)
 
         self.txtAir = qt.QLineEdit()
         self.txtAir.setText("-1000")
@@ -110,17 +95,15 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.mainLayout.addRow(self.rbAir, self.txtAir)
         self.rbAir.setChecked(True)
 
-        row += 1
         self.rbBlood = qt.QRadioButton("Blood")
         self.rbBlood.setStyleSheet("margin-left:10px; margin-top: 5px")
-        self.typeRadioButtonGroup.addButton(self.rbBlood, 2)
+        self.typeRadioButtonGroup.addButton(self.rbBlood, CIP_CalibrationLogic.BLOOD_LABEL)
 
         self.txtBlood = qt.QLineEdit()
         self.txtBlood.setText("50")
         self.txtBlood.setFixedWidth(80)
         self.txtBlood.setValidator(qt.QIntValidator())
         self.mainLayout.addRow(self.rbBlood, self.txtBlood)
-        row += 1
 
         # Create the standard segment editor widget
         self._createSegmentEditorWidget_()
@@ -128,7 +111,6 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         # Calibrate button
         self.calibrateButton = ctk.ctkPushButton()
         self.calibrateButton.setText("Calibrate")
-        self.calibrateButton.toolTip = "Run the calibration"
         self.calibrateButton.setIcon(qt.QIcon("{0}/scale.png".format(SlicerUtil.CIP_ICON_DIR)))
         self.calibrateButton.setIconSize(qt.QSize(20, 20))
         #self.calibrateButton.setFixedWidth(135)
@@ -139,294 +121,210 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
         self.resetButton = ctk.ctkPushButton()
         self.resetButton.setText("Reset")
         self.resetButton.toolTip = "Reset module: Create new empty region segments and reset all parameters."
-        self.calibrateButton.setIcon(qt.QIcon("{0}/scale.png".format(SlicerUtil.CIP_ICON_DIR)))
-        self.calibrateButton.setIconSize(qt.QSize(20, 20))
         self.layout.addWidget(self.resetButton)
         self.resetButton.connect('clicked()', self._onResetButtonClicked_)
 
         # Add stretch to align the calibrate button and the layout to the top 
         self.layout.addStretch()
 
-        # Make sure parameter node exists and observed
-        self.initializeParameterNode()
-
         # Connect observers to scene events
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneEndImport)
 
-    @property
-    def currentVolumeLoaded(self):
-        return self.volumeSelector.currentNode()
+        self._updateButtons_()
+        if getattr(self.parent, "isEntered", False):
+            # The module was reloaded while the user was using it
+            self.enter()
 
-    @property
-    def colorNode(self):
-        nodeName =  "{}_colorNode".format(self.moduleName)
-        colorTableNode = SlicerUtil.getNode(nodeName)
-        if colorTableNode is None:
-            colorTableNode = self.logic.createColormapNode(nodeName)
-        return colorTableNode
+    def _createSegmentEditorWidget_(self):
+        """Create and initialize a customize Slicer Editor which contains just some the tools that we need for the segmentation"""
+        # Segment editor area
+        self.segmentEditorAreaCollapsibleButton = ctk.ctkCollapsibleButton()
+        self.segmentEditorAreaCollapsibleButton.text = "Segment editor"
+        self.layout.addWidget(self.segmentEditorAreaCollapsibleButton, SlicerUtil.ALIGNMENT_VERTICAL_TOP)
 
-    def checkMasterAndSegmentationNodes(self):
-        """Set an appropiate MasterNode Segment to the Segment Editor,"""
+        self.editor = LabelmapSegmentEditor(self.segmentEditorAreaCollapsibleButton, self.moduleName, ['Paint', 'Draw', 'Erase', 'Scissors'])
+        self.editor.addObservable(self.editor.EVENT_LABEL_SELECTED, self._onLabelSelected_)
+        for className, name in (('ctkMenuButton', 'Show3DButton'), ('QPushButton', 'AddSegmentButton'),
+                                ('QPushButton', 'RemoveSegmentButton')):
+            button = self.editor.widget.findChild(className, name)
+            if button:
+                button.hide()
 
-        # Select default input nodes if nothing is selected yet to save a few clicks for the user
-        if not self.inputVolume:
-            firstVolumeNode = slicer.mrmlScene.GetFirstNodeByClass("vtkMRMLScalarVolumeNode")
-            if firstVolumeNode:
-                self.inputVolume = firstVolumeNode
+    def _updateButtons_(self):
+        """ It is not possible to do anything without a volume """
+        enabled = self.outputSegmentation is not None
+        self.calibrateButton.enabled = enabled
+        self.calibrateButton.toolTip = "Create a calibrated copy of the volume" if enabled else "Please load a volume first"
+        self.resetButton.enabled = enabled
+        self.segmentEditorAreaCollapsibleButton.enabled = enabled
 
-        if not self.outputSegmentation:
-            self.outputSegmentation = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", self.inputVolume.GetName() + " Lung Calibration")
-            self.outputSegmentation.CreateDefaultDisplayNodes()
-            segmentationDisplayNode = self.outputSegmentation.GetDisplayNode()
-            #segmentationDisplayNode.SetOpacity3D(0.2)
-            segmentationDisplayNode.SetOpacity2DFill(0.5)
-            segmentationDisplayNode.SetOpacity2DOutline(0.2)
-
-
-            newSegId = self.outputSegmentation.GetSegmentation().AddEmptySegment("Air")
-            newSeg = self.outputSegmentation.GetSegmentation().GetSegment(newSegId)
-            newSeg.SetName("Air")
-            color=(0, 1.0, 0)
-            newSeg.SetColor(color)
-
-            newSegId = self.outputSegmentation.GetSegmentation().AddEmptySegment("Blood")
-            newSeg = self.outputSegmentation.GetSegmentation().GetSegment(newSegId)
-            newSeg.SetName("Blood")
-            color=(1.0, 0, 0)
-            newSeg.SetColor(color)
-        
-        if self.segmentEditorWidget:
-            # Set the right volumes
-            self.segmentEditorWidget.setSegmentationNode(self.outputSegmentation)
-            self.segmentEditorWidget.setMasterVolumeNode(self.inputVolume)
-            # Set paint effect
-            self.segmentEditorWidget.setActiveEffectByName("Paint")
-            effect = self.segmentEditorWidget.activeEffect()
-            effect.setParameter("BrushRelativeDiameter","1")
-        slicer.app.applicationLogic().FitSliceToAll()
-
-    def setParameterNode(self, inputParameterNode):
-        """
-        Set and observe parameter node.
-        Observation is needed because when the parameter node is changed then the GUI must be updated immediately.
-        """
-        if inputParameterNode:
-          self.logic.setDefaultParameters(inputParameterNode)
-
-        # Unobserve previously selected parameter node and add an observer to the newly selected.
-        # Changes of parameter node are observed so that whenever parameters are changed by a script or any other module
-        # those are reflected immediately in the GUI.
-        if self._parameterNode is not None:
-            self.removeObserver(self._parameterNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
-        self._parameterNode = inputParameterNode
-        if self._parameterNode is not None:
-            self.addObserver(self._parameterNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
-
-        # Initial GUI update
-        self.updateGUIFromParameterNode()
-
-    def updateGUIFromParameterNode(self, caller=None, event=None):
-        """
-        This method is called whenever parameter node is changed.
-        The module GUI is updated to show the current state of the parameter node.
-        """
-
-        if self._parameterNode is None or self._updatingGUIFromParameterNode:
+    def _updateSegmentation_(self):
+        """ Get ready to mark the air and the blood of the selected volume. The current marks are kept if the volume has not changed.
+        Nothing is done while the user is in another module """
+        if not self.isActive or slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
             return
+        volumeNode = self.volumeSelector.currentNode()
+        if volumeNode is not None and volumeNode.GetImageData() is None:
+            # The volume was added to the scene before its data. Wait for them
+            if not self.hasObserver(volumeNode, volumeNode.ImageDataModifiedEvent, self._onImageDataModified_):
+                self.addObserver(volumeNode, volumeNode.ImageDataModifiedEvent, self._onImageDataModified_)
+            volumeNode = None
 
-        # Make sure GUI changes do not call updateParameterNodeFromGUI (it could cause infinite loop)
-        self._updatingGUIFromParameterNode = True
+        segmentation = self.outputSegmentation
+        if volumeNode is None or volumeNode != self.inputVolume or segmentation is None or segmentation.GetScene() is None \
+                or self.editor.segmentationNode != segmentation:
+            self.removeOutputSegmentation()
+            self.inputVolume = volumeNode
+            if volumeNode is not None:
+                self._createSegmentation_()
+                slicer.app.applicationLogic().FitSliceToAll()
 
-        # All the GUI updates are done
-        self._updatingGUIFromParameterNode = False
+        if self.outputSegmentation is not None and slicer.app.layoutManager() is not None:
+            # Set paint effect (Slicer crashes if there are no slice views)
+            self.editor.setActiveEffect("Paint")
+            effect = self.editor.widget.activeEffect()
+            if effect:
+                effect.setParameter("BrushRelativeDiameter","1")
+        self._updateButtons_()
 
+    def _createSegmentation_(self):
+        """ Create the segments of air and blood, without any voxel """
+        self.editor.setSourceVolume(self.inputVolume)
+        self.outputSegmentation = self.editor.loadLabelmap()
+        self.outputSegmentation.SetName(self.inputVolume.GetName() + " Lung Calibration")
+        segmentationDisplayNode = self.outputSegmentation.GetDisplayNode()
+        segmentationDisplayNode.SetOpacity2DFill(0.5)
+        segmentationDisplayNode.SetOpacity2DOutline(0.2)
 
-    def initializeParameterNode(self):
-        """
-        Ensure parameter node exists and observed.
-        """
-        # Parameter node stores all user choices in parameter values, node selections, etc.
-        # so that when the scene is saved and reloaded, these settings are restored.
-
-
-        self.setParameterNode(self.logic.getParameterNode())
-
-
-        # Load master nodes
-        self.checkMasterAndSegmentationNodes()
-
-
-    def getCurrentGrayscaleNode(self):
-        """Get the grayscale node that is currently active in the widget"""
-        return self.volumeSelector.currentNode()
-
-    def setCurrentGrayscaleNode(self, node):
-        """Set the grayscale node that is currently active in the widget"""
-        self.inputVolume = node
-        self.segmentEditorWidget.setMasterVolumeNode(node)
-
-    def setCurrentSegmentation(self, node):
-        """Get the segmentation node that is currently active in the widget"""
+        for label, name, color in ((CIP_CalibrationLogic.AIR_LABEL, "Air", (0, 1.0, 0)),
+                                   (CIP_CalibrationLogic.BLOOD_LABEL, "Blood", (1.0, 0, 0))):
+            segment = self.outputSegmentation.GetSegmentation().GetSegment(self.editor.addLabel(label))
+            segment.SetName(name)
+            segment.SetColor(color)
+        self.editor.selectLabel(self.typeRadioButtonGroup.checkedId())
 
     def removeOutputSegmentation(self):
         """remove the output segmentation node """
-        if self.outputSegmentation:
+        self.editor.setActiveEffect(None)
+        self.editor.widget.setSegmentationNode(None)
+        if self.outputSegmentation is not None and self.outputSegmentation.GetScene() is not None:
             slicer.mrmlScene.RemoveNode(self.outputSegmentation)
-            self.outputSegmentation = None
+        self.outputSegmentation = None
 
-
-    ##############
-    # Aux methods
-    ##############
+    #########
+    # Events
+    #########
     def _onMainVolumeChanged_(self, newVolumeNode):
         """ A volume was changed in the main volume selector
         :param newVolumeNode:
         :return:
         """
-        self.inputVolume = newVolumeNode
-        self.removeOutputSegmentation()
-        self.checkMasterAndSegmentationNodes()
+        self._updateSegmentation_()
 
-    def _onPreNavigatorLabelmapLoaded_(self, volumeNodeName):
-        self.labelmapToBeRemoved = SlicerUtil.getNode(volumeNodeName)
-
-    def _onNavigatorLabelmapLoaded_(self, volumeNode, region, type):
-        """When a labelmap is loaded in the CaseNavigator, remove possible preexisting nodes"""
-        if self.labelmapToBeRemoved:
-            slicer.mrmlScene.RemoveNode(self.labelmapToBeRemoved)
-            self.labelmapToBeRemoved = None
-        self.checkMasterAndSegmentationNodes()
-
-    def _createSegmentEditorWidget_(self):
-        """Create and initialize a customize Slicer Editor which contains just some the tools that we need for the segmentation"""
-        import qSlicerSegmentationsModuleWidgetsPythonQt
-        # Segment editor area
-        self.segmentEditorAreaCollapsibleButton = ctk.ctkCollapsibleButton()
-        self.segmentEditorAreaCollapsibleButton.text = "Segment editor"
-        self.layout.addWidget(self.segmentEditorAreaCollapsibleButton, SlicerUtil.ALIGNMENT_VERTICAL_TOP)
-        self.segmentEditorLayout = qt.QFormLayout(self.segmentEditorAreaCollapsibleButton)
-
-        self.segmentEditorWidget = qSlicerSegmentationsModuleWidgetsPythonQt.qMRMLSegmentEditorWidget()
-        self.segmentEditorWidget.setMaximumNumberOfUndoStates(10)
-        self.segmentEditorWidget.setMRMLScene(slicer.mrmlScene)
-        self.segmentEditorWidget.unorderedEffectsVisible = False
-        self.segmentEditorWidget.setEffectNameOrder(['Paint', 'Draw', 'Erase', 'Scissors'])
-        # Select parameter set node if one is found in the scene, and create one otherwise
-        segmentEditorSingletonTag = "CIP_Calibration"
-        self.segmentEditorNode = slicer.mrmlScene.GetSingletonNode(segmentEditorSingletonTag, "vtkMRMLSegmentEditorNode")
-        if self.segmentEditorNode is None:
-            self.segmentEditorNode = slicer.mrmlScene.CreateNodeByClass("vtkMRMLSegmentEditorNode")
-            self.segmentEditorNode.UnRegister(None)
-            self.segmentEditorNode.SetSingletonTag(segmentEditorSingletonTag)
-            self.segmentEditorNode = slicer.mrmlScene.AddNode(self.segmentEditorNode)
-        self.segmentEditorWidget.setMRMLSegmentEditorNode(self.segmentEditorNode)
-        self.segmentEditorWidget.setMasterVolumeNodeSelectorVisible(False)
-        self.segmentEditorWidget.setSegmentationNodeSelectorVisible(False)
-        self.segmentEditorWidget.setSwitchToSegmentationsButtonVisible(False)
-        self.segmentEditorWidget.findChild( 'ctkMenuButton', 'Show3DButton' ).hide()
-        self.segmentEditorWidget.findChild( 'QPushButton', 'AddSegmentButton' ).hide()
-        self.segmentEditorWidget.findChild( 'QPushButton', 'RemoveSegmentButton' ).hide()
-        self.segmentEditorWidget.show()
-        self.segmentEditorLayout.addWidget(self.segmentEditorWidget)       
+    def _onImageDataModified_(self, volumeNode, event):
+        """ The data of a volume that was empty are available """
+        if volumeNode.GetImageData() is not None:
+            self.removeObserver(volumeNode, volumeNode.ImageDataModifiedEvent, self._onImageDataModified_)
+            # The spacing, the origin, etc. may not have been set yet
+            qt.QTimer.singleShot(0, self._updateSegmentation_)
 
     def _onCalibrateButtonClicked_(self):
         """ The calibrate button has been pressed"""
-
-        self.labelmapVolumeNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
-        # The value of each segment is explicit, because the user can change the order of the segments
-        array = np.zeros(slicer.util.arrayFromVolume(self.inputVolume).shape, np.uint8)
-        for segmentID, label in (("Air", CIP_CalibrationLogic.AIR_LABEL), ("Blood", CIP_CalibrationLogic.BLOOD_LABEL)):
-            array[slicer.util.arrayFromSegmentBinaryLabelmap(self.outputSegmentation, segmentID, self.inputVolume) > 0] = label
-        slicer.util.updateVolumeFromArray(self.labelmapVolumeNode, array)
         try:
-            calibratedNode = self.logic.calibrate(self.inputVolume, self.labelmapVolumeNode, int(self.txtAir.text), int(self.txtBlood.text))
+            airValue, bloodValue = int(self.txtAir.text), int(self.txtBlood.text)
+        except ValueError:
+            slicer.util.warningDisplay("Please type the HU values that are expected for the air and the blood")
+            return
+
+        labelmapNode = None
+        try:
+            labelmapNode = self.editor.exportLabelmap()
+            calibratedNode = self.logic.calibrate(self.inputVolume, labelmapNode, airValue, bloodValue)
         except ValueError as ex:
             slicer.util.warningDisplay(str(ex))
             return
         finally:
-            slicer.mrmlScene.RemoveNode(self.labelmapVolumeNode)
-            self.labelmapVolumeNode = None
+            if labelmapNode is not None:
+                slicer.mrmlScene.RemoveNode(labelmapNode.GetDisplayNode())
+                slicer.mrmlScene.RemoveNode(labelmapNode)
         slicer.util.setSliceViewerLayers(background=calibratedNode)
         slicer.util.infoDisplay("Calibration completed. The result is the volume {}. The original volume was not modified"
                                 .format(calibratedNode.GetName()))
 
     def _onResetButtonClicked_(self):
         """ The reset button has been pressed"""
-        if self.outputSegmentation:
-            slicer.mrmlScene.RemoveNode(self.outputSegmentation)
-            self.outputSegmentation = None
-        # Load master nodes
-        self.checkMasterAndSegmentationNodes()
+        self.removeOutputSegmentation()
+        self._updateSegmentation_()
         self.txtAir.setText("-1000")
         self.txtBlood.setText("50")
 
         slicer.util.infoDisplay("Module reset complete.")
-
-    #########
-    # Events
-    #########
-
- 
-    def enter(self):
-        """Method that is invoked when we switch to the module in slicer user interface"""
-
-        # Make sure parameter node exists and observed
-        self.initializeParameterNode()
 
     def __onTypeRadioButtonClicked__(self, button):
         """ One of the radio buttons has been pressed
         :param button:
         :return:
         """
-        self.segmentEditorNode.SetSelectedSegmentID(button.text)
-    
-    def onSceneStartClose(self, caller, event):
-        """
-        Called just before the scene is closed.
-        """
-        self.inputVolume = None
-        if self.outputSegmentation:
-            slicer.mrmlScene.RemoveNode(self.outputSegmentation)
-            self.outputSegmentation = None
- 
-    def onSceneEndClose(self, caller, event):
-        """
-        Called just before the scene is closed.
-        """
-        if self.parent.isEntered:
-            self.initializeParameterNode()
+        if self.outputSegmentation is not None:
+            self.editor.selectLabel(self.typeRadioButtonGroup.id(button))
 
-    def onSceneEndImport(self, caller, event):
-        """
-        Called when a scene has been imported.
-        """
-        #self.checkMasterAndSegmentationNodes()
+    def _onLabelSelected_(self, label):
+        """ A segment was selected in the editor """
+        button = self.typeRadioButtonGroup.button(label) if label is not None else None
+        if button:
+            button.setChecked(True)
+
+    def enter(self):
+        """Method that is invoked when we switch to the module in slicer user interface"""
+        self.isActive = True
+        self.editor.enter()
+        self._updateSegmentation_()
 
     def exit(self):
         """
         Called each time the user opens a different module.
         """
-        # Do not react to parameter node changes (GUI wlil be updated when the user enters into the module)
-        self.removeObserver(self._parameterNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
+        self.isActive = False
+        self.editor.exit()
+
+    def onSceneStartClose(self, caller, event):
+        """
+        Called just before the scene is closed.
+        """
+        # The scene removes the nodes. The editor must not be using them
+        self.editor.setActiveEffect(None)
+        self.editor.widget.setSegmentationNode(None)
+        self.inputVolume = None
+        self.outputSegmentation = None
+
+    def onSceneEndClose(self, caller, event):
+        """
+        Called just after the scene is closed.
+        """
+        self._updateSegmentation_()
+        self._updateButtons_()
+
+    def onSceneEndImport(self, caller, event):
+        """
+        Called when a scene has been imported.
+        """
+        self._updateSegmentation_()
 
     def cleanup(self):
         """
         Called when the application closes and the module widget is destroyed.
         """
         self.removeObservers()
-
+        self.volumeSelector.disconnect('currentNodeChanged(vtkMRMLNode*)', self._onMainVolumeChanged_)
+        self.isActive = False
+        self.removeOutputSegmentation()
         self.inputVolume = None
-        if self.outputSegmentation:
-            slicer.mrmlScene.RemoveNode(self.outputSegmentation)
-            self.outputSegmentation = None
-        if self.labelmapVolumeNode:
-            slicer.mrmlScene.RemoveNode(self.labelmapVolumeNode)
-            self.labelmapVolumeNode = None
-        pass
+        self.editor.removeAllObservables()
+        self.editor.cleanup()
 
-# CIP_StructuresDetectionLogic
+# CIP_CalibrationLogic
 # This class makes all the operations not related with the user interface (download and handle volumes, etc.)
 #
 class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
