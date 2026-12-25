@@ -880,8 +880,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         distance = ijkToRAS.GetElement(2, 2)
         sliceK = (sliceNode.GetSliceOffset() - origin) / distance
 
-        # Tolerance as an error factor when converting RAS-IJK
-        tolerance = distance
+        # Tolerance (in slices) for the numeric errors in the position
+        tolerance = 0.1
         if backwards:
             # Get the previous slice, or the last one (continuous navigation)
             candidates = [x for x in slices if x < sliceK - tolerance]
@@ -1727,6 +1727,39 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         self.assertIsNone(self.widget.getCurrentLabelMapNode())
         self.widget.labelmapSelector.setCurrentNode(labelmap)
         self.assertEqual(self.widget.editor.getLabels(), [self.LIVER])
+
+    def test_navigation(self):
+        """ Go through all the slices that contain the structure """
+        if not self._openModule():
+            return
+        # Slices of 5 mm, and the first one is the highest one
+        labels = np.zeros((8, 40, 40), np.int16)
+        for k in (1, 2, 5):
+            labels[k, 5:10, 5:10] = self.LIVER
+        labels[7, 5:10, 5:10] = self.PARAVERTEBRAL_MUSCLE
+        ct = self._createVolume(np.zeros(labels.shape, np.int16), "ct", spacing=(0.5, 0.5, 5))
+        labelmap = self._createVolume(labels, "ct_interactiveBodyComposition", "vtkMRMLLabelMapVolumeNode", (0.5, 0.5, 5))
+        for node in (ct, labelmap):
+            node.SetIJKToRASDirections(-1, 0, 0, 0, -1, 0, 0, 0, -1)
+            node.SetOrigin(10, 10, 100)
+        self._showVolume(ct)
+        self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+        self._selectStructure("LIVER", "UNDEFINEDTYPE")
+        sliceNode = slicer.app.layoutManager().sliceWidget("Red").mrmlSliceNode()
+        sliceNode.SetSliceOffset(100)
+
+        def getPositions(button, count):
+            positions = []
+            for i in range(count):
+                button.click()
+                positions.append((100 - sliceNode.GetSliceOffset()) / 5)
+            return positions
+
+        np.testing.assert_allclose(getPositions(self.widget.btnGoToNextStructure, 4), [1, 2, 5, 1], atol=1e-6)
+        np.testing.assert_allclose(getPositions(self.widget.btnGoToPreviousStructure, 3), [5, 2, 1], atol=1e-6)
+        # Without a structure, all the slices that contain anything
+        self._selectStructure("UNDEFINED", "UNDEFINEDTYPE")
+        np.testing.assert_allclose(getPositions(self.widget.btnGoToNextStructure, 3), [2, 5, 7], atol=1e-6)
 
     def test_analysisAndReport(self):
         """ Analyze what was painted, save it and export it to a CSV file """
