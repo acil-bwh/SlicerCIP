@@ -380,6 +380,8 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         """ Jump the red window to a predefined slice based on the size of the volume
         :param volumeId:
         """
+        # The volume may not have been displayed yet (ex: it did not have a display node when it was selected)
+        self.__displayVolume__(volumeId)
         # Get the default coordinates of the ruler
         rv1, rv2, pa1, pa2 = self.logic.getDefaultCoords(volumeId)
         # The zoom always starts from the whole slice, so that it does not depend on the number of times that the button is clicked
@@ -1023,6 +1025,15 @@ class CIP_RVLVRatioTest(ScriptedLoadableModuleTest):
         fieldOfView = sliceNode.GetFieldOfView()
         button.click()
         np.testing.assert_allclose(sliceNode.GetFieldOfView(), fieldOfView)
+        # The display node of a new volume is created after it was selected. The slice of the new volume is displayed
+        ct2 = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "ct2")
+        slicer.util.updateVolumeFromArray(ct2, np.zeros((40, 512, 512), np.int16))
+        ct2.CreateDefaultDisplayNodes()
+        self.assertEqual(widget.currentVolumeId, ct2.GetID())
+        button.click()
+        self.assertEqual(SlicerUtil.getActiveVolumeIdInRedSlice(), ct2.GetID())
+        widget.volumeSelector.setCurrentNode(ct)
+        button.click()
         # There are no rulers yet: the slice does not change
         widget.moveUpButton.click()
         self.assertAlmostEqual(sliceNode.GetSliceOffset(), 2.5 * 6, places=4)
