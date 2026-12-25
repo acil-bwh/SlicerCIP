@@ -513,6 +513,17 @@ class CIP_CalibrationTest(ScriptedLoadableModuleTest):
         self.assertEqual(slicer.util.arrayFromVolume(calibrated)[0, 0, 0], 0)
         self.assertNotEqual(calibrated.GetName(), "ct_calibrated")
 
+    def test_truncation(self):
+        """ The decimals are removed: the values are not rounded (see KNOWN ISSUE in calibrate) """
+        array = self._getArray()
+        array[0, 0, 0:2] = 3, -118
+        # 1.2 * value + 140
+        calibrated = CIP_CalibrationLogic().calibrate(self._createVolume("ct", array), self._createLabelmap(), -1000, 260)
+        self.assertAlmostEqual(float(calibrated.GetAttribute(CIP_CalibrationLogic.GAIN_ATTRIBUTE)), 1.2)
+        self.assertAlmostEqual(float(calibrated.GetAttribute(CIP_CalibrationLogic.OFFSET_ATTRIBUTE)), 140)
+        # 143.6 and -1.6
+        self.assertEqual(slicer.util.arrayFromVolume(calibrated)[0, 0, 0:2].tolist(), [143, -1])
+
     def test_sameName(self):
         """ The volume is not looked up by name """
         ct = self._createVolume("CT", self._getArray())

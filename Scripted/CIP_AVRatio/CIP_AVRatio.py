@@ -1541,7 +1541,7 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
         widget = self._openWidget()
         widget.reportsWidget.saveButton.click()
         self.assertEqual(self._getRows(), [])
-        self._addSet([10, 8, 6, 6])
+        self._addSet([10, 8, 6, 4])
         self._addSet([4, 4, 8, 8])
         self._addSet([None, None, 5, 5])
         self._addSet([7, None, None, None])     # The airway of the last set only has one ruler, so it is not measured
@@ -1550,10 +1550,10 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
         rows = self._getRows()
         self.assertEqual(len(rows), 3)
         self._checkRow(rows[0], caseId="ct", airwayLongDiameterMm="10.0", airwayShortDiameterMm="8.0", airwayMeanDiameterMm="9.0",
-                       vesselLongDiameterMm="6.0", vesselShortDiameterMm="6.0", vesselMeanDiameterMm="6.0",
-                       avRatioLongMm="1.67", avRatioShortMm="1.33", AVRationMeanMm="1.5",
+                       vesselLongDiameterMm="6.0", vesselShortDiameterMm="4.0", vesselMeanDiameterMm="5.0",
+                       avRatioLongMm="1.67", avRatioShortMm="2.0", AVRationMeanMm="1.8",
                        a1_long_r="10.0", a1_long_a="0.0", a1_long_s="5.0", a2_long_r="20.0", a2_long_a="0.0", a2_long_s="5.0",
-                       a1_short_a="10.0", a2_short_r="18.0", v1_long_a="20.0", v2_long_r="16.0", v1_short_a="30.0", v2_short_r="16.0")
+                       a1_short_a="10.0", a2_short_r="18.0", v1_long_a="20.0", v2_long_r="16.0", v1_short_a="30.0", v2_short_r="14.0")
         self._checkRow(rows[1], caseId="ct", airwayMeanDiameterMm="4.0", vesselMeanDiameterMm="8.0",
                        avRatioLongMm="0.5", avRatioShortMm="0.5", AVRationMeanMm="0.5")
         self._checkRow(rows[2], caseId="ct", vesselLongDiameterMm="5.0", vesselShortDiameterMm="5.0", vesselMeanDiameterMm="5.0", v2_long_r="15.0")
@@ -1566,7 +1566,7 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
         widget.reportsWidget.saveButton.click()
         rows = self._getRows()
         self.assertEqual(len(rows), 6)
-        self._checkRow(rows[3], airwayLongDiameterMm="16.0", airwayMeanDiameterMm="12.0", vesselMeanDiameterMm="6.0", AVRationMeanMm="2.0")
+        self._checkRow(rows[3], airwayLongDiameterMm="16.0", airwayMeanDiameterMm="12.0", vesselMeanDiameterMm="5.0", AVRationMeanMm="2.4")
         self._checkRow(rows[4], AVRationMeanMm="0.5")
 
         # The data cannot be saved: the user is not told that they were
@@ -1621,6 +1621,11 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
 
         widget.volumeSelector.setCurrentNode(cts[0])
         self._checkBoxes("4.0", "8.0", "0.5")
+        # The rulers that already existed are observed again, and the ones of the other volume are not displayed
+        self._setLength(cts[0], "AL_1", 12)
+        self._checkBoxes("8.0", "8.0", "1.0")
+        self._setLength(cts[1], "AL_0", 20)
+        self._checkBoxes("8.0", "8.0", "1.0")
         for i, visible in ((0, 1), (1, 0)):
             self.assertEqual(set(n.GetDisplayVisibility() for n in logic.rulers.findAll(cts[i])), {visible})
         if slicer.app.layoutManager() is not None:
@@ -1658,6 +1663,12 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
             for name, airway, vessel, ratio in (("ct1", "9.0", "6.0", "1.5"), ("ct2", "4.0", "8.0", "0.5")):
                 ct = slicer.util.getNode(name)
                 widget.volumeSelector.setCurrentNode(ct)
+                self._checkBoxes("6.0", "5.0", "1.2")
+                # The boxes are updated when a ruler that was loaded with the scene is edited
+                role = "AL_{}".format(widget.logic.getSets(ct.GetID())[-1])
+                self._setLength(ct, role, 14)
+                self._checkBoxes("10.0", "5.0", "2.0")
+                self._setLength(ct, role, 6)
                 self._checkBoxes("6.0", "5.0", "1.2")
                 widget.onSaveReport()
                 rows = self._getRows()[-2:]
