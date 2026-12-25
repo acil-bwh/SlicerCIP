@@ -10,7 +10,7 @@ import SimpleITK as sitk
 import logging
 from collections import OrderedDict
 
-from CIP.logic.SlicerUtil import SlicerUtil
+from CIP.logic.SlicerUtil import SlicerUtil, CLINotAvailableError
 from CIP.logic import Util, VolumeRulers
 from CIP.logic import GeometryTopologyData, Point
 from CIP.ui import CaseReportsWidget, MIPViewerWidget
@@ -669,7 +669,13 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Level slider, Features Selection and radiomics section active after running the segmentation algorithm
         self.selectThresholdLabel.visible = self.distanceLevelSlider.visible = \
             self.currentVolume is not None and \
-            self.logic.getNthAlgorithmSegmentationNode(self.currentVolume, self.currentNoduleIndex) is not None
+            self.logic.getThresholdLimits(self.currentVolume, self.currentNoduleIndex) is not None
+        # The segmentation algorithm is an external program. Without it the user can select a labelmap for the nodule
+        isAvailable = SlicerUtil.isCLIAvailable(self.logic.SEGMENTATION_CLI)
+        self.segmentButton.enabled = isAvailable and not self.logic.isSegmentationRunning
+        self.segmentButton.toolTip = "Run the segmentation algorithm" if isAvailable else \
+            "The program {} is not available in this installation. Select a labelmap in \"Nodule labelmap\"".format(
+                self.logic.SEGMENTATION_CLI)
 
         # Show only sphere buttons for this working mode
         for button in self.spheresButtonGroup.buttons():
@@ -815,16 +821,25 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """
         maximumRadius = self.maximumRadiusSpinbox.value
         partsSolid = self.solidLesionCb.isChecked()
-        if self.__validateInputVolumeSelection__():
+        if not self.__validateInputVolumeSelection__():
+            return
+        if self.logic.getNumberOfFiducials(self.currentVolume, self.currentNoduleIndex) == 0:
+            slicer.util.warningDisplay("Please add at least one seed for the current nodule", windowTitle="Seed not found")
+            return
+        # The user could be placing another seed
+        self.addSeedButton.setChecked(False)
+        SlicerUtil.setFiducialsCursorMode(False)
+        try:
             result = self.logic.callNoduleSegmentationCLI(self.inputVolumeSelector.currentNodeID, self.currentNoduleIndex,
                                                           maximumRadius, partsSolid,
-                                                          self.__onCLISegmentationFinished__)
-            self.progressBar.setCommandLineModuleNode(result)
-            self.progressBar.visible = True
-            SlicerUtil.setSetting(self.moduleName, "maximumRadius", maximumRadius)
-
-            # Calculate meshgrid in parallel
-            # self.logic.buildMeshgrid(self.inputVolumeSelector.currentNode())
+                                                          self.__onCLISegmentationFinished__, self.__onCLISegmentationFailed__)
+        except CLINotAvailableError as ex:
+            slicer.util.errorDisplay(str(ex))
+            return
+        self.progressBar.setCommandLineModuleNode(result)
+        self.progressBar.visible = True
+        self.refreshGUI()
+        SlicerUtil.setSetting(self.moduleName, "maximumRadius", maximumRadius)
 
     def getOtherRadius(self):
         """ Radius of the sphere introduced by the user
@@ -1407,7 +1422,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.showAxis(self.currentVolume, self.currentNoduleIndex, self.showAxisButton.isChecked())
 
     def __onSegmentButtonClicked__(self):
-        self.segmentButton.setEnabled(False)
         self.runNoduleSegmentation()
 
     def __onLesionTypeChanged__(self, button):
@@ -1420,7 +1434,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         @param noduleIndex: index of the nodule that was segmented
         """
         self.progressBar.hide()
-        self.segmentButton.setEnabled(True)
         self.logic.updateModels(currentVolume, noduleIndex, self.logic.getDefaultThreshold(currentVolume, noduleIndex))
         if currentVolume is not self.currentVolume or noduleIndex != self.currentNoduleIndex:
             # The user selected another nodule while the program was running
@@ -1446,6 +1459,15 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Start the timer that will refresh all the visualization nodes
         # self.timer.start(500)
+
+    def __onCLISegmentationFailed__(self, message):
+        """ The CLI segmentation failed or it was cancelled by the user. The results of the nodule do not change
+        @param message: description of the error, or None if it was cancelled
+        """
+        self.progressBar.hide()
+        self.refreshGUI()
+        if message is not None:
+            slicer.util.errorDisplay("The segmentation of the nodule failed", detailedText=message)
 
     def __onThresholdSegmentationChanged__(self):
         """ The user has chosen another threshold with the slider """
@@ -1493,6 +1515,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def __onSceneClosed__(self, arg1, arg2):
         self.logic.clear()
+        self.progressBar.hide()
         self.resetGUI()
 
     def exit(self):
@@ -1521,6 +1544,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 #############################
 class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     MAX_TUMOR_RADIUS = 30
+    SEGMENTATION_CLI = "GenerateLesionSegmentation"
     WORKING_MODE_HUMAN = 0
     WORKING_MODE_SMALL_ANIMAL = 1
 
@@ -1555,7 +1579,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         #self.currentModelNodeId = None  # 3D model volume id
         self.defaultThreshold = 0  # Default threshold for the map distance used in the nodule segmentation
         # self.onCLISegmentationFinishedCallback = None
-        self.invokedCLI = False  # Semaphore to avoid duplicated events
+        self.__cliNode__ = None     # Segmentation that is running
+        self.__cliObserver__ = None
 
         # self.origin = None                  # Current origin (centroid of the nodule)
         self.currentDistanceMaps = {}   # Dictionary of distance maps from the specified origin for each nodule in a particular volume
@@ -1578,6 +1603,11 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     def cleanup(self):
         """ This should be called when the logic is not going to be used any more """
         self.rulers.removeObservers()
+        self.stopSegmentation()
+
+    @property
+    def isSegmentationRunning(self):
+        return self.__cliNode__ is not None
 
     @property
     def __PREFIX_INPUTVOLUME__(self):
@@ -2045,7 +2075,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     ##############################
     # CLI Nodule segmentation
     ##############################
-    def callNoduleSegmentationCLI(self, inputVolumeID, noduleIndex, maximumRadius, partSolid, onCLISegmentationFinishedCallback=None):
+    def callNoduleSegmentationCLI(self, inputVolumeID, noduleIndex, maximumRadius, partSolid, onCLISegmentationFinishedCallback=None,
+                                  onCLISegmentationFailedCallback=None):
         """ Invoke the Lesion Segmentation CLI for the specified volume and fiducials.
         Note: the fiducials will be retrieved directly from the scene
         @param inputVolumeID: input scalar node id
@@ -2053,9 +2084,12 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param maximumRadius: maximum lesion radius in mm (CLI parameter)
         @param partSolid: boolean. CLI flag for solid lesions
         @param onCLISegmentationFinishedCallback: function that will be invoked when the CLI finishes
-
-        @return: result of the CLI run call (boolean)
+        @param onCLISegmentationFailedCallback: function that will be invoked with a message if there is an error, or with None if
+            the user cancelled the process
+        @return: CLI node. If the program is not installed, a CLINotAvailableError is raised
         """
+        module = SlicerUtil.getCLIModule(self.SEGMENTATION_CLI)
+        self.stopSegmentation()
         # Try to load preexisting structures
         # self.setActiveVolume(inputVolumeID)
         inputVolume = SlicerUtil.getNode(inputVolumeID)
@@ -2070,24 +2104,44 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             # Place it correctly in the hierarchy
             self.setNthAlgorithmSegmentationNode(inputVolume, noduleIndex, cliOutputScalarNode)
 
+        # The point that was being placed is not a seed
+        fiducialsNode = self.getNthFiducialsListNode(inputVolume, noduleIndex)
+        for i in reversed(range(fiducialsNode.GetNumberOfControlPoints())):
+            if fiducialsNode.GetNthControlPointPositionStatus(i) != slicer.vtkMRMLMarkupsNode.PositionDefined:
+                fiducialsNode.RemoveNthControlPoint(i)
+
         parameters = {}
         parameters["inputImage"] = inputVolumeID
         parameters["outputLevelSet"] = cliOutputScalarNode
-        parameters["seedsFiducials"] = self.getNthFiducialsListNode(inputVolume, noduleIndex)
+        parameters["seedsFiducials"] = fiducialsNode
         parameters["maximumRadius"] = maximumRadius
         parameters["fullSizeOutput"] = True
         parameters["partSolid"] = partSolid
 
-        self.invokedCLI = False  # Semaphore to avoid duplicated events
-
-        module = SlicerUtil.getCLIModule("GenerateLesionSegmentation")
         result = slicer.cli.run(module, None, parameters)
-
-        # Observer when the state of the process is modified. Replace the "event" parameter (unused) with the nodule index
-        result.AddObserver("ModifiedEvent", lambda caller, event: self.__onNoduleSegmentationCLIStateUpdated__(
-                                                                            caller, inputVolume, noduleIndex,
-                                                                            onCLISegmentationFinishedCallback))
+        self.__cliNode__ = result
+        # Observe the state of the process
+        self.__cliObserver__ = result.AddObserver("ModifiedEvent",
+                                                  lambda caller, event: self.__onNoduleSegmentationCLIStateUpdated__(
+                                                      caller, inputVolume, noduleIndex, fiducialsNode,
+                                                      onCLISegmentationFinishedCallback, onCLISegmentationFailedCallback))
         return result
+
+    def stopSegmentation(self):
+        """ Cancel the segmentation that is running, if any. Its result will be ignored """
+        cliNode = self.__releaseCLINode__()
+        if cliNode is not None and cliNode.IsBusy():
+            cliNode.Cancel()
+
+    def __releaseCLINode__(self):
+        """ Do not follow any more the segmentation that was running
+        @return: CLI node, or None if there was not any segmentation
+        """
+        cliNode = self.__cliNode__
+        if cliNode is not None:
+            cliNode.RemoveObserver(self.__cliObserver__)
+        self.__cliNode__ = self.__cliObserver__ = None
+        return cliNode
 
     @staticmethod
     def hasSameGeometry(volumeNode1, volumeNode2):
@@ -2263,6 +2317,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
     def clear(self):
         """ Forget the data of all the nodules. The ids of the volumes can be used again after closing a scene """
+        self.stopSegmentation()
         for d in (self.currentDistanceMaps, self.currentCentroids, self.thresholdFilters,
                   self.marchingCubesFilters, self.modelTransformFilters):
             d.clear()
@@ -2339,20 +2394,28 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_LABELMAP)
         return fiducialsNode
 
-    def __onNoduleSegmentationCLIStateUpdated__(self, caller, vtkMRMLScalarVolumeNode, noduleIndex, callbackFunctionWhenFinished=None):
+    def __onNoduleSegmentationCLIStateUpdated__(self, caller, vtkMRMLScalarVolumeNode, noduleIndex, fiducialsNode,
+                                                callbackFunctionWhenFinished=None, callbackFunctionWhenFailed=None):
         """ Event triggered when the CLI status changes
         @param caller: CommandLineModule
         @param noduleIndex: index of the nodule that was segmented
+        @param fiducialsNode: seeds of the nodule that was segmented
         """
-        self.caller = caller
-        if caller.IsA('vtkMRMLCommandLineModuleNode') \
-                and not self.invokedCLI:  # Semaphore to avoid duplicated events
-            if caller.GetStatus() == caller.Completed:
-                self.invokedCLI = True
-                self.__processNoduleSegmentationCLIResults__(vtkMRMLScalarVolumeNode, noduleIndex, callbackFunction=callbackFunctionWhenFinished)
-            elif caller.GetStatus() == caller.CompletedWithErrors:
-                # TODO: print current parameters with caller.GetParameterDefault()
-                raise Exception("The Nodule Segmentation CLI failed")
+        if caller is not self.__cliNode__ or \
+                caller.GetStatus() not in (caller.Completed, caller.CompletedWithErrors, caller.Cancelled):
+            return
+        self.__releaseCLINode__()       # The event can be invoked several times
+        if caller.GetStatus() == caller.Completed:
+            # The user could have removed the nodule, and its index could have been used for another one
+            isSameNodule = self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex) is fiducialsNode
+            if isSameNodule and self.getThresholdLimits(vtkMRMLScalarVolumeNode, noduleIndex) is not None:
+                self.__processNoduleSegmentationCLIResults__(vtkMRMLScalarVolumeNode, noduleIndex,
+                                                             callbackFunction=callbackFunctionWhenFinished)
+            elif callbackFunctionWhenFailed is not None:
+                callbackFunctionWhenFailed("The program did not return any result" if isSameNodule else None)
+        elif callbackFunctionWhenFailed is not None:
+            cancelled = caller.GetStatus() == caller.Cancelled
+            callbackFunctionWhenFailed(None if cancelled else "{}\n{}".format(caller.GetStatusString(), caller.GetErrorText()))
 
     def __processNoduleSegmentationCLIResults__(self, vtkMRMLScalarVolumeNode, noduleIndex, callbackFunction=None):
         """ Method called once that the CLI has finished the process.
