@@ -292,7 +292,8 @@ class TextureGLRL:
                        rle]  # rle = map(lambda (x,y): [voxelToIndexDict[x],y-1], rle)
 
                 # Increment GLRL matrix counter at coordinates defined by the run-length encoding               
-                P[list(zip(*rle))] += 1
+                # The index must be a tuple (gray levels, lengths). NumPy 1.23 and later read a list as a single array of rows
+                P[tuple(zip(*rle))] += 1
 
         return (P_out)
 
