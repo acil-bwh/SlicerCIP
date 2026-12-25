@@ -461,7 +461,7 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
 
         self.HistogramFreqOption.show()
         for regionTag in CIP_ParenchymaAnalysisLogic.allUniqueRegionTags:
-            if regionTag in self.logic.regionTags:
+            if regionTag in self.logic.regionHists:
                 self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].show()
                 self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].setChecked(True)
 
@@ -711,7 +711,7 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         for value, regionTag in zip(CIP_ParenchymaAnalysisLogic.allRegionValues, CIP_ParenchymaAnalysisLogic.allRegionTags):
             data = data_arr[(datalabel_arr >= value[0]) & (datalabel_arr <= value[1])]
 
-            if data.any():
+            if data.size > 0:
                 mean_data = numpy.mean(data)
                 std_data = numpy.std(data)
                 self.labelStats['LAA%-950', regionTag] = 100.0 * (data < -950).sum() / float(data.size)
@@ -736,15 +736,16 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
                 self.labelStats['Mass',regionTag] = self.mass(data,cubicMMPerVoxel)
                 self.labelStats['Volume', regionTag] = data.size * cubicMMPerVoxel * litersPerCubicMM
 
-                # Compute histograms
+                # Compute histograms. There is no histogram if all the region is over the limit (ex: consolidated lung)
                 data = data[data < -350]
-                binContainers = numpy.arange(data.min(), data.max() + 2)
-                histogram, bins = numpy.histogram(data, bins=binContainers, density=True)
-                self.regionHists_by_region_volume[
-                    regionTag] = histogram * data.size * cubicMMPerVoxel * litersPerCubicMM * 1000
-                self.regionHists[regionTag] = histogram
+                if data.size > 0:
+                    binContainers = numpy.arange(data.min(), data.max() + 2)
+                    histogram, bins = numpy.histogram(data, bins=binContainers, density=True)
+                    self.regionHists_by_region_volume[
+                        regionTag] = histogram * data.size * cubicMMPerVoxel * litersPerCubicMM * 1000
+                    self.regionHists[regionTag] = histogram
 
-                self.regionBins[regionTag] = bins
+                    self.regionBins[regionTag] = bins
 
                 self.regionTags.append(regionTag)
 
@@ -810,6 +811,8 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         if stdDev < 0.0000001:
             kurt = 1
             return kurt
+        if n < 4:
+            return np.nan   # It is not defined
 
         kurt = (n + 1) * n / ((n - 1) * (n - 2) * (n - 3)) * np.sum((obs - meanVal) ** 4) / stdDev ** 4 - 3 * (
                                                                                                               n - 1) ** 2 / (
@@ -837,8 +840,10 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         # contribution in HU interval from -98 and below.
         import numpy as np
         pheno_val = 0.0
-        HU_tmp = data[data < -98].clip(-1000)
+        HU_tmp = data[data < -98]
         if HU_tmp.shape[0] > 0:
+            # (the limit is not valid for unsigned types, but they do not have values in this interval)
+            HU_tmp = HU_tmp.clip(-1000)
             m = (1.21e-3 - 0.93) / (-1000 + 98)
             b = 1.21e-3 + 1000 * m
             pheno_val += np.sum((m * HU_tmp + b) *  cubicMMPerVoxel * 0.001)
@@ -987,7 +992,7 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         plotChartNode.SetYAxisRangeAuto(False)
         plotChartNode.SetYAxisRange(0, 50)
 
-        for regionTag in self.regionTags:
+        for regionTag in self.regionHists:
             if self.freq_by_region_volume:
                 histogram = self.regionHists_by_region_volume[regionTag]
             else:
@@ -1031,7 +1036,7 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
     def ChangeHistogramFrequency(self, histogramsList, byRegionVolume=True):
         plotChartNode = SlicerUtil.getNode('PlotChartNode')
         plotChartNode.RemoveAllPlotSeriesNodeIDs()
-        for regionTag in self.regionTags:
+        for regionTag in self.regionHists:
             if byRegionVolume:
                 plotChartNode.SetYAxisRange(0, 50)
                 histogram = self.regionHists_by_region_volume[regionTag]
