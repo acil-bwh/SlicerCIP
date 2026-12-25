@@ -1,6 +1,7 @@
 import logging, os
 from collections import OrderedDict
 
+import numpy as np
 import vtk, qt, ctk, slicer
 import SimpleITK as sitk
 
@@ -643,6 +644,10 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         (14, 14)  # RLT
         ]
 
+    # Names of the segments of the lung segmentation (the case is ignored), and their values in the labelmap.
+    # When a voxel belongs to several segments, the last one has priority. "other" (trachea, etc.) is not analyzed
+    segmentLabels = (("right lung", 2), ("left lung", 3), ("other", 69))
+
     def __init__(self, CTNode, lungMaskNode, freq_by_region_volume=True):
 
         self.regionTags = [] # Found regions
@@ -935,21 +940,28 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         colorTableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", "__temp__chest_region_colors_basic")
         colorTableNode.SetTypeToUser()
         colorTableNode.HideFromEditorsOff()
-        colorTableNode.SetNumberOfColors(69)
+        colorTableNode.SetNumberOfColors(70)
         colorTableNode.SetColor( 0, "background", 0.0, 0.0, 0.0, 0.0)
         colorTableNode.SetColor( 1, "whole lung", 0.42, 0.38, 0.75, 1.0)
         colorTableNode.SetColor( 2, "right lung", 0.26, 0.64, 0.10, 1.0)
         colorTableNode.SetColor( 3, "left lung",  0.80, 0.11, 0.36, 1.0)
         colorTableNode.SetColor(58, "trachea",    0.49, 0.49, 0.79, 1.0)
-        colorTableNode.NamesInitialisedOn()
+        colorTableNode.SetColor(69, "other",      0.50, 0.68, 0.50, 1.0)
         labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "__temp__" + segmentationNode.GetName() + "_LabelMap")
-        segmentIdList = ["right lung", "left lung", "other"]
-        # Segment ids must be converted into a vtkStringArray to be used in ExportSegmentsToLabelmapNode
-        segmentIds = vtk.vtkStringArray()
-        for segmentId in segmentIdList:
-          segmentIds.InsertNextValue(segmentId)
-        slicer.modules.segmentations.logic().ExportSegmentsToLabelmapNode(segmentationNode, segmentIds, labelmapNode, \
-            CTNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY, colorTableNode)
+        # The value of each segment is explicit, so it does not depend on the ID of the segment or on how the name was written
+        array = np.zeros(slicer.util.arrayFromVolume(CTNode).shape, np.int16)
+        for segmentName, label in self.segmentLabels:
+            segmentID = segmentationNode.GetSegmentation().GetSegmentIdBySegmentName(segmentName)
+            if not segmentID:
+                raise ValueError("The segmentation {} does not have the segment '{}'".format(segmentationNode.GetName(), segmentName))
+            array[slicer.util.arrayFromSegmentBinaryLabelmap(segmentationNode, segmentID, CTNode) > 0] = label
+        slicer.util.updateVolumeFromArray(labelmapNode, array)
+        ijkToRAS = vtk.vtkMatrix4x4()
+        CTNode.GetIJKToRASMatrix(ijkToRAS)
+        labelmapNode.SetIJKToRASMatrix(ijkToRAS)
+        labelmapNode.SetAndObserveTransformNodeID(CTNode.GetTransformNodeID())
+        labelmapNode.CreateDefaultDisplayNodes()
+        labelmapNode.GetDisplayNode().SetAndObserveColorNodeID(colorTableNode.GetID())
         return labelmapNode, colorTableNode
 
     def deleteLabelNode(self):
