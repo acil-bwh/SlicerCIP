@@ -211,7 +211,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.mipFrame.setFrameStyle(0x0002 | 0x0010)
         self.mipFrame.lineWidth = 2
         self.mipFrame.visible = False
-        self.mipFrame.setStyleSheet("background-color: #EEEEEE")
         self.caseSelectorLayout.addWidget(self.mipFrame, row, 0, 1, 4)
 
         self.mipLayout = qt.QVBoxLayout(self.mipFrame)
@@ -693,7 +692,12 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.otherRadiusCheckbox.setVisible(True)
             self.otherRadiusShowSphereRadioButton.setVisible(True)
 
-        #self.progressBar.visible = self.distanceLevelSlider.enabled
+        # The results of the segmentation algorithm are not volumes that can be analyzed
+        levelSets = self.logic.getAllAlgorithmSegmentationIDs()
+        proxyModel = self.inputVolumeSelector.sortFilterProxyModel()
+        if sorted(proxyModel.hiddenNodeIDs) != sorted(levelSets):
+            proxyModel.hiddenNodeIDs = levelSets
+
         self.saveSeedsButton.visible = self.loadSeedsButton.visible = self.__evaluateSegmentationModeOn__
         self.reportsWidget.enableSaveButton(self.__evaluateSegmentationModeOn__)
         # Show the radiomics the moment there is a labelmap for any of the nodules
@@ -1313,7 +1317,13 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """ Input volume selector changed. Create a new fiducials node if it doesn't exist yet
         @param node: selected node
         """
-        if node is not None:
+        if node is None:
+            # Do not display the nodules of the previous volume
+            self.nodulesComboBox.blockSignals(True)
+            self.nodulesComboBox.clear()
+            self.nodulesComboBox.blockSignals(False)
+            self.logic.hideAllNodules()
+        else:
             # Get the associated hierarchy item associated to this volume.
             shNode = self.logic.shSceneNode
             subjectHierarchyItem = shNode.GetItemByDataNode(node)
@@ -1994,6 +2004,14 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @return: scalar node or None
         """
         return self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.ALGORITHM_SEGMENTATION)
+
+    def getAllAlgorithmSegmentationIDs(self):
+        """ Get the ids of the results of the segmentation algorithm for the nodules of all the volumes
+        @return: list of node ids
+        """
+        role = self.REFERENCE_PREFIX + self.ALGORITHM_SEGMENTATION
+        nodes = [node.GetNodeReference(role) for node in SlicerUtil.getNodesByClass("vtkMRMLMarkupsFiducialNode")]
+        return [node.GetID() for node in nodes if node is not None]
 
     def setNthAlgorithmSegmentationNode(self, vtkMRMLScalarVolumeNode, noduleIndex, node):
         """
