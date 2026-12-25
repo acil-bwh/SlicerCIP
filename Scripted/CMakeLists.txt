@@ -6,20 +6,22 @@ set(modules
   CIP_AVRatio
   CIP_InteractiveLobeSegmentation
   CIP_ParenchymaAnalysis
-  # The panel cannot be built: it needs the old Editor module, which Slicer 5 replaced with the Segment Editor
-  #CIP_BodyComposition
+  CIP_BodyComposition
   CIP_CalciumScoring
   CIP_LesionModel
   CIP_MIPViewer
   CIP_PAARatio
   CIP_PointsLabelling
+  # It imports CIP_PointsLabelling
   CIP_ParenchymaSubtypeTraining
-  # The panel cannot be built: it needs the old Editor module, like CIP_BodyComposition
-  #CIP_ParenchymaSubtypeTrainingLabelling
-  # They observe a Markups event that Slicer 5 removed and fail as soon as a volume is loaded.
-  # The areas computed by the optimized version have to be checked before anybody uses it.
+  # It imports CIP_ParenchymaSubtypeTraining
+  CIP_ParenchymaSubtypeTrainingLabelling
+  # Not ported to Slicer 5. Both observe a Markups event that does not exist any more, so they fail as soon as there is a volume in
+  # the scene. After that error there are others that are not displayed: the measurements are not updated when a point is moved, and the
+  # areas (and the radii) of the optimized version are wrong. They have to be checked with a phantom before anybody uses these modules
   #CIP_TracheaStentPlanning
   #CIP_TracheaStentPlanningOptimized
+  CIP_RibAnalysis
   CIP_RVLVRatio
   CIP_Calibration
   )
