@@ -1,5 +1,6 @@
 import os
 import re
+import tempfile
 import logging
 import numpy as np
 import vtk
@@ -772,3 +773,341 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         tableNode.Modified()
         logging.info("Results table populated")
+
+#
+# CIP_RibAnalysisTest
+#
+
+class CIP_RibAnalysisTest(ScriptedLoadableModuleTest):
+    """Tests with synthetic ribs. Each voxel is 0.5 x 0.8 x 2.5 = 1 mm3, so 0.001 cm3.
+
+    Densities used in the tests (g/cm3), calculated by hand with the formulas of CIP_RibAnalysisLogic.mass:
+        0 HU:    1.018
+        200 HU:  1.017 + 0.592 * 0.2 = 1.1354
+        1000 HU: 1.017 + 0.592 = 1.609
+    """
+    # Number of voxels of the left and right ribs
+    VOXELS = {"left": 10, "right": 30}
+
+    def __init__(self, *args, **kwargs):
+        ScriptedLoadableModuleTest.__init__(self, *args, **kwargs)
+        self.skipped = []
+
+    def setUp(self):
+        slicer.mrmlScene.Clear(0)
+        self.logic = CIP_RibAnalysisLogic()
+
+    def tearDown(self):
+        self.logic.setAnnotation3D("")
+        slicer.mrmlScene.Clear(0)
+
+    # Helpers
+    def _createCase(self, ribs, name="CT", otherSegments=()):
+        """Create a CT and a segmentation
+        :param ribs: dictionary (side, level) -> HU, with side "left" or "right"
+        :param otherSegments: names of other segments
+        :return: tuple (volume node, segmentation node)
+        """
+        shape = (30, 20, 60)
+        voxels = np.full(shape, -800, np.int16)
+        masks = {}
+        for (side, level), hu in ribs.items():
+            mask = np.zeros(shape, np.uint8)
+            start = 5 if side == "left" else 25
+            mask[2 * level, 10, start:start + self.VOXELS[side]] = 1
+            voxels[mask > 0] = hu
+            masks[f"rib_{side}_{level}"] = mask
+        for i, segmentName in enumerate(otherSegments):
+            mask = np.zeros(shape, np.uint8)
+            mask[5:8, 2, 5 * i:5 * i + 4] = 1
+            masks[segmentName] = mask
+        # The usual orientation of the axial images (LPS)
+        ijkToRAS = np.array([[-0.5, 0, 0, 12], [0, -0.8, 0, 34], [0, 0, 2.5, -56], [0, 0, 0, 1]])
+        volume = slicer.util.addVolumeFromArray(voxels, ijkToRAS=ijkToRAS, name=name)
+        segmentation = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"{name} segmentation")
+        segmentation.CreateDefaultDisplayNodes()
+        segmentation.SetReferenceImageGeometryParameterFromVolumeNode(volume)
+        for segmentName, mask in masks.items():
+            segmentId = segmentation.GetSegmentation().AddEmptySegment(segmentName, segmentName)
+            slicer.util.updateSegmentBinaryLabelmapFromArray(mask, segmentation, segmentId, volume)
+        return volume, segmentation
+
+    def _createAllRibs(self):
+        """All the ribs have 200 HU in the left and 1000 HU in the right, but the levels 1 and 12, that have 0 HU"""
+        return {(side, level): 0 if level in (1, 12) else hu
+                for level in range(1, 13) for side, hu in (("left", 200), ("right", 1000))}
+
+    def _analyze(self, volume, segmentation):
+        table = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode")
+        self.logic.analyzeRibs(segmentation, volume, table)
+        return table
+
+    def _getRows(self, tableNode):
+        """Return a dictionary: name of the row -> dictionary with the value of each column"""
+        table = tableNode.GetTable()
+        columns = [table.GetColumn(i) for i in range(table.GetNumberOfColumns())]
+        rows = [{column.GetName(): column.GetValue(i) for column in columns} for i in range(table.GetNumberOfRows())]
+        return {row["Rib"]: row for row in rows}
+
+    def _checkRow(self, row, volume, mass, density, hu, values, count):
+        self.assertAlmostEqual(row["Volume (cm³)"], volume, 6)
+        self.assertAlmostEqual(row["Mass (g)"], mass, 6)
+        self.assertAlmostEqual(row["Density (g/cm³)"], density, 5)
+        self.assertAlmostEqual(row["Mean HU"], hu, 3)
+        self.assertEqual(row["Values"], values)
+        self.assertEqual(row["Ribs"], count)
+
+    def _getChart(self, viewTag):
+        """Return (title, {name of the series: values}) of the chart displayed in a plot view, or None"""
+        chart = slicer.mrmlScene.GetSingletonNode(viewTag, "vtkMRMLPlotViewNode").GetPlotChartNode()
+        if chart is None:
+            return None
+        series = {}
+        for i in range(chart.GetNumberOfPlotSeriesNodes()):
+            node = chart.GetNthPlotSeriesNode(i)
+            column = node.GetTableNode().GetTable().GetColumnByName(node.GetYColumnName())
+            series[node.GetName()] = [column.GetValue(j) for j in range(column.GetNumberOfTuples())]
+        return chart.GetTitle(), series
+
+    def _getAnnotation(self):
+        return slicer.app.layoutManager().threeDWidget(0).threeDView().cornerAnnotation().GetText(2) or ""
+
+    def _hasViews(self):
+        if slicer.app.layoutManager() is None:
+            reason = "charts, 3D view and panel (there is no main window)"
+            if reason not in self.skipped:
+                self.skipped.append(reason)
+            return False
+        return True
+
+    # Tests
+    def test_mass(self):
+        """Mass of single voxels in all the intervals of the conversion from HU"""
+        expected = {
+            -1200: 0.00121,     # It is clipped to -1000
+            -1000: 0.00121,
+            -549: 0.465605,     # Middle point between (-1000, 0.00121) and (-98, 0.93)
+            -98: 0.930486,      # 1.018 - 0.893 * 0.098
+            0: 1.018,
+            18: 1.034074,       # 1.018 + 0.893 * 0.018
+            100: 1.1199,        # 1.003 + 1.169 * 0.1
+            200: 1.1354,
+            1000: 1.609
+        }
+        for hu, density in expected.items():
+            # Voxel of 2 mm3 = 0.002 cm3
+            self.assertAlmostEqual(self.logic.mass(np.array([hu], np.int16), 2.0), density * 0.002, 9, f"{hu} HU")
+        total = self.logic.mass(np.array(list(expected), np.int16), 1000.0)
+        self.assertAlmostEqual(total, sum(expected.values()), 6)
+
+    def test_ribNames(self):
+        expected = {
+            "rib_left_1": ("L", 1), "rib_right_12": ("R", 12), "Left 1st rib": ("L", 1), "Right 2nd rib": ("R", 2),
+            "LeftRib5": ("L", 5), "rib5_left": ("L", 5), "rib_left_2_copy": ("L", 2), "T10 left rib 3": ("L", 3),
+            "Contribution left 5": None, "rib_left_13": None, "rib_left_120": None, "rib_left": None, "rib_3": None,
+            "lung_upper_lobe_left": None, "vertebrae_T1": None, "": None
+        }
+        for name, rib in expected.items():
+            self.assertEqual(self.logic._segmentToRib("Segment_1", name), rib, name)
+            self.assertEqual(self.logic._segmentToRib(name, "Segment_1"), rib, name)
+        # The name has priority, but only if it is a rib
+        self.assertEqual(self.logic._segmentToRib("rib_left_3", "rib_left_4"), ("L", 4))
+        self.assertEqual(self.logic._segmentToRib("rib_left_3", "Third rib"), ("L", 3))
+
+    def test_valuesOfTheTable(self):
+        volume, segmentation = self._createCase(self._createAllRibs(), otherSegments=["lung_left"])
+        table = self._analyze(volume, segmentation)
+        rows = self._getRows(table)
+        self.assertEqual(list(rows), [f"Rib Level {i}" for i in range(1, 13)] + [
+            "True Rib Region (avg)", "False Rib Region (avg)", "Floating Rib Region (avg)", "ALL RIBS (total)"])
+        self.assertEqual(rows["Rib Level 4"]["TS Label"], "95/107")
+
+        # Left: 10 voxels of 200 HU = 0.011354 g. Right: 30 voxels of 1000 HU = 0.04827 g
+        level = (0.02, 0.029812, 1.3722, 600)
+        self._checkRow(rows["Rib Level 1"], 0.02, 0.02036, 1.018, 0, "Mean of left and right", "2 of 2")
+        self._checkRow(rows["Rib Level 4"], *level, "Mean of left and right", "2 of 2")
+        self._checkRow(rows["True Rib Region (avg)"], *level, "Mean per rib", "12 of 12")
+        self._checkRow(rows["False Rib Region (avg)"], *level, "Mean per rib", "6 of 6")
+        # Mass: (0.011354 + 0.04827 + 0.01018 + 0.03054) / 4. Density: (1.1354 + 1.609 + 1.018 + 1.018) / 4
+        self._checkRow(rows["Floating Rib Region (avg)"], 0.02, 0.025086, 1.1951, 300, "Mean per rib", "4 of 4")
+        # Mass: 10 levels of 0.059624 and 2 of 0.04072. Density: 0.67768 / 0.48. HU: 10 * 32000 / 480
+        self._checkRow(rows["ALL RIBS (total)"], 0.48, 0.67768, 1.4118333, 666.66667, "Total", "24 of 24")
+
+        # The same results in a second run
+        self.logic.analyzeRibs(segmentation, volume, table)
+        self.assertEqual(self._getRows(table), rows)
+
+    def test_missingSide(self):
+        ribs = self._createAllRibs()
+        del ribs[("left", 5)]
+        del ribs[("right", 9)]
+        volume, segmentation = self._createCase(ribs)
+        table = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode")
+        metrics = self.logic.analyzeRibs(segmentation, volume, table)
+        rows = self._getRows(table)
+        self._checkRow(rows["Rib Level 5"], 0.03, 0.04827, 1.609, 1000, "Right only", "1 of 2")
+        self._checkRow(rows["Rib Level 9"], 0.01, 0.011354, 1.1354, 200, "Left only", "1 of 2")
+        self.assertEqual(rows["True Rib Region (avg)"]["Ribs"], "11 of 12")
+        self.assertEqual(rows["ALL RIBS (total)"]["Ribs"], "22 of 24")
+        self.assertEqual(self.logic.getSingleSideLevels(metrics), ["5 (right)", "9 (left)"])
+
+    def test_renamedAndRepeatedRibs(self):
+        # The numbering was corrected in the names. The IDs are still the old ones
+        volume, segmentation = self._createCase({("left", 3): 200, ("left", 4): 1000},
+                                                otherSegments=["Contribution left 3"])
+        segments = segmentation.GetSegmentation()
+        segments.GetSegment("rib_left_3").SetName("rib_left_4")
+        segments.GetSegment("rib_left_4").SetName("rib_left_3")
+        rows = self._getRows(self._analyze(volume, segmentation))
+        self.assertAlmostEqual(rows["Rib Level 3"]["Mean HU"], 1000, 3)
+        self.assertAlmostEqual(rows["Rib Level 4"]["Mean HU"], 200, 3)
+
+        segments.GetSegment("rib_left_4").SetName("rib_left_4 copy")
+        with self.assertRaisesRegex(ValueError, "both the left rib 4"):
+            self._analyze(volume, segmentation)
+
+    def test_segmentationIsNotModified(self):
+        volume, segmentation = self._createCase(self._createAllRibs(), otherSegments=["lung_left"])
+        display = segmentation.GetDisplayNode()
+        display.SetSegmentVisibility3D("rib_left_4", False)
+        display.SetVisibility3D(False)
+
+        def getState():
+            segments = segmentation.GetSegmentation()
+            return [display.GetVisibility3D(), segments.ContainsRepresentation("Closed surface")] + [
+                (i, segments.GetSegment(i).GetColor(), display.GetSegmentVisibility(i), display.GetSegmentVisibility3D(i),
+                 tuple(display.GetSegmentOverrideColor(i)[j] for j in range(3))) for i in segments.GetSegmentIDs()]
+
+        state = getState()
+        table = self._analyze(volume, segmentation)
+        self.assertEqual(getState(), state)
+
+        # The ribs are displayed with another node, which is used again in the next analysis
+        self.logic.analyzeRibs(segmentation, volume, table)
+        nodes = [n for n in slicer.util.getNodesByClass("vtkMRMLSegmentationNode") if n is not segmentation]
+        self.assertEqual(len(nodes), 1)
+        ribs = nodes[0].GetSegmentation()
+        self.assertEqual(ribs.GetNumberOfSegments(), 24)
+        self.assertGreater(ribs.GetSegment("rib_left_4").GetRepresentation("Closed surface").GetNumberOfPoints(), 0)
+        for actual, expected in ((ribs.GetSegment("rib_left_4").GetColor(), (0.2, 0.4, 0.85)),
+                                 (ribs.GetSegment("rib_left_1").GetColor(), (0.7, 0.7, 0.7))):
+            np.testing.assert_allclose(actual, expected, atol=1e-3)
+        with self.assertRaisesRegex(ValueError, "original segmentation"):
+            self.logic.analyzeRibs(nodes[0], volume, table)
+
+    def test_staleResults(self):
+        """The results of a case are not displayed with the next one"""
+        if not self._hasViews():
+            return
+        self._analyze(*self._createCase(self._createAllRibs(), "First"))
+        title, series = self._getChart("PlotView1")
+        self.assertIn("First", title)
+        np.testing.assert_allclose(series["Floating Rib Region"], [0, 0, 1.1951], atol=1e-5)
+        self.assertIn("First", self._getAnnotation())
+        self.assertIn("12 of 12 ribs: 1.3722 g/cm³", self._getAnnotation())
+
+        # There are no regions in the second case
+        table = self._analyze(*self._createCase({("left", 1): 200}, "Second"))
+        self.assertIn("Second", table.GetAttribute(CIP_RibAnalysisLogic.SOURCE_ATTRIBUTE))
+        self.assertIsNone(self._getChart("PlotView1"))
+        self.assertIsNone(self._getChart("PlotView2"))
+        self.assertEqual(self._getAnnotation(), "")
+
+    def test_closeScene(self):
+        if not self._hasViews():
+            return
+        self._analyze(*self._createCase(self._createAllRibs(), "First"))
+        slicer.mrmlScene.Clear(0)
+        # These tables get the IDs that the ones of the charts had
+        for i in range(10):
+            slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", "Table of the user")
+        self._analyze(*self._createCase(self._createAllRibs(), "Second"))
+        for viewTag, title, values in (("PlotView1", "Mean Density of the Ribs - Second", (1.3722, 1.3722, 1.1951)),
+                                       ("PlotView2", "Mean Mass per Rib - Second", (0.029812, 0.029812, 0.025086))):
+            chart = self._getChart(viewTag)
+            self.assertEqual(chart[0], title)
+            self.assertEqual(list(chart[1]), [region for region, levels in RIB_REGIONS])
+            for i, series in enumerate(chart[1].values()):
+                np.testing.assert_allclose(series, [values[i] if j == i else 0 for j in range(3)], atol=1e-5)
+
+    def test_wrongInputs(self):
+        volume, segmentation = self._createCase({}, otherSegments=["lung_left"])
+        with self.assertRaisesRegex(ValueError, "has no rib segments"):
+            self._analyze(volume, segmentation)
+        volume, segmentation = self._createCase({("left", 1): 200})
+        volume.SetOrigin(5000, 0, 0)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self._analyze(volume, segmentation)
+
+    def test_saveScene(self):
+        """The results are the same after saving and loading the scene, and its nodes are used again"""
+        table = self._analyze(*self._createCase(self._createAllRibs(), "Case A; 100%"))
+        rows, source = self._getRows(table), table.GetAttribute(CIP_RibAnalysisLogic.SOURCE_ATTRIBUTE)
+        table.SetName("Saved results")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "ribs.mrb")
+            self.assertTrue(slicer.util.saveScene(path))
+            slicer.mrmlScene.Clear(0)
+            slicer.util.loadScene(path)
+        table = slicer.util.getNode("Saved results")
+        self.assertEqual(table.GetAttribute(CIP_RibAnalysisLogic.SOURCE_ATTRIBUTE), source)
+        loadedRows = self._getRows(table)
+        self.assertEqual(list(loadedRows), list(rows))
+        for name, row in rows.items():
+            self.assertEqual(list(loadedRows[name]), list(row))
+            for column, value in row.items():
+                if isinstance(value, float):
+                    # The files have 6 digits
+                    self.assertAlmostEqual(loadedRows[name][column] / (value or 1), 1 if value else 0, 4, f"{name}, {column}")
+                else:
+                    self.assertEqual(loadedRows[name][column], value)
+        count = slicer.mrmlScene.GetNumberOfNodes()
+        self.logic.analyzeRibs(slicer.util.getNode("Case A; 100% segmentation"), slicer.util.getNode("Case A; 100%"), table)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodes(), count)
+
+    def test_panel(self):
+        if not self._hasViews():
+            return
+        slicer.util.selectModule("CIP_RibAnalysis")
+        widget = slicer.modules.cip_ribanalysis.widgetRepresentation().self()
+        self.assertFalse(widget.ui.analyzeButton.enabled)
+        self.assertIn("CT volume", widget.ui.analyzeButton.toolTip)
+
+        volume, segmentation = self._createCase(self._createAllRibs())
+        labelmap = slicer.modules.volumes.logic().CreateAndAddLabelVolume(volume, "labelmap")
+        widget.ui.ctInputSelector.setCurrentNode(labelmap)
+        self.assertIsNot(widget.ui.ctInputSelector.currentNode(), labelmap)
+        widget.ui.ctInputSelector.setCurrentNode(volume)
+        widget.ui.ribSegmentationSelector.setCurrentNode(segmentation)
+        self.assertTrue(widget.ui.analyzeButton.enabled)
+        widget.ui.analyzeButton.click()
+        table = widget.ui.outputTableSelector.currentNode()
+        self.assertAlmostEqual(self._getRows(table)["ALL RIBS (total)"]["Mass (g)"], 0.67768, 6)
+        self.assertIs(widget.ui.resultsTableView.mrmlTableNode(), table)
+        self.assertIn("CT segmentation", widget.ui.resultsSourceLabel.text)
+        self.assertEqual(widget.ui.analyzeButton.text, "Analyze")
+
+        # The text of the 3D view is only for this module
+        self.assertIn("1.3722", self._getAnnotation())
+        slicer.util.selectModule("Data")
+        self.assertEqual(self._getAnnotation(), "")
+        slicer.util.selectModule("CIP_RibAnalysis")
+        self.assertIn("1.3722", self._getAnnotation())
+
+        # An analysis that fails does not leave an empty table or change the previous one
+        rows = self._getRows(table)
+        tableCount = slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLTableNode")
+        noRibs = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "No ribs")
+        widget.ui.ribSegmentationSelector.setCurrentNode(noRibs)
+        widget.ui.outputTableSelector.setCurrentNode(None)
+        self.assertIsNone(widget.ui.outputTableSelector.currentNode())
+        self.assertEqual(widget.ui.resultsSourceLabel.text, "")
+        widget.ui.analyzeButton.click()
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLTableNode"), tableCount)
+        self.assertEqual(self._getRows(table), rows)
+        self.assertTrue(widget.ui.analyzeButton.enabled)
+
+        slicer.mrmlScene.Clear(0)
+        self.assertFalse(widget.ui.analyzeButton.enabled)
+        self.assertEqual(self._getAnnotation(), "")
+        self.assertIsNone(widget.ui.resultsTableView.mrmlTableNode())
