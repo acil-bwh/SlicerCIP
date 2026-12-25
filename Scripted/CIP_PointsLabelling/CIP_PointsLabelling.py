@@ -152,13 +152,14 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
 
         # Save results directory button
-        defaultPath = os.path.join(SlicerUtil.getSettingsDataFolder(self.moduleName), "results")     # Assign a default path for the results
-        path = SlicerUtil.settingGetOrSetDefault(self.moduleName, "SaveResultsDirectory", defaultPath)
+        path, previousPath = SlicerUtil.getResultsDirectory(self.moduleName)
         self.saveResultsDirectoryButton = ctk.ctkDirectoryButton()
         self.saveResultsDirectoryButton.directory = path
         self.saveResultsDirectoryButton.setMaximumWidth(375)
         self.mainLayout.addWidget(self.saveResultsDirectoryButton, 4, 1, 1, 2)
         self.saveResultsDirectoryButton.connect("directoryChanged (QString)", self.__onSaveResultsDirectoryChanged__)
+        if previousPath:
+            slicer.util.infoDisplay("The results will be saved in {}.\nThe files saved before are still in {}".format(path, previousPath))
 
 
         #####
