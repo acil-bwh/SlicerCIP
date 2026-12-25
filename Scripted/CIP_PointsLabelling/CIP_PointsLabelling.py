@@ -667,18 +667,11 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         :param volumeNode: Volume (scalar node)
         :param fileName: full path of the file to load the fiducials where
         """
-        with open(fileName, "r") as f:
-            xml = f.read()
-
-        if self.currentVolumeId is None:
-            self.currentVolumeId = volumeNode.GetID()
-        geometryTopologyData = gtd.GeometryTopologyData.from_xml(xml)
-        self.geometryTopologyDataObjects[volumeNode.GetID()] = geometryTopologyData
+        geometryTopologyData = self.readXmlFile(fileName)
+        # Read everything before adding any point, so that a file with errors is not loaded partially
+        points = []
         for point in geometryTopologyData.points:
-            # Get the fiducials list based on the type list. The active list does not change, because it is the one of the types
-            # that are selected in the GUI
             typesList = self.getTypesListFromXmlPoint(point)
-            fidListNode = self.getOrCreateFiducialsListNode(volumeNode, typesList)
             # Check if the coordinate system is RAS (and make the corresponding transform otherwise)
             if geometryTopologyData.coordinate_system == geometryTopologyData.LPS:
                 coord = Util.lps_to_ras(point.coordinate)
@@ -687,10 +680,82 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             else:
                 # Try default mode (RAS)
                 coord = point.coordinate
+            # The file is always saved in LPS. The id, date and user of the point are found by its coordinates
+            point.coordinate = Util.ras_to_lps(coord)
+            points.append((point, typesList, coord, self.getMarkupLabel(typesList)))
+        if geometryTopologyData.coordinate_system != geometryTopologyData.LPS and geometryTopologyData.bounding_boxes:
+            logging.warning("The bounding boxes of {} will not be saved, because their coordinates are not LPS".format(fileName))
+            geometryTopologyData.bounding_boxes = []
+
+        # Do not duplicate the points that are already in the scene (ex: if the same file is loaded twice)
+        def getKey(description, coord):
+            # The files have 6 significant digits
+            return (description,) + tuple("{:g}".format(c + 0.0) for c in coord)
+
+        previousPoints = set(getKey(point[0], point[1:]) for point in self._getPoints_(volumeNode))
+        for point, typesList, coord, label in points:
+            description = self.getPointDescription(typesList)
+            if getKey(description, coord) in previousPoints:
+                continue
+            # Get the fiducials list based on the type list. The active list does not change, because it is the one of the types
+            # that are selected in the GUI
+            fidListNode = self.getOrCreateFiducialsListNode(volumeNode, typesList)
             # Add the fiducial. The observer sets the types of the list, but the point can also have a subtype
             i = fidListNode.AddControlPoint(coord[0], coord[1], coord[2])
-            fidListNode.SetNthControlPointDescription(i, self.getPointDescription(typesList))
-            fidListNode.SetNthControlPointLabel(i, self.getMarkupLabel(typesList))
+            fidListNode.SetNthControlPointDescription(i, description)
+            fidListNode.SetNthControlPointLabel(i, label)
+
+        if self.currentVolumeId is None:
+            self.currentVolumeId = volumeNode.GetID()
+        previousData = self.geometryTopologyDataObjects.get(volumeNode.GetID())
+        if previousData is not None:
+            self._mergeStructures_(previousData, geometryTopologyData)
+        else:
+            self.geometryTopologyDataObjects[volumeNode.GetID()] = geometryTopologyData
+        if not previousPoints:
+            # There are not any changes
+            self.savedPoints[volumeNode.GetID()] = self._getPoints_(volumeNode)
+
+    @staticmethod
+    def readXmlFile(fileName):
+        """ Read a xml file, including the ones saved by the first versions, where the structures did not have an id
+        :param fileName: full path of the file
+        :return: GeometryTopologyData object
+        """
+        with open(fileName, "rb") as f:
+            content = f.read()
+        try:
+            xml = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # Previous versions used the encoding of the system in Windows
+            xml = content.decode("latin-1")
+        root = et.fromstring(xml)
+        structures = root.findall("Point") + root.findall("BoundingBox")
+        lastId = max([int(structure.findtext("Id")) for structure in structures if structure.findtext("Id")], default=0)
+        for structure in structures:
+            if not structure.findtext("Id"):
+                lastId += 1
+                for node in structure.findall("Id"):
+                    structure.remove(node)
+                et.SubElement(structure, "Id").text = str(lastId)
+        return gtd.GeometryTopologyData.from_xml(et.tostring(root, encoding="unicode"))
+
+    @staticmethod
+    def _mergeStructures_(data, newData):
+        """ Add to a GeometryTopologyData object the structures of another one. The ids are changed only if they are already used """
+        hashTable = data.get_hashtable()
+        ids = set(structure.id for structure in data.points + data.bounding_boxes)
+        nextId = max([data.seed_id, newData.seed_id])
+        for structures, newStructures in ((data.points, newData.points), (data.bounding_boxes, newData.bounding_boxes)):
+            for structure in newStructures:
+                if structure.get_hash() in hashTable:
+                    continue
+                if structure.id in ids:
+                    structure.__id__ = nextId
+                    nextId += 1
+                ids.add(structure.id)
+                structures.append(structure)
+        data.seed_id = nextId
 
     def getPointMetadataFromFiducialDescription(self, description):
         """
@@ -715,6 +780,8 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         #fileName = volume.GetName() + Util.file_conventions_extensions[self._xmlFileExtensionKey_]
         #localFilePath = os.path.join(directory, fileName)
 
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the transform of the volume (if any) is not applied. The points and the matrix are
+        # consistent only if the volume is not transformed
         # Iterate over all the fiducials list nodes
         pos = [0,0,0]
         geometryTopologyData = gtd.GeometryTopologyData()
@@ -723,17 +790,21 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         matrix = Util.get_lps_to_ijk_transformation_matrix(volume)
         geometryTopologyData.lps_to_ijk_transformation_matrix = Util.convert_vtk_matrix_to_list(matrix)
         # Save spacing and origin of the volume
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the origin is written in RAS, although the coordinate system of the file is LPS
         geometryTopologyData.origin = volume.GetOrigin()
         geometryTopologyData.spacing = volume.GetSpacing()
         geometryTopologyData.dimensions = volume.GetImageData().GetDimensions()
 
         # Get the hashtable and seed from previously loaded GeometryTopologyData object (if available)
         previousData = self.geometryTopologyDataObjects.get(volume.GetID())
-        if previousData is None:
-            hashTable = {}
-        else:
-            hashTable = previousData.get_hashtable()
+        hashTable = {}
+        if previousData is not None:
+            # There can be several points with the same position and types. Each one keeps its own id
+            for structure in previousData.points:
+                hashTable.setdefault(structure.get_hash(), []).append(structure)
             geometryTopologyData.seed_id = previousData.seed_id
+            # The module does not modify the bounding boxes, but they are kept in the file
+            geometryTopologyData.bounding_boxes = list(previousData.bounding_boxes)
 
         # Get a timestamp that will be used for all the points
         timestamp = gtd.GeometryTopologyData.get_timestamp()
@@ -755,11 +826,12 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
                 lps_coords = Util.ras_to_lps(list(pos))
                 p = gtd.Point(pointMetadata[0], pointMetadata[1], pointMetadata[2], lps_coords, description=pointMetadata[3])
                 key = p.get_hash()
-                if key in hashTable:
+                if hashTable.get(key):
                     # Add previously existing point
-                    geometryTopologyData.add_point(hashTable[key], fill_auto_fields=False)
+                    geometryTopologyData.add_point(hashTable[key].pop(0), fill_auto_fields=False)
                 else:
                     # Add a new point with a precalculated timestamp
+                    # KNOWN ISSUE (see Docs/KnownIssues.md): the names of the user and the computer are also written
                     geometryTopologyData.add_point(p, fill_auto_fields=True)
                     p.timestamp = timestamp
 
@@ -839,7 +911,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         """
         if not os.path.isfile(fileName):
             return True
-        data = gtd.GeometryTopologyData.from_xml_file(fileName)
+        data = self.readXmlFile(fileName)
         if data.dimensions is not None and list(data.dimensions) != list(volumeNode.GetImageData().GetDimensions()):
             return False
         if data.lps_to_ijk_transformation_matrix is None:

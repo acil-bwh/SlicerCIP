@@ -331,10 +331,16 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         subtype = geometryTopologyDataPoint.chest_type
         if subtype in list(self.params.mainTypes.keys()):
             # Main type. The subtype will be "Any"
+            # KNOWN ISSUE (see Docs/KnownIssues.md): 86 is the code of the main type "Nodule" and also of the subtype "Nodule" of ILD.
+            # The file has only one code, so an ILD nodule is always loaded as a Nodule
             mainType = subtype
             subtype = 0
         else:
             mainType = self.params.getMainTypeForSubtype(subtype)
+            if mainType is None:
+                # Code that is not used in this version. Keep it, so that the file does not change when it is saved
+                mainType = subtype
+                subtype = 0
 
         return (mainType, subtype, geometryTopologyDataPoint.chest_region, geometryTopologyDataPoint.feature_type)
 

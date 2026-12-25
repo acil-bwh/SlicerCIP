@@ -217,9 +217,11 @@ class SubtypingParameters(object):
 
     def getMainTypeAbbreviation(self, typeId):
         """ Get the abbreviation for this type
-        :param typeId: main type id
+        :param typeId: main type id. It can be a code that is not used in this version (ex: old xml files)
         :return: string
         """
+        if typeId not in self.mainTypes:
+            return "Type {}".format(typeId)
         return self.mainTypes[typeId][1]
 
     def getMainTypeColor(self, typeId):
@@ -296,6 +298,8 @@ class SubtypingParameters(object):
         """
         if regionId == 0:
             return ""
+        if regionId not in self.__regions__:
+            return "Region {}".format(regionId)
         return self.__regions__[regionId][1]
 
 
@@ -311,6 +315,8 @@ class SubtypingParameters(object):
         """ Get the abbreviation for this artifact.
             :return: string
         """
+        if artifactId not in self.artifacts:
+            return "Feature {}".format(artifactId)
         return self.artifacts[artifactId][1]
 
 
@@ -321,6 +327,8 @@ class SubtypingParameters(object):
         """
         if artifactId != 0:
             return (1, 0, 0)       # Mark all artifacts as red
+        if typeId not in self.mainTypes:
+            return (0.5, 0.5, 0.5)
         return self.getMainTypeColor(typeId)
 
     def createColormapNode(self, colormapName):
