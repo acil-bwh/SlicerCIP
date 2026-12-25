@@ -158,9 +158,13 @@ class CIP_ParenchymaSubtypeTrainingWidget(CIP_PointsLabellingWidget):
         self.subtypesRadioButtonGroup.buttons()[0].setChecked(True)
 
         # Set the correct state for fiducials
+        self.activateSelectedTypes()
+
+    def activateSelectedTypes(self):
+        """ Overriden. Activate the list that corresponds to the types that are selected in the GUI """
         if self.currentVolumeLoaded is not None:
-            typesList = (self.typesRadioButtonGroup.checkedId(), self.subtypesRadioButtonGroup.checkedId()
-                         , self.regionsRadioButtonGroup.checkedId(), self.artifactsRadioButtonGroup.checkedId())
+            typesList = (self.typesRadioButtonGroup.checkedId(), self.subtypesRadioButtonGroup.checkedId(),
+                         self.regionsRadioButtonGroup.checkedId(), self.artifactsRadioButtonGroup.checkedId())
             self.logic.setActiveFiducialsListNode(self.currentVolumeLoaded, typesList)
 
     # def _getColorTable_(self):
@@ -199,11 +203,7 @@ class CIP_ParenchymaSubtypeTrainingWidget(CIP_PointsLabellingWidget):
         :param button:
         :return:
         """
-        selectedVolume = self.currentVolumeLoaded
-        if selectedVolume is not None:
-            typesList = (self.typesRadioButtonGroup.checkedId(), self.subtypesRadioButtonGroup.checkedId(),
-                         self.regionsRadioButtonGroup.checkedId(), self.artifactsRadioButtonGroup.checkedId())
-            self.logic.setActiveFiducialsListNode(selectedVolume, typesList)
+        self.activateSelectedTypes()
 
 
 # CIP_ParenchymaSubtypeTrainingLogic
@@ -274,31 +274,15 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         """ Overriden. There is a list for each main type, region and artifact """
         return "{}_{}_{}".format(self.getTypeId(typesList), self.getRegionId(typesList), self.getArtifactId(typesList))
 
-    def setActiveFiducialsListNode(self, volumeNode, typesList, createIfNotExists=True):
-        """ Overrriden. Create a fiducials list node corresponding to this volume and this type list.
-        In this case
-        :param volumeNode: Scalar volume node
-        :param typesList: list of types-subtypes. It can be a region-type-artifact or any other combination
-        :param createIfNotExists: create the fiducials node if it doesn't exist yet for this subtype list
-        :return: fiducials volume node
-        """
-        if volumeNode is not None:
-            listKey = self.getListKey(typesList)
-            fid = self.getFiducialsListNode(volumeNode, listKey)
-            if fid is None and createIfNotExists:
-                nodeName = "{}_fiducials_{}".format(volumeNode.GetName(), listKey)
-                SlicerUtil.logDevelop("DEBUG: creating a new fiducials node: " + nodeName)
-                fid = self._createFiducialsListNode_(nodeName, typesList)
-                self.linkFiducialsListNode(fid, volumeNode, listKey)
-                self._observeFiducialsListNode_(fid)
-                # Add the volume to the list of "managed" cases
-                self.savedVolumes[volumeNode.GetID()] = False
+    def getTypesListFromListKey(self, listKey):
+        """ Overriden. The subtype is not in the key of the list. It is "Any" by default """
+        typeId, regionId, artifactId = [int(value) for value in listKey.split("_")]
+        return (typeId, 0, regionId, artifactId)
 
-            self.currentVolumeId = volumeNode.GetID()
-            self.currentTypesList = typesList
-            # Mark the node list as the active one
-            self.markupsLogic.SetActiveList(fid)
-            return fid
+    def getPointDescription(self, typesList):
+        """ Overriden. EffectiveType_Region_Artifact """
+        return "{}_{}_{}".format(self.getEffectiveType(self.getTypeId(typesList), self.getSubtypeId(typesList)),
+                                 self.getRegionId(typesList), self.getArtifactId(typesList))
 
     def getPointMetadataFromFiducialDescription(self, description):
         """
@@ -353,33 +337,6 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
             mainType = self.params.getMainTypeForSubtype(subtype)
 
         return (mainType, subtype, geometryTopologyDataPoint.chest_region, geometryTopologyDataPoint.feature_type)
-
-    def onMarkupAdded(self, markupListNode, event):
-        """
-        New markup node added. It will be renamed based on the type-subtype
-        :param markupListNode: Markup LIST Node that was added
-        :param event:
-        :return:
-        """
-        label = self.getMarkupLabel(self.currentTypesList)
-        # Get the last added markup (there is no index in the event!)
-        n = markupListNode.GetNumberOfControlPoints()
-        # Change the label
-        markupListNode.SetNthControlPointLabel(n - 1, label)
-        # Use the description to store the type of the fiducial that will be saved in
-        # the GeometryTopolyData object
-        currentTypeId = self.getTypeId(self.currentTypesList)
-        currentSubTypeId = self.getSubtypeId(self.currentTypesList)
-        currentRegionId = self.getRegionId(self.currentTypesList)
-        currentArtifactId = self.getArtifactId(self.currentTypesList)
-        markupListNode.SetNthControlPointDescription(n - 1,
-                                                     "{}_{}_{}".format(
-                                                         self.getEffectiveType(currentTypeId, currentSubTypeId),
-                                                         currentRegionId,
-                                                         currentArtifactId))
-        # Markup added. Mark the current volume as state modified
-        self.savedVolumes[self.currentVolumeId] = False
-
 
 class CIP_ParenchymaSubtypeTrainingTest(ScriptedLoadableModuleTest):
     def setUp(self):

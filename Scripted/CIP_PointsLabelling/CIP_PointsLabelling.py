@@ -269,6 +269,7 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         f = qt.QFileDialog.getOpenFileName()
         if f:
             self.logic.loadFiducialsXml(volumeNode, f)
+            self.activateSelectedTypes()
             self.saveResultsDirectoryButton.directory = os.path.dirname(f)
             qt.QMessageBox.information(slicer.util.mainWindow(), "File loaded", "File loaded successfully")
 
@@ -378,9 +379,11 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         if result == Util.OK and additionalFilePaths and os.path.exists(additionalFilePaths[0]):
             # Try to load a previously existing fiducials file downloaded with the ACIL case navigator
             self.logic.loadFiducialsXml(SlicerUtil.getNode(id), additionalFilePaths[0])
+            self.activateSelectedTypes()
 
     def __onRemoveLastFiducialButtonClicked__(self):
-       self.logic.removeLastFiducial()
+        if not self.logic.removeLastFiducial():
+            slicer.util.infoDisplay("There are no fiducials to remove")
 
     def __onSaveResultsDirectoryChanged__(self, directory):
         # f = qt.QFileDialog.getExistingDirectory()
@@ -407,6 +410,11 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         This base module does not have any types. It must be implemented by child classes"""
         pass
 
+    def activateSelectedTypes(self):
+        """ Activate the list that corresponds to the types that are selected in the GUI, without modifying the GUI.
+        It must be implemented by child classes"""
+        pass
+
 #
 # CIP_PointsLabellingLogic
 #
@@ -428,6 +436,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         self.currentTypesList = None
         self.savedVolumes = {}                  # Volume id: True if there are not any changes
         self.geometryTopologyDataObjects = {}   # Volume id: last GeometryTopologyData object that was loaded or saved
+        self.addedPoints = []                   # (Volume id, list id, point id) in the order in which the user added the points
 
     @property
     def _xmlFileExtensionKey_(self):
@@ -480,6 +489,27 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
                 return node
         return None
 
+    def getOrCreateFiducialsListNode(self, volumeNode, typesList):
+        """ Get the fiducials list node of a volume where the points of these types are stored, creating it if necessary
+        :param volumeNode: volume node
+        :param typesList: list of types-subtypes. It can be a region-type-artifact or any other combination
+        :return: vtkMRMLMarkupsFiducialNode
+        """
+        listKey = self.getListKey(typesList)
+        fiducialsNode = self.getFiducialsListNode(volumeNode, listKey)
+        if fiducialsNode is None:
+            nodeName = "{}_fiducials_{}".format(volumeNode.GetName(), listKey)
+            SlicerUtil.logDevelop("DEBUG: creating a new fiducials node: " + nodeName)
+            activeListID = self.markupsLogic.GetActiveListID()
+            fiducialsNode = self._createFiducialsListNode_(nodeName, typesList)
+            # Slicer activates the new nodes. Restore the list where the user is adding points
+            self.markupsLogic.SetActiveList(slicer.mrmlScene.GetNodeByID(activeListID))
+            self.linkFiducialsListNode(fiducialsNode, volumeNode, listKey)
+            self._observeFiducialsListNode_(fiducialsNode)
+            # Add the volume to the list of "managed" cases
+            self.savedVolumes[volumeNode.GetID()] = False
+        return fiducialsNode
+
     def linkFiducialsListNode(self, fiducialsNode, volumeNode, listKey):
         """ Make a markups node one of the lists of a volume """
         fiducialsNode.SetAttribute(self.OWNER_ATTRIBUTE, type(self).__name__)
@@ -500,6 +530,9 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             # The nodes of a scene do not have observers yet
             self._observeFiducialsListNode_(node)
         self.currentVolumeId = None if volumeNode is None else volumeNode.GetID()
+        self.currentTypesList = None
+        for node in currentLists:
+            self._labelNewPoints_(node)
 
     def _linkListsFromPreviousVersions_(self, volumeNode):
         """ In the scenes saved by previous versions, the lists are identified only by the name of the volume.
@@ -519,24 +552,72 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         if not self.hasObserver(fiducialsNode, fiducialsNode.PointPositionDefinedEvent, self.onMarkupAdded):
             self.addObserver(fiducialsNode, fiducialsNode.PointPositionDefinedEvent, self.onMarkupAdded)
 
-    def onMarkupAdded(self, markupListNode, event):
-        """ New markup added
-        :param markupListNode: Markup LIST Node that was added
-        :param event:
+    def getPointDescription(self, typesList):
+        """
+        Description of a point, where its types are stored (see getPointMetadataFromFiducialDescription)
+        :param typesList: list of types-subtypes. It can be a region-type-artifact or any other combination
+        :return: str
         """
         raise NotImplementedError("This method should be implemented by a child class")
 
+    def getTypesListFromListKey(self, listKey):
+        """
+        Types that are common to all the points of a list
+        :param listKey: value returned by getListKey
+        :return: list of types
+        """
+        raise NotImplementedError("This method should be implemented by a child class")
+
+    @staticmethod
+    def isPointDefined(fiducialsNode, i):
+        """ False if the point does not have a position yet (ex: the one that follows the mouse before the user clicks) """
+        return fiducialsNode.GetNthControlPointPositionStatus(i) == fiducialsNode.PositionDefined
+
+    def _labelNewPoints_(self, fiducialsNode):
+        """ Set the types of the points of a list that do not have them yet. The other points are never modified, so the types of a
+        point do not change when any point is moved or removed, or when the user selects other types
+        """
+        volumeID = fiducialsNode.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)
+        listKey = fiducialsNode.GetAttribute(self.TYPES_ATTRIBUTE)
+        typesList = self.currentTypesList
+        if typesList is None or volumeID != self.currentVolumeId or self.getListKey(typesList) != listKey:
+            # The point was not added to the active list (ex: from the Markups module)
+            typesList = self.getTypesListFromListKey(listKey)
+        for i in range(fiducialsNode.GetNumberOfControlPoints()):
+            if self.isPointDefined(fiducialsNode, i) and not fiducialsNode.GetNthControlPointDescription(i):
+                # Use the description to store the type of the fiducial that will be saved in the GeometryTopolyData object
+                fiducialsNode.SetNthControlPointDescription(i, self.getPointDescription(typesList))
+                fiducialsNode.SetNthControlPointLabel(i, self.getMarkupLabel(typesList))
+                self.addedPoints.append((volumeID, fiducialsNode.GetID(), fiducialsNode.GetNthControlPointID(i)))
+
+    def onMarkupAdded(self, markupListNode, event):
+        """ New markup added. It will be renamed based on its types
+        :param markupListNode: Markup LIST Node where it was added
+        :param event:
+        """
+        self._labelNewPoints_(markupListNode)
+        # Markup added. Mark the volume as state modified
+        self.savedVolumes[markupListNode.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)] = False
+
     def setActiveFiducialsListNode(self, volumeNode, typesList, createIfNotExists=True):
         """
-        Create a fiducials list node corresponding to this volume and this type list.
-        Depending on the child class, the number of types-subtypes will change, so every child class should
-        have its own implementation
+        Activate the fiducials list node corresponding to this volume and this type list. The new points will be added there
         :param volumeNode: Scalar volume node
         :param typesList: list of types-subtypes. It can be a region-type-artifact or any other combination
         :param createIfNotExists: create the fiducials node if it doesn't exist yet for this subtype list
         :return: fiducials volume node
         """
-        raise NotImplementedError("This method should be implemented by a child class")
+        if volumeNode is None:
+            return None
+        if createIfNotExists:
+            fiducialsNode = self.getOrCreateFiducialsListNode(volumeNode, typesList)
+        else:
+            fiducialsNode = self.getFiducialsListNode(volumeNode, self.getListKey(typesList))
+        self.currentVolumeId = volumeNode.GetID()
+        self.currentTypesList = typesList
+        # Mark the node list as the active one
+        self.markupsLogic.SetActiveList(fiducialsNode)
+        return fiducialsNode
 
     def getMarkupLabel(self, typesList):
         """
@@ -564,12 +645,15 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         with open(fileName, "r") as f:
             xml = f.read()
 
+        if self.currentVolumeId is None:
+            self.currentVolumeId = volumeNode.GetID()
         geometryTopologyData = gtd.GeometryTopologyData.from_xml(xml)
         self.geometryTopologyDataObjects[volumeNode.GetID()] = geometryTopologyData
         for point in geometryTopologyData.points:
-            # Activate the current fiducials list based on the type list
+            # Get the fiducials list based on the type list. The active list does not change, because it is the one of the types
+            # that are selected in the GUI
             typesList = self.getTypesListFromXmlPoint(point)
-            fidListNode = self.setActiveFiducialsListNode(volumeNode, typesList)
+            fidListNode = self.getOrCreateFiducialsListNode(volumeNode, typesList)
             # Check if the coordinate system is RAS (and make the corresponding transform otherwise)
             if geometryTopologyData.coordinate_system == geometryTopologyData.LPS:
                 coord = Util.lps_to_ras(point.coordinate)
@@ -578,8 +662,10 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             else:
                 # Try default mode (RAS)
                 coord = point.coordinate
-            # Add the fiducial
-            fidListNode.AddControlPoint(coord[0], coord[1], coord[2], self.getMarkupLabel(typesList))
+            # Add the fiducial. The observer sets the types of the list, but the point can also have a subtype
+            i = fidListNode.AddControlPoint(coord[0], coord[1], coord[2])
+            fidListNode.SetNthControlPointDescription(i, self.getPointDescription(typesList))
+            fidListNode.SetNthControlPointLabel(i, self.getMarkupLabel(typesList))
 
     def getPointMetadataFromFiducialDescription(self, description):
         """
@@ -634,6 +720,8 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         for fidListNode in self.getFiducialsListNodes(volume):
             # Get all the markups
             for i in range(fidListNode.GetNumberOfControlPoints()):
+                if not self.isPointDefined(fidListNode, i):
+                    continue
                 fidListNode.GetNthControlPointPosition(i, pos)
                 # Get the type from the description (region will always be 0)
                 desc = fidListNode.GetNthControlPointDescription(i)
@@ -668,13 +756,32 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
 
 
     def removeLastFiducial(self):
-        """ Remove the last markup that was added to the scene. It will remove all the markups if the user wants
+        """ Remove the last markup that was added to the current volume, whatever its types are.
+        :return: True if a markup was removed
         """
-        fiducialsList = slicer.mrmlScene.GetNodeByID(self.markupsLogic.GetActiveListID())
-        if fiducialsList is not None:
-            # Remove the last fiducial
-            fiducialsList.RemoveNthControlPoint(fiducialsList.GetNumberOfControlPoints()-1)
+        for item in reversed(self.addedPoints):
+            volumeID, listID, pointID = item
+            if volumeID != self.currentVolumeId:
+                continue
+            self.addedPoints.remove(item)
+            fiducialsList = slicer.mrmlScene.GetNodeByID(listID)
+            index = -1 if fiducialsList is None else fiducialsList.GetNthControlPointIndexByID(pointID)
+            # The user could have removed it already in another module
+            if index >= 0:
+                break
+        else:
+            # The order is not known (ex: the points were loaded with the scene). Use the last one of the active list
+            fiducialsList = slicer.mrmlScene.GetNodeByID(self.markupsLogic.GetActiveListID())
+            if fiducialsList not in self.getFiducialsListNodes(None) \
+                    or fiducialsList.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE) != self.currentVolumeId:
+                return False
+            defined = [i for i in range(fiducialsList.GetNumberOfControlPoints()) if self.isPointDefined(fiducialsList, i)]
+            if not defined:
+                return False
+            index = defined[-1]
+        fiducialsList.RemoveNthControlPoint(index)
         self.savedVolumes[self.currentVolumeId] = False
+        return True
 
     def isVolumeSaved(self, volumeNode):
         """ True if there are no markups unsaved for this volume
