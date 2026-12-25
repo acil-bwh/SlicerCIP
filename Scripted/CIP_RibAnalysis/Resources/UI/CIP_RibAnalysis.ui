@@ -101,7 +101,7 @@
       <item>
        <widget class="QLabel" name="metricsInfoLabel">
         <property name="text">
-         <string>Calculates Mean HU, Volume, Mass, Density per level and for anatomical rib regions: True Ribs (levels 2-7), False Ribs (levels 8-10, Floating Ribs (levels 11-12).</string>
+         <string>Calculates Mean HU, Volume, Mass, Density per level and for anatomical rib regions: True Ribs (levels 2-7), False Ribs (levels 8-10), Floating Ribs (levels 11-12).</string>
         </property>
         <property name="wordWrap">
          <bool>true</bool>

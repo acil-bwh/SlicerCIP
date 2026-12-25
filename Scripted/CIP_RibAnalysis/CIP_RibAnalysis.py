@@ -17,8 +17,8 @@ RIB_STRUCTURE_NAMES = [f"rib_left_{i}" for i in range(1, 13)] + \
 # True ribs (1-7) attach directly to the sternum via their own costal cartilage.
 # False ribs (8-10) attach indirectly, via the cartilage of the rib above.
 # Floating ribs (11-12) have no anterior attachment at all.
-# Note: level 1 was excluded from the "true" rib region due to inconsitencies in segmentations due to FOV.
-# Adjust RIB_REGIONS if you want level 1 included.
+# Note: level 1 was excluded from the "true" rib region due to inconsistencies in the segmentations due to FOV.
+# Adjust RIB_REGIONS if you want level 1 included (and the levels of _showRibs3D).
 RIB_REGIONS = [
     ("True Rib Region", range(2, 8)),     # levels 2-7
     ("False Rib Region", range(8, 11)),   # levels 8-10
@@ -31,7 +31,7 @@ RIB_REGIONS = [
 #
 
 class CIP_RibAnalysis(ScriptedLoadableModule):
-    """Analyzes rib segmentations to extract volume, mass, and density metrics based on parenchyma analysis equations"""
+    """Analyzes rib segmentations to extract volume, mass, and density metrics based on the equations of the CIP parenchyma analysis"""
 
     def __init__(self, parent):
         ScriptedLoadableModule.__init__(self, parent)
@@ -40,15 +40,19 @@ class CIP_RibAnalysis(ScriptedLoadableModule):
         self.parent.dependencies = []
         self.parent.contributors = ["Applied Chest Imaging Laboratory"]
         self.parent.helpText = """
-Analyzes rib segmentations from TotalSegmentator to extract per level metrics (right and level sides were averaged to account
-for segmentation errors:
-- Volume 
-- Mass 
-- Density 
-- Aggregated metrics for True/False/Floating rib regions and all ribs combined
+Analyzes rib segmentations from TotalSegmentator to extract metrics per rib level (mean of the left and right sides):
+- Volume
+- Mean HU
+- Mass
+- Density
+- Mean per rib of the same metrics in the True/False/Floating rib regions, and total of all the ribs combined
+
+Mass and density are estimated from the HU with the equation that CIP uses for the lung parenchyma. It has not been
+validated for ribs in this module. For research use only.
 
 WORKFLOW:
-1. Load CT image and rib segmentation (e.g. from TotalSegmentator) in Slicer
+1. Load CT image and rib segmentation in Slicer. The segments must have the names of TotalSegmentator (rib_left_1 ...
+rib_right_12). This module does not segment the ribs
 2. Load this module
 3. Select the CT volume and rib segmentation
 4. Click "Analyze" to get metrics table
@@ -209,8 +213,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         """Compute per-rib volume, density and mass from a TotalSegmentator rib segmentation.
 
         Each rib segment is identified by its segment ID/name (rib_left_1 ... rib_right_12).
-        From each segment, volume and mass are extracted and then aggregated via the mean for the levels.
-        Then density is computed as mass/volume for each rib level.
+        From each segment, volume, mass, and density (mass/volume) are extracted, and then aggregated via the
+        unweighted mean for the levels.
         Finally, aggregate metrics for the True/False/Floating rib regions and all ribs combined are computed and added to the results table.
 
         :return: dictionary (side, level) -> dictionary with the metrics of the rib
@@ -339,8 +343,11 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         return (91 if side == 'L' else 103) + level
 
     def mass(self, data, cubicMMPerVoxel):
-        # This quantity is computed in a piecewise linear form
-        # according to the prescription presented in ref. [1].
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the source of this HU to density conversion, and if it is suitable
+        # for ribs, have to be confirmed by the authors. It is the one of the "Mass" phenotype of the CIP
+        # parenchyma analysis (cip_python/phenotypes/parenchyma_phenotypes.py), whose code attributes it to
+        # Schneider et al.
+        # This quantity is computed in a piecewise linear form.
         # Mass is computed in grams. First compute the
         # contribution in HU interval from -98 and below.
         pheno_val = 0.0
@@ -351,9 +358,9 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             pheno_val += np.sum((m * HU_tmp + b) * cubicMMPerVoxel * 0.001)
 
         # Now compute the mass contribution in the interval
-        # [-98, 18] HU. Note the in the original paper, the
+        # [-98, 18] HU. Note that the original
         # interval is defined from -98HU to 14HU, but we
-        # extend in slightly here so there are no gaps in
+        # extend it slightly here so there are no gaps in
         # coverage. The values we report in the interval
         # [14, 23] should be viewed as approximate.
         HU_tmp = data[np.logical_and(data >= -98, data <= 18)]
@@ -382,8 +389,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         The ribs are displayed with a segmentation node of this module, which has only their surfaces. The
         segmentation of the user (colors, visibility and representations) is not modified.
 
-        Also shows a 3D corner annotation with the True Rib Region average density,
-        which is the main metric used in the paper.
+        Also shows a 3D corner annotation with the True Rib Region average density.
         """
         TRUE_RIB_COLOR = (0.2, 0.4, 0.85)    # flat blue for all True ribs
         GRAY = (0.7, 0.7, 0.7)              # flat gray for every other rib level
@@ -450,7 +456,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         threeDView.forceRender()
 
     def _aggregate(self, ribMetricsSubset):
-        """Combine a list of per-rib level summation metric dicts into one aggregate row.
+        """Combine a list of per-rib metric dicts into one row with the totals. The density is total mass / total
+        volume, and the mean HU is the one of all the voxels.
         """
         totalVolume = sum(m['volume_cm3'] for m in ribMetricsSubset)
         totalMass = sum(m['mass_grams'] for m in ribMetricsSubset)
@@ -465,7 +472,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         }
 
     def _aggregateSimpleAverage(self, ribMetricsSubset):
-        """Combine a list of per-rib level average metric dicts into one region-summary row.
+        """Combine a list of per-rib metric dicts into one row with their means. All the ribs have the same weight,
+        so the density is not the mean mass / the mean volume.
         """
         ribCount = len(ribMetricsSubset)
         if ribCount == 0:
