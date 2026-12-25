@@ -1,7 +1,8 @@
 import os
 import logging
 import re
-from shutil import copyfile
+import shutil
+import tempfile
 import time
 import xml.etree.ElementTree as et
 from collections import OrderedDict
@@ -842,7 +843,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             geometryTopologyData.to_xml_file(temporaryFilePath)
             # If there is already a xml file in the results directory, make a copy for history purposes
             if os.path.isfile(localFilePath):
-                copyfile(localFilePath, localFilePath + "." + time.strftime("%Y%m%d.%H%M%S"))
+                shutil.copyfile(localFilePath, localFilePath + "." + time.strftime("%Y%m%d.%H%M%S"))
             os.replace(temporaryFilePath, localFilePath)
         finally:
             if os.path.exists(temporaryFilePath):
@@ -922,17 +923,393 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         return np.allclose(data.lps_to_ijk_transformation_matrix, matrix, rtol=1e-5, atol=1e-5)
 
 
+class CIP_PointsLabellingTestLogic(CIP_PointsLabellingLogic):
+    """ Minimum implementation of the logic, only for the tests. The types are a tuple (type, subtype, region, feature), and there
+    is one list for each type, region and feature """
+    @property
+    def _xmlFileExtensionKey_(self):
+        return "ParenchymaTrainingFiducialsXml"
+
+    def _createFiducialsListNode_(self, nodeName, typesList):
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", nodeName)
+        node.CreateDefaultDisplayNodes()
+        return node
+
+    def getListKey(self, typesList):
+        return "{}_{}_{}".format(typesList[0], typesList[2], typesList[3])
+
+    def getTypesListFromListKey(self, listKey):
+        typeId, regionId, featureId = [int(value) for value in listKey.split("_")]
+        return (typeId, 0, regionId, featureId)
+
+    def getPointDescription(self, typesList):
+        return "{}_{}_{}".format(typesList[1] or typesList[0], typesList[2], typesList[3])
+
+    def getMarkupLabel(self, typesList):
+        return "label " + self.getPointDescription(typesList)
+
+    def getTypesListFromXmlPoint(self, point):
+        # In this test, the subtypes are type*10 + n
+        code = point.chest_type
+        return (code // 10, code, point.chest_region, point.feature_type) if code >= 10 \
+            else (code, 0, point.chest_region, point.feature_type)
+
+    def getPointMetadataFromFiducialDescription(self, description):
+        typeId, regionId, featureId = [int(value) for value in description.split("_")]
+        return (regionId, typeId, featureId, None)
+
+
 class CIP_PointsLabellingTest(ScriptedLoadableModuleTest):
     def setUp(self):
         """ Do whatever is needed to reset the state - typically a scene clear will be enough.
         """
         slicer.mrmlScene.Clear(0)
+        self.folder = tempfile.mkdtemp(prefix="CIP_PointsLabelling")
+        SlicerUtil.setSettingsDataFolderOverride(os.path.join(self.folder, "data"))
+        self.logic = CIP_PointsLabellingTestLogic()
 
-    def runTest(self):
-        """Run as few or as many tests as needed here.
-        """
-        self.setUp()
-        self.test_CIP_PointsLabelling()
+    def tearDown(self):
+        self.logic.removeObservers()
+        SlicerUtil.setSettingsDataFolderOverride(None)
+        shutil.rmtree(self.folder, ignore_errors=True)
 
-    def test_CIP_PointsLabelling(self):
-        self.fail("Test not implemented!")
+    ########## Aux methods
+    def _createVolume(self, name, origin=(10, -20, 30)):
+        volumeNode = slicer.vtkMRMLScalarVolumeNode()
+        volumeNode.SetName(name)
+        slicer.util.updateVolumeFromArray(volumeNode, np.zeros((7, 6, 5), np.int16))
+        slicer.mrmlScene.AddNode(volumeNode)
+        volumeNode.SetSpacing(0.5, 0.75, 2)
+        volumeNode.SetOrigin(origin)
+        return volumeNode
+
+    def _addPoint(self, volumeNode, typesList, position):
+        """ Select the types and add a point to the active list, like the user does with the mouse """
+        self.logic.setActiveFiducialsListNode(volumeNode, typesList)
+        node = slicer.mrmlScene.GetNodeByID(self.logic.markupsLogic.GetActiveListID())
+        node.AddControlPoint(*position)
+        return node
+
+    @staticmethod
+    def _readPoints(filePath):
+        """ {id: (type, region, feature, x, y, z)}, without using the classes that are being tested """
+        result = {}
+        for node in et.parse(filePath).getroot().findall("Point"):
+            pointId = int(node.findtext("Id"))
+            if pointId in result:
+                raise AssertionError("The id {} is repeated".format(pointId))
+            result[pointId] = tuple(int(node.findtext(tag)) for tag in ("ChestType", "ChestRegion", "ImageFeature")) + \
+                tuple(float(value.text) for value in node.findall("Coordinate/value"))
+        return result
+
+    def _save(self, volumeNode, name="points.xml"):
+        filePath = os.path.join(self.folder, name)
+        self.logic.saveCurrentFiducials(filePath, volumeNode=volumeNode)
+        return filePath
+
+    ########## Tests
+    def test_widget(self):
+        """ The module does not have any types (it is the base for other modules), but it can be opened and closed """
+        volumeNode = self._createVolume("case")
+        representation = slicer.modules.cip_pointslabelling.createNewWidgetRepresentation()
+        widget = representation.self()
+        try:
+            widget.enter()
+            widget.volumeSelector.setCurrentNode(volumeNode)
+            self.assertEqual(widget.currentVolumeLoaded, volumeNode)
+            slicer.mrmlScene.Clear(0)
+            self.assertIsNone(widget.currentVolumeLoaded)
+            widget.exit()
+        finally:
+            widget.cleanup()
+            representation.deleteLater()
+
+    def test_xmlFormat(self):
+        """ The format of the file is the one that the CIP tools read """
+        volumeNode = self._createVolume("case")
+        self._addPoint(volumeNode, (4, 0, 5, 1), (1.5, -2.25, 40))
+        filePath = self._save(volumeNode)
+        with open(filePath, "rb") as f:
+            text = f.read().decode("utf-8")
+        self.assertEqual(text.count("\n"), text.count("\r\n"))
+        text = re.sub("<(Timestamp|UserName|MachineName)>[^<]+<", r"<\1>-<", text.replace("\r\n", "\n"))
+
+        def vector(tag, values, indentation="  "):
+            lines = "".join("{}  <value>{}</value>\n".format(indentation, value) for value in values)
+            return "{0}<{1}>\n{2}{0}</{1}>\n".format(indentation, tag, lines)
+        # i = 2R - 20 = -2L - 20;  j = 4/3 A + 80/3 = -4/3 P + 80/3;  k = S/2 - 15
+        expected = '<?xml version="1.0" encoding="UTF-8"?>\n<GeometryTopologyData>\n  <CoordinateSystem>LPS</CoordinateSystem>\n' + \
+            vector("LPStoIJKTransformationMatrix", (-2, 0, 0, -20, 0, -1.33333, 0, 26.6667, 0, 0, 0.5, -15, 0, 0, 0, 1)) + \
+            vector("Spacing", (0.5, 0.75, 2)) + vector("Origin", (10, -20, 30)) + vector("Dimensions", (5, 6, 7)) + \
+            "  <Point>\n    <Id>1</Id>\n    <ChestRegion>5</ChestRegion>\n    <ChestType>4</ChestType>\n" \
+            "    <ImageFeature>1</ImageFeature>\n    <Timestamp>-</Timestamp>\n    <UserName>-</UserName>\n" \
+            "    <MachineName>-</MachineName>\n" + vector("Coordinate", (-1.5, 2.25, 40), "    ") + \
+            "  </Point>\n</GeometryTopologyData>\n"
+        self.assertEqual(text, expected)
+
+    def test_volumesAreIndependent(self):
+        """ Each volume has its own points, whatever its name is, and the nodes of the user are not modified """
+        volumes = [self._createVolume(name, origin) for name, origin in
+                   (("case", (0, 0, 0)), ("case_1", (1, 0, 0)), ("case", (2, 0, 0)), ("case[1]*", (3, 0, 0)))]
+        userNodes = [slicer.mrmlScene.AddNewNodeByClass(className, name) for className, name in
+                     (("vtkMRMLMarkupsFiducialNode", "case_fiducials_notes"), ("vtkMRMLSegmentationNode", "case_segmentation"),
+                      ("vtkMRMLMarkupsFiducialNode", "F"))]
+        userNodes[0].AddControlPoint(9, 9, 9)
+        names = [node.GetName() for node in volumes + userNodes]
+        for i, volumeNode in enumerate(volumes):
+            self.logic.setCurrentVolume(volumeNode)
+            self._addPoint(volumeNode, (4, 0, 5, 0), (i, 0, 0))
+        self.logic.setCurrentVolume(volumes[0])
+        self._addPoint(volumes[0], (3, 0, 0, 0), (0, 7, 0))
+
+        for i, volumeNode in enumerate(volumes):
+            self.logic.setCurrentVolume(volumeNode)
+            expected = {1: (4, 5, 0, -i, 0, 0)}
+            if i == 0:
+                expected[2] = (3, 0, 0, 0, -7, 0)
+            self.assertEqual(self._readPoints(self._save(volumeNode)), expected)
+            # Only the lists of the current volume are visible
+            for node in self.logic.getFiducialsListNodes(None):
+                self.assertEqual(bool(node.GetDisplayVisibility()), node in self.logic.getFiducialsListNodes(volumeNode))
+        self.assertEqual([node.GetName() for node in volumes + userNodes], names)
+        for node in volumes + userNodes:
+            self.assertEqual(slicer.mrmlScene.GetNodeByID(node.GetID()), node)
+        self.assertEqual(userNodes[0].GetNthControlPointDescription(0), "")
+
+        # Rename and remove volumes
+        volumes[1].SetName("other")
+        self.assertEqual(list(self._readPoints(self._save(volumes[1])).values()), [(4, 5, 0, -1, 0, 0)])
+        slicer.mrmlScene.RemoveNode(volumes[2])
+        self.logic.setCurrentVolume(volumes[0])
+        self.assertEqual(len(self._readPoints(self._save(volumes[0]))), 2)
+
+    def test_labels(self):
+        """ Moving or removing a point does not change the types of the others """
+        volumeNode = self._createVolume("case")
+        # The subtypes are in the same list
+        node = self._addPoint(volumeNode, (4, 41, 5, 0), (1, 0, 0))
+        self.assertEqual(self._addPoint(volumeNode, (4, 42, 5, 0), (2, 0, 0)), node)
+        self._addPoint(volumeNode, (4, 43, 5, 0), (3, 0, 0))
+        self.logic.setActiveFiducialsListNode(volumeNode, (4, 44, 5, 0))
+
+        def getDescriptions():
+            return [node.GetNthControlPointDescription(i) for i in range(node.GetNumberOfControlPoints())]
+        self.assertEqual(getDescriptions(), ["41_5_0", "42_5_0", "43_5_0"])
+        self.assertEqual(node.GetNthControlPointLabel(1), "label 42_5_0")
+        # Move
+        node.SetNthControlPointPosition(0, 10, 0, 0)
+        node.UnsetNthControlPointPosition(1)
+        node.SetNthControlPointPosition(1, 20, 0, 0)
+        self.assertEqual(getDescriptions(), ["41_5_0", "42_5_0", "43_5_0"])
+        # Remove one in the middle and add another
+        node.RemoveNthControlPoint(1)
+        node.AddControlPoint(4, 0, 0)
+        self.assertEqual(getDescriptions(), ["41_5_0", "43_5_0", "44_5_0"])
+        # The point that follows the mouse is not a fiducial until the user clicks
+        node.AddControlPoint(50, 0, 0)
+        node.SetNthControlPointPosition(3, 50, 0, 0, node.PositionPreview)
+        self.assertEqual(sorted(self._readPoints(self._save(volumeNode)).values()),
+                         [(41, 5, 0, -10, 0, 0), (43, 5, 0, -3, 0, 0), (44, 5, 0, -4, 0, 0)])
+        node.RemoveNthControlPoint(3)
+
+        # A list that is not the active one
+        self._addPoint(volumeNode, (3, 31, 0, 0), (5, 0, 0))
+        node.AddControlPoint(6, 0, 0)
+        self.assertEqual(getDescriptions()[-1], "4_5_0")
+
+    def test_removeLastFiducial(self):
+        """ Remove the last point that was added, although it does not have the types that are selected """
+        volumeNode, otherVolumeNode = self._createVolume("case"), self._createVolume("other")
+        self.assertFalse(self.logic.removeLastFiducial())
+        node1 = self._addPoint(volumeNode, (4, 0, 0, 0), (1, 0, 0))
+        node2 = self._addPoint(volumeNode, (3, 0, 0, 0), (2, 0, 0))
+        node1.AddControlPoint(3, 0, 0)
+        otherNode = self._addPoint(otherVolumeNode, (3, 0, 0, 0), (4, 0, 0))
+        self.logic.setActiveFiducialsListNode(volumeNode, (3, 0, 0, 0))
+        counts = []
+        while self.logic.removeLastFiducial():
+            counts.append((node1.GetNumberOfControlPoints(), node2.GetNumberOfControlPoints()))
+        self.assertEqual(counts, [(1, 1), (1, 0), (0, 0)])
+        self.assertEqual(otherNode.GetNumberOfControlPoints(), 1)
+
+    def test_unsavedChanges(self):
+        """ Any change after saving is detected """
+        volumeNode = self._createVolume("case")
+        self.assertTrue(self.logic.isVolumeSaved(volumeNode))
+        node = self._addPoint(volumeNode, (4, 0, 5, 0), (1, 2, 3))
+        for change in (lambda: node.AddControlPoint(4, 5, 6),
+                       lambda: node.SetNthControlPointPosition(0, 1, 2, 3.5),
+                       lambda: self._addPoint(volumeNode, (3, 0, 0, 0), (0, 0, 0)),
+                       lambda: node.RemoveNthControlPoint(0),
+                       lambda: self.logic.removeLastFiducial()):
+            self.assertFalse(self.logic.isVolumeSaved(volumeNode))
+            self._save(volumeNode)
+            self.assertTrue(self.logic.isVolumeSaved(volumeNode))
+            # Selecting other types is not a change
+            self.logic.setActiveFiducialsListNode(volumeNode, (2, 0, 0, 0))
+            self.assertTrue(self.logic.isVolumeSaved(volumeNode))
+            change()
+        self.assertFalse(self.logic.isVolumeSaved(volumeNode))
+
+    def test_failedSave(self):
+        """ If the file cannot be saved there is an exception, the changes are still pending, and the previous file is not modified """
+        volumeNode = self._createVolume("case")
+        node = self._addPoint(volumeNode, (4, 0, 5, 0), (1, 2, 3))
+        with self.assertRaises(OSError):
+            self._save(volumeNode, os.path.join("doesNotExist", "points.xml"))
+        self.assertFalse(self.logic.isVolumeSaved(volumeNode))
+        filePath = self._save(volumeNode)
+        with open(filePath, "rb") as f:
+            content = f.read()
+        node.SetNthControlPointDescription(0, "modified by the user")
+        with self.assertRaises(ValueError):
+            self._save(volumeNode)
+        self.assertFalse(self.logic.isVolumeSaved(volumeNode))
+        with open(filePath, "rb") as f:
+            self.assertEqual(f.read(), content)
+        self.assertEqual(os.listdir(self.folder), ["points.xml"])
+        # The previous file is kept when it is replaced
+        node.SetNthControlPointDescription(0, "3_5_0")
+        self._save(volumeNode)
+        copies = [name for name in os.listdir(self.folder) if name != "points.xml"]
+        self.assertEqual(len(copies), 1)
+        with open(os.path.join(self.folder, copies[0]), "rb") as f:
+            self.assertEqual(f.read(), content)
+
+    def test_loadAndSave(self):
+        """ The information of the points of a file is kept, and only the new and the moved points have a new id """
+        volumeNode = self._createVolume("case")
+        for i in range(3):
+            self._addPoint(volumeNode, (4, 41, 5, 0), (i + 0.123456789, 0, 0))
+        filePath = self._save(volumeNode)
+        with open(filePath) as f:
+            text = re.sub("<UserName>[^<]+<", "<UserName>Jos\u00e9 & Co<".replace("&", "&amp;"), f.read())
+        with open(filePath, "w", encoding="utf-8") as f:
+            f.write(text)
+
+        slicer.mrmlScene.Clear(0)
+        self.logic.removeObservers()
+        self.logic = CIP_PointsLabellingTestLogic()
+        volumeNode = self._createVolume("case")
+        self.logic.setActiveFiducialsListNode(volumeNode, (3, 0, 0, 0))
+        activeListID = self.logic.markupsLogic.GetActiveListID()
+        self.logic.loadFiducialsXml(volumeNode, filePath)
+        self.assertTrue(self.logic.isVolumeSaved(volumeNode))
+        # The types selected by the user do not change
+        self.assertEqual(self.logic.markupsLogic.GetActiveListID(), activeListID)
+        self.assertEqual(self.logic.currentTypesList, (3, 0, 0, 0))
+        node = self.logic.getFiducialsListNode(volumeNode, "4_5_0")
+        self.assertEqual([node.GetNthControlPointDescription(i) for i in range(node.GetNumberOfControlPoints())], ["41_5_0"] * 3)
+        # Loading the same file again does not duplicate the points
+        self.logic.loadFiducialsXml(volumeNode, filePath)
+        self.assertEqual(node.GetNumberOfControlPoints(), 3)
+
+        node.RemoveNthControlPoint(0)
+        node.SetNthControlPointPosition(0, 30, 0, 0)
+        self._addPoint(volumeNode, (3, 0, 0, 0), (40, 0, 0))
+        newFile = self._save(volumeNode, "new.xml")
+        self.assertEqual(self._readPoints(newFile), {3: (41, 5, 0, -2.12346, 0, 0), 4: (3, 0, 0, -40, 0, 0), 5: (41, 5, 0, -30, 0, 0)})
+        users = [p.findtext("UserName") for p in et.parse(newFile).getroot().findall("Point")]
+        self.assertEqual([user == "Jos\u00e9 & Co" for user in users], [True, False, False])
+        # The result is the same if nothing changes, also when there are points in the same position
+        self._addPoint(volumeNode, (3, 0, 0, 0), (40, 0, 0))
+        with open(self._save(volumeNode, "a.xml")) as a, open(self._save(volumeNode, "b.xml")) as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(len(self._readPoints(os.path.join(self.folder, "b.xml"))), 4)
+
+    def test_oldFiles(self):
+        """ Files saved by previous versions: without ids, in other coordinate systems, with other encodings """
+        point = "<Point>{}<ChestRegion>5</ChestRegion><ChestType>{}</ChestType>{}<Coordinate><value>{}</value><value>{}</value>" \
+                "<value>{}</value></Coordinate></Point>"
+        text = '<?xml version="1.0" encoding="utf8"?><GeometryTopologyData><NumDimensions>3</NumDimensions>{}{}</GeometryTopologyData>'
+        filePath = os.path.join(self.folder, "old.xml")
+        # Voxel (1, 2, 3) of the volume is RAS (10.5, -18.5, 36)
+        for system, x, y, z in (("<CoordinateSystem>RAS</CoordinateSystem>", 10.5, -18.5, 36), ("", 10.5, -18.5, 36),
+                                ("<CoordinateSystem>LPS</CoordinateSystem>", -10.5, 18.5, 36),
+                                ("<CoordinateSystem>IJK</CoordinateSystem>", 1, 2, 3)):
+            points = point.format("", 41, "<ImageFeature>1</ImageFeature>", x, y, z) + \
+                point.format("<Id>7</Id>", 3, "<UserName>Jos\u00e9</UserName>", x, y, z)
+            with open(filePath, "wb") as f:
+                f.write(text.format(system, points).encode("latin-1"))
+            volumeNode = self._createVolume("case")
+            self.logic.loadFiducialsXml(volumeNode, filePath)
+            node = self.logic.getFiducialsListNode(volumeNode, "4_5_1")
+            self.assertEqual(node.GetNthControlPointDescription(0), "41_5_1")
+            np.testing.assert_allclose(node.GetNthControlPointPosition(0), (10.5, -18.5, 36))
+            newFile = self._save(volumeNode)
+            self.assertEqual(self._readPoints(newFile), {8: (41, 5, 1, -10.5, 18.5, 36), 7: (3, 5, 0, -10.5, 18.5, 36)})
+            self.assertEqual([p.findtext("UserName") for p in et.parse(newFile).getroot().findall("Point")], ["Jos\u00e9", None])
+
+        # A file with errors does not modify anything
+        count = len(self.logic.getFiducialsListNodes(None))
+        volumeNode = self._createVolume("case")
+        with open(filePath, "w") as f:
+            f.write(text.format("", point.format("", 41, "", 1, 1, 1) + point.format("", "x", "", 1, 1, 1)))
+        with self.assertRaises(ValueError):
+            self.logic.loadFiducialsXml(volumeNode, filePath)
+        self.assertEqual(len(self.logic.getFiducialsListNodes(None)), count)
+
+    def test_boundingBoxes(self):
+        """ The bounding boxes of a file are kept, although the module does not use them """
+        volumeNode = self._createVolume("case")
+        data = gtd.GeometryTopologyData()
+        data.coordinate_system = data.LPS
+        data.add_bounding_box(gtd.BoundingBox(5, 4, 0, [1, 2, 3], [4, 5, 6]))
+        data.add_point(gtd.Point(5, 4, 0, [1, 2, 3]))
+        filePath = os.path.join(self.folder, "boxes.xml")
+        data.to_xml_file(filePath)
+        self.logic.loadFiducialsXml(volumeNode, filePath)
+        root = et.parse(self._save(volumeNode)).getroot()
+        self.assertEqual([value.text for value in root.findall("BoundingBox/Size/value")], ["4", "5", "6"])
+        self.assertEqual([root.findtext("BoundingBox/Id"), root.findtext("Point/Id")], ["1", "2"])
+
+    def test_geometryCompatible(self):
+        """ Recognize a file that was saved for another volume with the same name """
+        volumeNode = self._createVolume("case", (10.123456, -20, 30))
+        self._addPoint(volumeNode, (4, 0, 5, 0), (1, 2, 3))
+        filePath = self._save(volumeNode)
+        self.assertTrue(self.logic.isGeometryCompatible(volumeNode, filePath))
+        self.assertTrue(self.logic.isGeometryCompatible(volumeNode, os.path.join(self.folder, "doesNotExist.xml")))
+        self.assertFalse(self.logic.isGeometryCompatible(self._createVolume("case", (11, -20, 30)), filePath))
+        otherSize = slicer.util.addVolumeFromArray(np.zeros((8, 6, 5), np.int16))
+        otherSize.CopyOrientation(volumeNode)
+        self.assertFalse(self.logic.isGeometryCompatible(otherSize, filePath))
+
+    def test_savedScene(self):
+        """ The points are linked to their volumes when a scene is loaded, also in the scenes of previous versions """
+        volumeNode = self._createVolume("case")
+        self._addPoint(volumeNode, (4, 41, 5, 0), (1, 2, 3))
+        volumeNode.SetName("renamed")
+        oldVolumeNode = self._createVolume("old")
+        oldNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "old_fiducials_3_0_1")
+        oldNode.AddControlPoint(4, 5, 6)
+        oldNode.SetNthControlPointDescription(0, "31_0_1")
+        scenePath = os.path.join(self.folder, "scene.mrb")
+        self.assertTrue(slicer.util.saveScene(scenePath))
+
+        # The same scene twice, so the ids of the nodes change
+        slicer.mrmlScene.Clear(0)
+        self.logic.removeObservers()
+        self.logic = CIP_PointsLabellingTestLogic()
+        slicer.util.loadScene(scenePath)
+        ids = [volumeNode.GetID() for volumeNode in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")]
+        for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+            if node.GetName() == "old":
+                self.logic.setCurrentVolume(node)
+        slicer.util.loadScene(scenePath, {"clear": False})
+        volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+        self.assertEqual(len(volumes), 4)
+        for volumeNode in volumes:
+            if volumeNode.GetName() == "old" and volumeNode.GetID() not in ids:
+                # There are two volumes with this name, so the owner of the list is not known
+                self.logic.setCurrentVolume(volumeNode)
+                self.assertEqual(self.logic.getFiducialsListNodes(volumeNode), [])
+                continue
+            self.logic.setCurrentVolume(volumeNode)
+            self.assertFalse(self.logic.isVolumeSaved(volumeNode))
+            expected = (41, 5, 0, -1, -2, 3) if volumeNode.GetName() == "renamed" else (31, 0, 1, -4, -5, 6)
+            self.assertEqual(self._readPoints(self._save(volumeNode)), {1: expected})
+        # The lists that were loaded also set the types of the new points
+        node = self.logic.getFiducialsListNodes(volumes[0])[0]
+        node.AddControlPoint(7, 8, 9)
+        self.assertNotEqual(node.GetNthControlPointDescription(1), "")
