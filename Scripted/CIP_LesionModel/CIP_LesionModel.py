@@ -61,7 +61,6 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.__featureClasses__ = None
         self.__storedColumnNames__ = None
         self.__analyzedSpheres__ = set()
-        self.__showRadiomics__ = False
         self.seedCheckboxes = []        # List of tuples (checkbox, id of the control point)
 
         # Timer for dynamic zooming
@@ -369,7 +368,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.noduleLabelmapVolumeSelector.selectNodeUponCreation = False
         self.noduleLabelmapVolumeSelector.autoFillBackground = True
         self.noduleLabelmapVolumeSelector.addEnabled = False
-        self.noduleLabelmapVolumeSelector.noneEnabled = False
+        self.noduleLabelmapVolumeSelector.noneEnabled = True     # Otherwise, it would select any labelmap of the scene
         self.noduleLabelmapVolumeSelector.removeEnabled = False
         self.noduleLabelmapVolumeSelector.showHidden = False
         self.noduleLabelmapVolumeSelector.showChildNodeTypes = False
@@ -689,7 +688,10 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         #self.progressBar.visible = self.distanceLevelSlider.enabled
         self.saveSeedsButton.visible = self.loadSeedsButton.visible = self.__evaluateSegmentationModeOn__
         self.reportsWidget.enableSaveButton(self.__evaluateSegmentationModeOn__)
-        self.radiomicsCollapsibleButton.visible = self.__showRadiomics__
+        # Show the radiomics the moment there is a labelmap for any of the nodules
+        self.radiomicsCollapsibleButton.visible = self.currentVolume is not None and \
+            any(self.logic.getNthNoduleLabelmapNode(self.currentVolume, nodule) is not None
+                for nodule in self.logic.getAllNoduleKeys(self.currentVolume))
 
 
     def addNewNodule(self):
@@ -736,6 +738,9 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Set active Fiducials node
         markupNode = self.logic.getNthFiducialsListNode(self.currentVolume, noduleIndex)
+        if markupNode is None:
+            # The user removed the seeds node from the scene
+            markupNode = self.logic.createFiducialsListNode(self.currentVolume, noduleIndex)
         markupsLogic = slicer.modules.markups.logic()
         markupsLogic.SetActiveList(markupNode)
         # Show markups
@@ -753,11 +758,9 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Nodule Model (if it exists).
         model = self.logic.getNthNoduleModelNode(self.currentVolume, noduleIndex)
         if model:
-            modelsLogic = slicer.modules.models.logic()
-            modelsLogic.SetActiveModelNode(model)
             model.SetDisplayVisibility(True)
 
-        self.noduleLabelmapVolumeSelector.setCurrentNode(self.logic.getNthNoduleLabelmapNode(self.currentVolume, noduleIndex))
+        self.__refreshSegmentationControls__()
 
         # Jump to the central seed (if it exist)
         seeds = self.logic.getSeeds(markupNode)
@@ -1119,12 +1122,23 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # self.logic.printTiming = self.__printTimeCost__
         # self.__analyzedSpheres__.clear()
 
-        self.__showRadiomics__ = False
         self.refreshGUI()
 
     ############
     # Private methods
     ############
+    def __refreshSegmentationControls__(self):
+        """ Show the labelmap and the threshold of the current nodule in the controls. The nodule is not modified """
+        self.noduleLabelmapVolumeSelector.blockSignals(True)
+        self.noduleLabelmapVolumeSelector.setCurrentNode(
+            self.logic.getNthNoduleLabelmapNode(self.currentVolume, self.currentNoduleIndex))
+        self.noduleLabelmapVolumeSelector.blockSignals(False)
+        limits = self.logic.getThresholdLimits(self.currentVolume, self.currentNoduleIndex)
+        if limits is not None:
+            threshold = self.logic.getThreshold(self.currentVolume, self.currentNoduleIndex)
+            self.distanceLevelSlider.minimum, self.distanceLevelSlider.maximum = limits
+            self.distanceLevelSlider.value = int(round((self.logic.defaultThreshold if threshold is None else threshold) * 100))
+        self.refreshGUI()
 
     def _showCurrentLabelmap_(self):
         """ Display the right labelmap for the current background node if it exists"""
@@ -1288,12 +1302,11 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.setActiveNodule(self.nodulesComboBox.itemData(index))
 
     def __onLabelmapVolumeSelectorCurrentIndexChanged__(self, node):
-        if self.currentVolume and node:
+        if self.currentVolume is not None and self.currentNoduleIndex is not None:
+            # The user has chosen the labelmap that will be analyzed for the current nodule (it can be None)
             self.logic.setNthNoduleLabelmapNode(self.currentVolume, self.currentNoduleIndex, node)
             # Make this labelmap the visible one
-            SlicerUtil.setActiveVolumeIds(self.currentVolume.GetID(), node.GetID())
-            # Show the radiomics the moment there is a labelmap for any of the nodules
-            self.__showRadiomics__ = True
+            SlicerUtil.setActiveVolumeIds(self.currentVolume.GetID(), node.GetID() if node is not None else None)
             self.refreshGUI()
 
     def __onEnhanceVisualizationCheckChanged__(self, state):
@@ -1360,36 +1373,27 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         when calling the function "callCLI" in the logic class
         @param noduleIndex: index of the nodule that was segmented
         """
-        self.distanceLevelSlider.value = self.logic.defaultThreshold  # default
-        self._showCurrentLabelmap_()
-        cliOutputScalarNode = self.logic.getNthAlgorithmSegmentationNode(currentVolume, noduleIndex)
-        r = cliOutputScalarNode.GetImageData().GetScalarRange()
-
-        self.distanceLevelSlider.minimum = r[0] * 100
-        self.distanceLevelSlider.maximum = r[1] * 100
-        self.distanceLevelSlider.value = self.logic.defaultThreshold
-
-        self.__onThresholdSegmentationChanged__(forceRefresh=True)
         self.progressBar.hide()
+        self.segmentButton.setEnabled(True)
+        self.logic.updateModels(currentVolume, noduleIndex, self.logic.getDefaultThreshold(currentVolume, noduleIndex))
+        if currentVolume is not self.currentVolume or noduleIndex != self.currentNoduleIndex:
+            # The user selected another nodule while the program was running
+            self.refreshGUI()
+            return
+
+        self._showCurrentLabelmap_()
+        model = self.logic.getNthNoduleModelNode(currentVolume, noduleIndex)
+        model.SetDisplayVisibility(True)
+        self.__refreshSegmentationControls__()
 
         # Center the volume in the first seed
         seeds = self.logic.getSeeds(self.logic.getNthFiducialsListNode(currentVolume, noduleIndex))
         if len(seeds) > 0:
             SlicerUtil.jumpToSeed(seeds[0][1])
-        self.segmentButton.setEnabled(True)
-
-        # Show the radiomics section as soon as ANY nodule has been segmented, as
-        # the user has the option to analyze all nodules in batch mode
-        # self.__showRadiomics__ = True
-        #
-        # self.refreshGUI()
 
         # Change the layout to a regular 3D view (without MIP)
         self.enhanceVisualizationCheckbox.setChecked(False)
         SlicerUtil.changeLayout(1)
-
-        # Select the labelmap in the volume selector
-        self.noduleLabelmapVolumeSelector.setCurrentNode(self.logic.getNthNoduleLabelmapNode(currentVolume, noduleIndex))
 
         # TODO: Zoom to seed with the right zoom value
         #self.zoomToSeed()
@@ -1397,14 +1401,12 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Start the timer that will refresh all the visualization nodes
         # self.timer.start(500)
 
-    def __onThresholdSegmentationChanged__(self, forceRefresh=False):
-        """ Refresh the GUI if the slider value has changed since the last time"""
-        #if forceRefresh or self.lastRefreshValue != self.distanceLevelSlider.value:
-            # Refresh slides
-            # print("DEBUG: updating labelmaps with value:", float(self.distanceLevelSlider.value)/100)
+    def __onThresholdSegmentationChanged__(self):
+        """ The user has chosen another threshold with the slider """
         self.logic.updateModels(self.currentVolume, self.currentNoduleIndex,
                                 float(self.distanceLevelSlider.value) / 100)
-        # self.lastRefreshValue = self.distanceLevelSlider.value
+        self._showCurrentLabelmap_()
+        self.__refreshSegmentationControls__()
 
         # Refresh visible windows
         SlicerUtil.refreshActiveWindows()
@@ -1435,7 +1437,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self.nodulesComboBox.removeItem(self.nodulesComboBox.currentIndex)
 
     def __onSceneClosed__(self, arg1, arg2):
-        # self.timer.stop()
+        self.logic.clear()
         self.resetGUI()
 
     def exit(self):
@@ -1467,6 +1469,20 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     WORKING_MODE_HUMAN = 0
     WORKING_MODE_SMALL_ANIMAL = 1
 
+    # The nodes of a nodule are references of its fiducials node with the role CIP.LesionModel.[type of node]
+    REFERENCE_PREFIX = "CIP.LesionModel."
+    FIDUCIALS = "Fiducials"
+    NODULE_LABELMAP = "noduleLabelmap"      # Labelmap that is analyzed. It can be any labelmap of the scene
+    SEGMENTATION_LABELMAP = "segmentationLabelmap"      # Labelmap created by the segmentation algorithm
+    ALGORITHM_SEGMENTATION = "NoduleAlgorithmSegmentation"
+    NODULE_MODEL = "NoduleModel"
+    # Attribute of the fiducials node. In the scenes saved with old versions the nodes were identified by their names
+    REFERENCES_ATTRIBUTE = "CIP.LesionModel.References"
+    # Attribute of the folder that contains all the nodules of a volume
+    NODULES_FOLDER_ATTRIBUTE = "CIP.LesionModel.NodulesFolder"
+    # Attribute of the labelmap created by the segmentation algorithm
+    THRESHOLD_ATTRIBUTE = "CIP.LesionModel.Threshold"
+
     def __init__(self):
         """
         Constructor
@@ -1486,7 +1502,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         # self.origin = None                  # Current origin (centroid of the nodule)
         self.currentDistanceMaps = {}   # Dictionary of distance maps from the specified origin for each nodule in a particular volume
         self.currentCentroids = {}      # Dictionary of centroid of the nodule in a particular volume
-        self.spheresLabelmaps = {}  # Labelmap of spheres for a particular radius
         self.lesionTypes = {}       # Dict of (Volume, nodule) with the type of lesion (nodule, tumor)
 
         # Different sphere sizes depending on the case
@@ -1496,6 +1511,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
         self.thresholdFilters = {}    # Dictionary of thresholds for each nodule in a particular volume
         self.marchingCubesFilters = {}     # Dictionary of thresholds for each nodule in a particular volume
+        self.modelTransformFilters = {}     # Dictionary of IJK to RAS transformations of the models
 
         self.printTiming = SlicerUtil.IsDevelopment
 
@@ -1621,7 +1637,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         """
         shNode = self.shSceneNode
         root = shNode.GetItemByDataNode(vtkMRMLScalarVolumeNode)
-        return shNode.CreateFolderItem(root, "{}_Nodules".format(vtkMRMLScalarVolumeNode.GetName()))
+        folder = shNode.CreateFolderItem(root, "{}_Nodules".format(vtkMRMLScalarVolumeNode.GetName()))
+        shNode.SetItemAttribute(folder, self.NODULES_FOLDER_ATTRIBUTE, "1")
+        return folder
 
     def getLastNoduleIndex(self, vtkMRMLScalarVolumeNode):
         """
@@ -1668,9 +1686,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         hierNoduleFolder = shNode.CreateFolderItem(nodulesFolder, str(noduleIndex))
 
         # Create the fiducials node
-        fidNode = self._createFiducialsListNode_(vtkMRMLScalarVolumeNode, noduleIndex)
-        # Move it to the right place in the hierarchy
-        self.setNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex, fidNode)
+        self.createFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex)
 
         # Return the root nodule node
         return hierNoduleFolder
@@ -1688,137 +1704,112 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         root = shNode.GetItemByDataNode(vtkMRMLScalarVolumeNode)
         children = vtk.vtkIdList()
         shNode.GetItemChildren(root, children)
-        for i in range(children.GetNumberOfIds()):
-            child = children.GetId(i)
-            if shNode.GetItemLevel(child) == "Folder":
-                return child
+        folders = [children.GetId(i) for i in range(children.GetNumberOfIds())
+                   if shNode.GetItemLevel(children.GetId(i)) == "Folder"]
+        for folder in folders:
+            if shNode.GetItemAttribute(folder, self.NODULES_FOLDER_ATTRIBUTE):
+                return folder
+        for folder in folders:
+            # Scene saved with an old version
+            if shNode.GetItemName(folder).endswith("_Nodules"):
+                shNode.SetItemAttribute(folder, self.NODULES_FOLDER_ATTRIBUTE, "1")
+                return folder
         if createIfNotExist:
             # Create the node because it wasn't found
             return self.createRootNodulesHierarchy(vtkMRMLScalarVolumeNode)
         return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
 
 
-    def getAllNoduleKeys(self, vtkMRMLScalarVolumeNode):
+    def _getNoduleFolders_(self, vtkMRMLScalarVolumeNode):
+        """
+        Get the folders of all the nodules of a volume
+        @return: dictionary noduleIndex-SubjectHierarchyItem. The index is the name of the folder, and not its position
+        """
         shNode = self.shSceneNode
+        folders = OrderedDict()
         root = self.getRootNodulesFolderSubjectHierarchyItem(vtkMRMLScalarVolumeNode, createIfNotExist=False)
-        keys = []
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(root, children)
-        for i in range(children.GetNumberOfIds()):
-            keys.append(int(shNode.GetItemName(children.GetId(i))))
-        return keys
+        if root:
+            children = vtk.vtkIdList()
+            shNode.GetItemChildren(root, children)
+            for i in range(children.GetNumberOfIds()):
+                name = shNode.GetItemName(children.GetId(i))
+                if name.isdigit() and shNode.GetItemLevel(children.GetId(i)) == "Folder":
+                    folders[int(name)] = children.GetId(i)
+        return folders
+
+    def getAllNoduleKeys(self, vtkMRMLScalarVolumeNode):
+        """ Get a list with the indexes of all the nodules of a volume """
+        return list(self._getNoduleFolders_(vtkMRMLScalarVolumeNode).keys())
 
     def getNthNoduleFolder(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
-        Get the Nth SubjectHierarchyItem "Nodule" folder
+        Get the SubjectHierarchyItem "Nodule" folder of a nodule
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex: number of nodule
-        @return: Nth "Nodule" subject hierarchy item ID
+        @return: "Nodule" subject hierarchy item ID, or the invalid item ID if the nodule does not exist
         """
-        nodulesFolder = self.getRootNodulesFolderSubjectHierarchyItem(vtkMRMLScalarVolumeNode)
-        if not nodulesFolder:
-            return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
+        return self._getNoduleFolders_(vtkMRMLScalarVolumeNode).get(
+            noduleIndex, slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID())
 
+    def _getNoduleFolderNodes_(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """
+        Get all the nodes that are in the folder of a nodule
+        """
+        folder = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
+        if not folder:
+            return []
         shNode = self.shSceneNode
         children = vtk.vtkIdList()
-        shNode.GetItemChildren(nodulesFolder, children)
-        if children.GetNumberOfIds() < noduleIndex:
-            print(("WARNING: attempting to access to nodule {} when the total number of children for node {} is {}".format(
-                noduleIndex, shNode.GetItemName(nodulesFolder), children.GetNumberOfIds())))
-            return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
-        return children.GetId(noduleIndex-1)
+        shNode.GetItemChildren(folder, children)
+        nodes = [shNode.GetItemDataNode(children.GetId(i)) for i in range(children.GetNumberOfIds())]
+        return [node for node in nodes if node is not None]
 
-    def _getNthSubjectHierarchyNode_(self, vtkMRMLScalarVolumeNode, noduleIndex, nodeName):
+    def _moveToNoduleFolder_(self, vtkMRMLScalarVolumeNode, noduleIndex, node):
         """
-        Get an item that is a direct child of the nodules folder based on the name of the item
-        @param vtkMRMLScalarVolumeNode:
-        @param noduleIndex:
-        @param nodeName:
-        @return: Node id or slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
+        Move a node to the folder of a nodule. The nodes of the folder are removed with the nodule
         """
-        if noduleIndex is None:
-            return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
-        if noduleIndex <= 0:
-            return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
-        noduleFolder = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
-        if not noduleFolder:
-            return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
         shNode = self.shSceneNode
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(noduleFolder, children)
-        for i in range(children.GetNumberOfIds()):
-            child = children.GetId(i)
-            if shNode.GetItemName(child) == nodeName:
-                #return shNode.GetItemDataNode(child)
-                return child
-        return slicer.vtkMRMLSubjectHierarchyNode.GetInvalidItemID()
+        shNode.SetItemParent(shNode.GetItemByDataNode(node), self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex))
 
-    def _setNthSubjectHierarchyNode_(self, vtkMRMLScalarVolumeNode, noduleIndex, node, nodeName):
+    def _getNthNode_(self, vtkMRMLScalarVolumeNode, noduleIndex, nodeType):
         """
-        Set and associate a node to a particular SubjectHierarchyNode that is a direct child of the nodule folder
-        @param vtkMRMLScalarVolumeNode:
-        @param noduleIndex:
-        @param node: Node
-        @param nodeName: Ex: "Fiducials"
-        @return: True (everything ok) or False
+        Get one of the nodes of a nodule
+        @param vtkMRMLScalarVolumeNode: volume node
+        @param noduleIndex: number of nodule
+        @param nodeType: NODULE_LABELMAP, NODULE_MODEL...
+        @return: node, or None if it does not exist
         """
-        if not vtkMRMLScalarVolumeNode:
-            return False
-        parent = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
-        if not parent:
-            return False
+        fiducialsNode = self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        if fiducialsNode is None:
+            return None
+        if not fiducialsNode.GetAttribute(self.REFERENCES_ATTRIBUTE):
+            # Scene saved with an old version. The names of the nodes are [volume]_[type]_[index]
+            fiducialsNode.SetAttribute(self.REFERENCES_ATTRIBUTE, "1")
+            nodes = self._getNoduleFolderNodes_(vtkMRMLScalarVolumeNode, noduleIndex)
+            for t in (self.NODULE_LABELMAP, self.ALGORITHM_SEGMENTATION, self.NODULE_MODEL):
+                for node in nodes:
+                    if node.GetName().endswith("_{}_{}".format(t, noduleIndex)):
+                        fiducialsNode.SetNodeReferenceID(self.REFERENCE_PREFIX + t, node.GetID())
+                        if t == self.NODULE_LABELMAP:
+                            fiducialsNode.SetNodeReferenceID(self.REFERENCE_PREFIX + self.SEGMENTATION_LABELMAP, node.GetID())
+        return fiducialsNode.GetNodeReference(self.REFERENCE_PREFIX + nodeType)
 
-        # First, clear the possibly existing one
-        self._extractNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, nodeName)
-
-        # Get the subject hierachy item associated to the node
-        shNode = self.shSceneNode
-        itemID = shNode.GetItemByDataNode(node)
-        if not itemID:
+    def _setNthNode_(self, vtkMRMLScalarVolumeNode, noduleIndex, nodeType, node, moveToFolder=True):
+        """
+        Set one of the nodes of a nodule
+        @param nodeType: NODULE_LABELMAP, NODULE_MODEL...
+        @param node: node, or None to remove the relation with the nodule
+        @param moveToFolder: False for the nodes that were not created by this module
+        @return: True (everything ok) or False if the nodule does not exist
+        """
+        self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, nodeType)      # Import the nodes of the old versions if necessary
+        fiducialsNode = self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        if fiducialsNode is None:
             return False
-        # Set the parent
-        shNode.SetItemParent(itemID, parent)
+        fiducialsNode.SetNodeReferenceID(self.REFERENCE_PREFIX + nodeType, node.GetID() if node is not None else None)
+        if node is not None and moveToFolder:
+            self._moveToNoduleFolder_(vtkMRMLScalarVolumeNode, noduleIndex, node)
         return True
-
-    def _extractNthSubjectHierarchyNode_(self, vtkMRMLScalarVolumeNode, noduleIndex, nodeName):
-        if noduleIndex < 0:
-            return
-        noduleFolder = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
-        if not noduleFolder:
-            return
-        shNode = self.shSceneNode
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(noduleFolder, children)
-        for i in range(children.GetNumberOfIds()):
-            child = children.GetId(i)
-            if shNode.GetItemName(child) == nodeName:
-                # Disassociate the Subject Hierarchy Node from the nodule folder
-                shNode.SetItemParent(child, shNode.GetSceneItemID())
-                return
-
-    # def _moveNodeToNodulesFolder_(self, vtkMRMLScalarVolumeRootNode, noduleIndex, node):
-    #     """
-    #     Get the subject hierarchy node for a node and move it to the corresponding nodule folder
-    #     @param vtkMRMLScalarVolumeRootNode: vtkMRMLScalarVolumeNode root of the hierarchy
-    #     @param noduleIndex: nodule index where the node must be moved
-    #     @param node: node that must be moved
-    #     @return: True iv everything went fine or False otherwise
-    #     """
-    #     # Get the nodules folder
-    #     if not vtkMRMLScalarVolumeRootNode:
-    #         return False
-    #     parent = self.getNthNoduleFolder(vtkMRMLScalarVolumeRootNode, noduleIndex)
-    #     if not parent:
-    #         return False
-    #     # Get the subject hierachy item associated to the node
-    #     shNode = self.shSceneNode
-    #     shn = shNode.GetItemByDataNode(node)
-    #     if not shn:
-    #         return False
-    #     # Set the parent
-    #     shn.SetParentNodeID(parent.GetID())
-    #     return True
-
 
     def getNthFiducialsListNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -1827,20 +1818,14 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param noduleIndex: int number of nodule (starting at 1)
         @return: vtkMRMLMarkupsFiducialNode (or None if not found)
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                                                 "{}_Fiducials_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
-
-    def setNthFiducialsListNode(self, vtkMRMLScalarVolumeNode, noduleIndex, vtkMRMLMarkupsFiducialNode):
-        """
-        Set the current fiducialsListNode for the specified volume and index of nodule
-        @param vtkMRMLScalarVolumeNode: volume node
-        @param noduleIndex: int number of nodule (starting at 1)
-        @param vtkMRMLMarkupsFiducialNode: markups node to set
-        @return: True if everything went fine
-        """
-        nodeName = "{}_Fiducials_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, vtkMRMLMarkupsFiducialNode, nodeName)
+        nodes = [node for node in self._getNoduleFolderNodes_(vtkMRMLScalarVolumeNode, noduleIndex)
+                 if node.IsA("vtkMRMLMarkupsFiducialNode")]
+        # The user could have moved other nodes to this folder
+        for node in nodes:
+            if node.GetAttribute(self.REFERENCES_ATTRIBUTE) \
+                    or node.GetName().endswith("_{}_{}".format(self.FIDUCIALS, noduleIndex)):
+                return node
+        return None
 
     def getSeeds(self, fiducialsNode):
         """
@@ -1881,29 +1866,22 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
     def getNthNoduleLabelmapNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
-        Get the current annotation rulers hierarchy node for the specified volume and index of nodule
+        Get the labelmap that will be analyzed for the specified volume and index of nodule
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex:  number of nodule (starting at 1)
         @return: labelmap node or None
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                                        "{}_noduleLabelmap_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
-
+        return self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_LABELMAP)
 
     def setNthNoduleLabelmapNode(self, vtkMRMLScalarVolumeNode, noduleIndex, labelmapNode):
         """
-        Set the current labelmap for the specified volume and index of nodule
+        Set the labelmap that will be analyzed for the specified volume and index of nodule. It is not moved in the scene
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex: int number of nodule (starting at 1)
-        @param vtkMRMLMarkupsFiducialNode: markups node to set
+        @param labelmapNode: labelmap node or None
         @return: True if everything went fine
         """
-        if vtkMRMLScalarVolumeNode is None or labelmapNode is None:
-            return False
-        nodeName = "{}_noduleLabelmap_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, labelmapNode, nodeName)
-
+        return self._setNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_LABELMAP, labelmapNode, moveToFolder=False)
 
     def getNthAlgorithmSegmentationNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -1912,9 +1890,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param noduleIndex:  number of nodule (starting at 1)
         @return: scalar node or None
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                             "{}_NoduleAlgorithmSegmentation_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
+        return self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.ALGORITHM_SEGMENTATION)
 
     def setNthAlgorithmSegmentationNode(self, vtkMRMLScalarVolumeNode, noduleIndex, node):
         """
@@ -1923,8 +1899,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param node: labelmap node to set
         @return: True if everything went fine
         """
-        nodeName = "{}_NoduleAlgorithmSegmentation_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, node, nodeName)
+        return self._setNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.ALGORITHM_SEGMENTATION, node)
 
     def getNthNoduleModelNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -1933,9 +1908,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param noduleIndex:  number of nodule (starting at 1)
         @return: model node or None
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                                            "{}_NoduleModel_{}".format(vtkMRMLScalarVolumeNode.GetName(),noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
+        return self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_MODEL)
 
     def setNthNoduleModelNode(self, vtkMRMLScalarVolumeNode, noduleIndex, modelNode):
         """
@@ -1944,27 +1917,17 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param modelNode: model node to set
         @return: True if everything went fine
         """
-        nodeName = "{}_NoduleModel_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, modelNode, nodeName)
+        return self._setNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_MODEL, modelNode)
 
     def getAllSphereLabelmapNodes(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
         Get all the sphere labelmaps for this nodule
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex:  number of nodule (starting at 1)
-        @return: vtkMRMLAnnotationHierarchyNode
+        @return: list of labelmap nodes
         """
-        # Get all the nodes that can be a sphere labelmap
-        folder = self.getNthNoduleFolder(vtkMRMLScalarVolumeNode, noduleIndex)
-        nodes = []
-        children = vtk.vtkIdList()
-        self.shSceneNode.GetItemChildren(folder, children)
-        for i in range(children.GetNumberOfIds()):
-            node = self.shSceneNode.GetItemDataNode(children.GetId(i))
-            if node:
-                if "SphereLabelmap" in node.GetName():
-                    nodes.append(node)
-        return nodes
+        return [node for node in self._getNoduleFolderNodes_(vtkMRMLScalarVolumeNode, noduleIndex)
+                if "SphereLabelmap" in node.GetName()]
 
     def getNthSphereLabelmapNode(self, vtkMRMLScalarVolumeNode, noduleIndex, sphereRadius):
         """
@@ -1972,12 +1935,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param vtkMRMLScalarVolumeNode: volume node
         @param noduleIndex:  number of nodule (starting at 1)
         @param sphereRadius: radius of the sphere
-        @return: vtkMRMLAnnotationHierarchyNode or None
+        @return: labelmap node or None
         """
-        nodeId = self._getNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex,
-                                                 "{}_SphereLabelmap_r{}_{}".format(vtkMRMLScalarVolumeNode.GetName(),
-                                                                                     sphereRadius, noduleIndex))
-        return self.shSceneNode.GetItemDataNode(nodeId)
+        return self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, "SphereLabelmap_r{}".format(sphereRadius))
 
     def setNthSphereLabelmapNode(self, vtkMRMLScalarVolumeNode, noduleIndex, modelNode, sphereRadius):
         """
@@ -1987,8 +1947,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param sphereRadius: radius of the sphere
         @return: True if everything went fine
         """
-        nodeName = "{}_SphereLabelmap_r{}_{}".format(vtkMRMLScalarVolumeNode.GetName(), sphereRadius, noduleIndex)
-        return self._setNthSubjectHierarchyNode_(vtkMRMLScalarVolumeNode, noduleIndex, modelNode, nodeName)
+        return self._setNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, "SphereLabelmap_r{}".format(sphereRadius), modelNode)
 
 
     def getAllFiducialNodes(self, vtkMRMLScalarVolumeNode):
@@ -1996,21 +1955,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         Get a list of Markup nodes for all the current nodules
         @return: list of markup nodes
         """
-        rootNodulesParentId = self.getRootNodulesFolderSubjectHierarchyItem(vtkMRMLScalarVolumeNode, createIfNotExist=False)
-        nodules = vtk.vtkIdList()
-        self.shSceneNode.GetItemChildren(rootNodulesParentId, nodules)
-        numberOfNodules = nodules.GetNumberOfIds()
-        fidNodes = []
-        for i in range(numberOfNodules):
-            # Get all the children for the nodule
-            noduleChildren = vtk.vtkIdList()
-            self.shSceneNode.GetItemChildren(nodules.GetId(i), noduleChildren)
-            # Loop over the children to find the Markups nodes
-            for j in range(noduleChildren.GetNumberOfIds()):
-                node = self.shSceneNode.GetItemDataNode(noduleChildren.GetId(j))
-                if node is not None and isinstance(node, slicer.vtkMRMLMarkupsFiducialNode):
-                    fidNodes.append(node)
-        return fidNodes
+        fidNodes = [self.getNthFiducialsListNode(vtkMRMLScalarVolumeNode, noduleIndex)
+                    for noduleIndex in self.getAllNoduleKeys(vtkMRMLScalarVolumeNode)]
+        return [node for node in fidNodes if node is not None]
 
     def getNumberOfFiducials(self, volumeId, noduleIndex):
         """ Get the number of fiducials currently set for this volume
@@ -2069,17 +2016,42 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
                                                                             onCLISegmentationFinishedCallback))
         return result
 
-    def updateModels(self, vtkMRMLScalarVolumeNode, noduleIndex, newThreshold):
-        """ Modify the threshold for the current volume (update the model)
-        @param newThreshold: new threshold (all the voxels below this threshold will be considered nodule)
+    def getThresholdLimits(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Limits of the threshold for the result of the segmentation algorithm
+        @return: tuple (minimum, maximum), multiplied by 100, or None if the nodule was not segmented with the algorithm
         """
-        thresholdFilter = self.thresholdFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
-        thresholdFilter.ThresholdByUpper(newThreshold)
-        thresholdFilter.Update()
-        marchingCubesFilter = self.marchingCubesFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
-        marchingCubesFilter.SetValue(0, newThreshold)
-        marchingCubesFilter.Update()
-        # self.currentLabelmapArray = slicer.util.array(self.currentLabelmap.GetName())
+        levelSet = self.getNthAlgorithmSegmentationNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        if levelSet is None or levelSet.GetImageData() is None:
+            return None
+        minimum, maximum = levelSet.GetImageData().GetScalarRange()
+        return int(np.floor(minimum * 100)), int(np.floor(maximum * 100))
+
+    def getDefaultThreshold(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Default threshold for a nodule, that must be inside of the limits """
+        minimum, maximum = self.getThresholdLimits(vtkMRMLScalarVolumeNode, noduleIndex)
+        return min(max(self.defaultThreshold * 100, minimum), maximum) / 100.0
+
+    def getThreshold(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Threshold that was used to create the labelmap of the segmentation algorithm
+        @return: float, or None if it is not known (scenes saved with old versions)
+        """
+        labelmap = self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.SEGMENTATION_LABELMAP)
+        value = labelmap.GetAttribute(self.THRESHOLD_ATTRIBUTE) if labelmap is not None else None
+        return float(value) if value else None
+
+    def updateModels(self, vtkMRMLScalarVolumeNode, noduleIndex, newThreshold):
+        """ Create the labelmap and the model of a nodule from the result of the segmentation algorithm and a threshold.
+        That labelmap will be the one that is analyzed
+        @param newThreshold: new threshold (all the voxels above this threshold will be considered nodule)
+        """
+        labelmap, model = self.__connectFilters__(vtkMRMLScalarVolumeNode, noduleIndex)
+        key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
+        self.thresholdFilters[key].ThresholdByUpper(newThreshold)
+        self.thresholdFilters[key].Update()
+        self.marchingCubesFilters[key].SetValue(0, newThreshold)
+        self.modelTransformFilters[key].Update()
+        labelmap.SetAttribute(self.THRESHOLD_ATTRIBUTE, str(float(newThreshold)))
+        self.setNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, labelmap)
         # Invalidate distances (the nodule is going to change)
         self.__invalidateDistances__(vtkMRMLScalarVolumeNode, noduleIndex)
         # Refresh 3D view
@@ -2166,9 +2138,19 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
         for ruler in self.getNthAxis(vtkMRMLScalarVolumeNode, noduleIndex):
             self.rulers.remove(ruler)
-        shNode = self.shSceneNode
-        shNode.RemoveItem(node)
+        self.__invalidateDistances__(vtkMRMLScalarVolumeNode, noduleIndex)
+        # The index can be used again for a new nodule
+        key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
+        for d in (self.thresholdFilters, self.marchingCubesFilters, self.modelTransformFilters, self.lesionTypes):
+            d.pop(key, None)
+        self.shSceneNode.RemoveItem(node)
         return True
+
+    def clear(self):
+        """ Forget the data of all the nodules. The ids of the volumes can be used again after closing a scene """
+        for d in (self.currentDistanceMaps, self.currentCentroids, self.lesionTypes, self.thresholdFilters,
+                  self.marchingCubesFilters, self.modelTransformFilters):
+            d.clear()
 
     def createDefaultAxis(self, vtkMRMLScalarVolumeNode, noduleIndex, seedPosition, maxRadius=None):
         """
@@ -2222,10 +2204,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     ################
     # PROTECTED/PRIVATE METHODS
     ################
-    def _createFiducialsListNode_(self, vtkMRMLScalarVolumeNode, noduleIndex):
-        """ Create a new fiducials list node for the current volume
-        @param fiducialsNodeName: fiducials node name that will be created
-        @param onModifiedCallback: function that will be connected to node's "ModifiedEvent"
+    def createFiducialsListNode(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Create the node with the seeds of a nodule. This node has also the references to the rest of the nodes of the nodule
         @return: Fiducials node
         """
         fiducialsNodeName="{}_Fiducials_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex)
@@ -2239,6 +2219,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         displayNode.SetSelectedColor(1, 0, 0)
         displayNode.SetGlyphScale(2)
         displayNode.SetGlyphType(slicer.vtkMRMLMarkupsDisplayNode.Diamond2D)
+        self._moveToNoduleFolder_(vtkMRMLScalarVolumeNode, noduleIndex, fiducialsNode)
+        # The nodes that may be in the folder are found by their names if the seeds node was removed by the user
+        self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.NODULE_LABELMAP)
         return fiducialsNode
 
     def __onNoduleSegmentationCLIStateUpdated__(self, caller, vtkMRMLScalarVolumeNode, noduleIndex, callbackFunctionWhenFinished=None):
@@ -2258,66 +2241,71 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
     def __processNoduleSegmentationCLIResults__(self, vtkMRMLScalarVolumeNode, noduleIndex, callbackFunction=None):
         """ Method called once that the CLI has finished the process.
-        Create a new labelmap (currentLabelmap) and a model node with the result of the process.
-        It also creates a numpy array associated with the labelmap (currentLabelmapArray)
+        Create the labelmap and the model node with the result of the process
         @param noduleIndex: index of the nodule that is being processed
         """
-        if not (vtkMRMLScalarVolumeNode.GetID(), noduleIndex) in self.thresholdFilters:
-            self.thresholdFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)] = vtk.vtkImageThreshold()
-        thresholdFilter = self.thresholdFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
+        isNew = self.getNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex) is None
+        if callbackFunction is not None:
+            # Delegate the responsibility of updating the models with a chosen threshold (regular case)
+            callbackFunction(vtkMRMLScalarVolumeNode, noduleIndex)
+        else:
+            self.updateModels(vtkMRMLScalarVolumeNode, noduleIndex,
+                              self.getDefaultThreshold(vtkMRMLScalarVolumeNode, noduleIndex))  # Use default threshold value
 
-        # The cliOutputScalarNode is new, so we have to set all the values again
+        if isNew:
+            # Center the 3D view in the seed/s
+            layoutManager = slicer.app.layoutManager()
+            if layoutManager is not None and layoutManager.threeDViewCount > 0:
+                layoutManager.threeDWidget(0).threeDView().resetFocalPoint()
+
+    def __connectFilters__(self, vtkMRMLScalarVolumeNode, noduleIndex):
+        """ Connect the result of the segmentation algorithm with the labelmap and the model of the nodule, that are created if
+        necessary. The filters are created again after loading a scene.
+        @return: tuple with the labelmap and the model
+        """
+        key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
         cliOutputScalarNode = self.getNthAlgorithmSegmentationNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        if key not in self.thresholdFilters:
+            self.thresholdFilters[key] = vtk.vtkImageThreshold()
+            self.marchingCubesFilters[key] = vtk.vtkMarchingCubes()
+            self.modelTransformFilters[key] = vtk.vtkTransformPolyDataFilter()
+
+        # Set all the values again, because the result of the algorithm could be new
+        thresholdFilter = self.thresholdFilters[key]
         thresholdFilter.SetInputData(cliOutputScalarNode.GetImageData())
         thresholdFilter.SetReplaceOut(True)
         thresholdFilter.SetOutValue(0)  # Value of the background
         thresholdFilter.SetInValue(1)  # Value of the segmented nodule
         thresholdFilter.SetOutputScalarTypeToUnsignedShort()    # Follow CIP labelmap convention
+        marchingCubesFilter = self.marchingCubesFilters[key]
+        marchingCubesFilter.SetInputData(cliOutputScalarNode.GetImageData())
+        # Align the model with the segmented labelmap applying a transformation
+        ijkToRAS = vtk.vtkMatrix4x4()
+        cliOutputScalarNode.GetIJKToRASMatrix(ijkToRAS)
+        transform = vtk.vtkTransform()
+        transform.SetMatrix(ijkToRAS)
+        self.modelTransformFilters[key].SetTransform(transform)
+        self.modelTransformFilters[key].SetInputConnection(marchingCubesFilter.GetOutputPort())
 
-        labelmap = self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        labelmap = self._getNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.SEGMENTATION_LABELMAP)
         if labelmap is None:
             # Create a labelmap with the same dimensions that the ct volume
             labelmap = SlicerUtil.getLabelmapFromScalar(cliOutputScalarNode,
                                             "{}_noduleLabelmap_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-            labelmap.SetImageDataConnection(thresholdFilter.GetOutputPort())
-            # Associate it to the right place in the Subject Hierarchy Tree
-            self.setNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, labelmap)
-            # self._moveNodeToNodulesFolder_(vtkMRMLScalarVolumeNode, noduleIndex, labelmap.GetID())
+            self._setNthNode_(vtkMRMLScalarVolumeNode, noduleIndex, self.SEGMENTATION_LABELMAP, labelmap)
+        labelmap.SetImageDataConnection(thresholdFilter.GetOutputPort())
 
-        if not (vtkMRMLScalarVolumeNode.GetID(), noduleIndex) in self.marchingCubesFilters:
-            self.marchingCubesFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)] = vtk.vtkMarchingCubes()
-        marchingCubesFilter = self.marchingCubesFilters[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
-
-        # The cliOutputScalarNode is new, so we have to set all the values again
-        marchingCubesFilter.SetInputData(cliOutputScalarNode.GetImageData())
-        marchingCubesFilter.SetValue(0, self.defaultThreshold)
-
-        currentModelNode = self.getNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex)
-        newNode = currentModelNode is None
-        if newNode:
-            # Create the result model node and connect it to the pipeline
-            modelsLogic = slicer.modules.models.logic()
-            currentModelNode = modelsLogic.AddModel(marchingCubesFilter.GetOutputPort())
-            currentModelNode.SetName("{}_NoduleModel_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
-            # Set the model to the right subject hierarchy node
-            self.setNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex, currentModelNode)
-            currentModelNode.GetDisplayNode().SetColor(0.255, 0.737, 0.851)
-
-        if callbackFunction is not None:
-            # Delegate the responsibility of updating the models with a chosen threshold (regular case)
-            callbackFunction(vtkMRMLScalarVolumeNode, noduleIndex)
+        model = self.getNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        if model is None:
+            # Create the result model node. It is displayed when the nodule is active
+            model = slicer.modules.models.logic().AddModel(self.modelTransformFilters[key].GetOutputPort())
+            model.SetName("{}_NoduleModel_{}".format(vtkMRMLScalarVolumeNode.GetName(), noduleIndex))
+            model.GetDisplayNode().SetColor(0.255, 0.737, 0.851)
+            model.SetDisplayVisibility(False)
+            self.setNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex, model)
         else:
-            self.updateModels(vtkMRMLScalarVolumeNode, noduleIndex, self.defaultThreshold)  # Use default threshold value
-
-        if newNode:
-            # Align the model with the segmented labelmap applying a transformation
-            transformMatrix = vtk.vtkMatrix4x4()
-            labelmap.GetIJKToRASMatrix(transformMatrix)
-            currentModelNode.ApplyTransformMatrix(transformMatrix)
-            # Center the 3D view in the seed/s
-            layoutManager = slicer.app.layoutManager()
-            if layoutManager is not None and layoutManager.threeDViewCount > 0:
-                layoutManager.threeDWidget(0).threeDView().resetFocalPoint()
+            model.SetPolyDataConnection(self.modelTransformFilters[key].GetOutputPort())
+        return labelmap, model
 
     def __invalidateDistances__(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """ Invalidate the current nodule centroid, distance maps, etc.
