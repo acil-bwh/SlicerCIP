@@ -1,8 +1,6 @@
-import os, sys, string
 from collections import OrderedDict
 import unittest
 import vtk, qt, ctk, slicer
-import numpy as np
 import SimpleITK as sitk
 import sitkUtils
 
@@ -10,51 +8,11 @@ import sitkUtils
 from slicer.ScriptedLoadableModule import *
 
 from CIP.ui import CaseReportsWidget
-from CIP.ui import PreProcessingWidget
-from CIP.ui import PdfReporter
 from CIP.logic.SlicerUtil import SlicerUtil
 
 #
 # Calc Scoring
 #
-
-class MouseInteractorActor(vtk.vtkInteractorStyleTrackballCamera):
-    def __init__(self):
-        self.AddObserver('LeftButtonPressEvent', self.onLeftButtonPressEvent)
-        self.AddObserver('MouseMoveEvent', self.onMouseMoveEvent)
-        self.AddObserver('LeftButtonReleaseEvent', self.onLeftButtonReleaseEvent)
-        self._lastPickedActor = None
-        self._lastPickedProperty = vtk.vtkProperty()
-        self._mouseMoved = False
-    def lastPickedActor(self):
-        return self._lastPickedActor() if self._lastPickedActor else None
-    def onLeftButtonPressEvent(self, obj, evt):
-        self._mouseMoved = False
-        self.OnLeftButtonDown()
-    def onMouseMoveEvent(self, obj, evt):
-        self._mouseMoved = True
-        self.OnMouseMove()
-    def onLeftButtonReleaseEvent(self, obj, evt):
-        if not self._mouseMoved:
-            clickPos = self.GetInteractor().GetEventPosition()
-            #Pick from this location
-            picker = vtk.vtkPropPicker()
-            picker.Pick(clickPos[0], clickPos[1], 0, self.GetDefaultRenderer())
-            #If we picked something before, reset its property
-            if self.lastPickedActor():
-                self.lastPickedActor().GetProperty().DeepCopy(self._lastPickedProperty)
-            self._lastPickedActor = picker.GetActor() if picker.GetActor() else None
-            if self.lastPickedActor():
-                #Save the property of the picked actor
-                self._lastPickedProperty.DeepCopy(self.lastPickedActor().GetProperty())
-                #Highlight the picked actor
-                self.lastPickedActor().GetProperty().SetColor(1.0, 0.0, 0.0)
-                self.lastPickedActor().GetProperty().SetDiffuse(1.0)
-                self.lastPickedActor().GetProperty().SetSpecular(0.0)
-            else:
-                print ('No actor get pickered')
-        #Call parent member
-        self.OnLeftButtonUp()
 
 class CIP_CalciumScoring(ScriptedLoadableModule):
     def __init__(self, parent):
@@ -70,20 +28,6 @@ class CIP_CalciumScoring(ScriptedLoadableModule):
 
         #Add to help the reference about the method.
         #C. H McCollough, Radiology, 243(2), 2007
-
-        # Add this test to the SelfTest module's list for discovery when the module
-        # is created.  Since this module may be discovered before SelfTests itself,
-        # create the list if it doesn't already exist.
-    #     try:
-    #         slicer.selfTests
-    #     except AttributeError:
-    #         slicer.selfTests = {}
-    #     slicer.selfTests['CIP_CalciumScoring'] = self.runTest
-    #
-    # def runTest(self):
-    #     tester = CIP_CalciumScoringTest()
-    #     tester.runTest()
-    #     print "runTest"
 
 
 #
@@ -106,28 +50,21 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             self.setup()
             self.parent.show()
 
-        self.priority = 2
-        self.calcificationType = 0
         self.ThresholdMin = 130.0
         self.ThresholdMax = 1000.0
         self.MinimumLesionSize = 1
         self.MaximumLesionSize = 500
-        self.croppedVolumeNode = slicer.vtkMRMLScalarVolumeNode()
-        self.threshImage = vtk.vtkImageData()
         self.marchingCubes = vtk.vtkDiscreteMarchingCubes()
         self.transformPolyData = vtk.vtkTransformPolyDataFilter()
 
         self.selectedLabelList = []
         self.labelScores = []
-        self.selectedLabels = {}
         self.modelNodes = []
         self.voxelVolume = 1.
         self.sx = 1.
         self.sy = 1.
         self.sz = 1.
         self.selectedRGB = [1,0,0]
-        self.observerTags = []
-        self.xy = []
 
         self.summary_reports=["Agatston Score","Mass Score","Volume"]
 
@@ -141,16 +78,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.columnsDict["CaseID"] = "CaseID"
         for sr in self.summary_reports:
             self.columnsDict[sr.replace(" ","")]=sr
-
-    def __del__(self):
-        for observee,tag in self.observerTags:
-            observee.RemoveObserver(tag)
-        self.observerTags = []
-
-    # def enter(self):
-    #     print "Enter"
-    # def exit(self):
-    #     print "Exit"
 
     def setup(self):
         # Instantiate and connect widgets ...
@@ -184,15 +111,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.inputSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onVolumeChanged)
         self.volumeNode = self.inputSelector.currentNode()
         
-        #
-        # calcification type
-        #
-#        self.calcificationTypeBox = qt.QComboBox()
-#        self.calcificationTypeBox.addItem("Heart")
-#        self.calcificationTypeBox.addItem("Aorta")
-#        parametersFormLayout.addRow("Region", self.calcificationTypeBox)
-#        self.calcificationTypeBox.connect("currentIndexChanged(int)", self.onTypeChanged)
-
         self.ThresholdRange = ctk.ctkRangeWidget()
         self.ThresholdRange.minimum = 0
         self.ThresholdRange.maximum = 2000
@@ -283,7 +201,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         slicer.mrmlScene.AddNode(self.roiNode)
         self.ROIWidget.setMRMLAnnotationROINode(self.roiNode)
         roiFormLayout.addRow("", self.ROIWidget)
-        #self.roiNode.AddObserver("ModifiedEvent", self.onROIChangedEvent, 1)
 
         # Add vertical spacer
         self.layout.addStretch(1)
@@ -355,35 +272,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             dnode.SetColor(rgb)
 
 
-    def setInteractor(self):
-        self.renderWindow = slicer.app.layoutManager().threeDWidget(0).threeDView().renderWindow()
-        self.iren = self.renderWindow.GetInteractor()
-        lm = slicer.app.layoutManager()
-        for v in range(lm.threeDViewCount):
-            td = lm.threeDWidget(v)
-            ms = vtk.vtkCollection()
-            td.getDisplayableManagers(ms)
-            for i in range(ms.GetNumberOfItems()):
-                m = ms.GetItemAsObject(i)
-                if m.GetClassName() == "vtkMRMLModelDisplayableManager":
-                    self.dispManager = m
-                    break
-
-        self.propPicker = vtk.vtkPropPicker()
-        self.iren.SetPicker(self.propPicker)
-        #self.propPicker.AddObserver("EndPickEvent", self.PickProp)
-        #self.propPicker.AddObserver("PickEvent", self.PickProp)
-        self.renderer = slicer.app.layoutManager().threeDWidget(0).threeDView().renderWindow().GetRenderers().GetFirstRenderer()
-        tag = self.iren.AddObserver("LeftButtonReleaseEvent", self.processEvent, self.priority)
-        self.observerTags.append([self.iren,tag])
-        tag = self.iren.AddObserver("MouseMoveEvent", self.processEvent, self.priority)
-        self.observerTags.append([self.iren,tag])
-
-        self.mouseInteractor = MouseInteractorActor()
-        self.mouseInteractor.SetDefaultRenderer(self.renderer)
-        self.iterStyleSave = iren.GetInteractorStyle()
-        self.iren.SetInteractorStyle(self.mouseInteractor)
-
     def onVolumeChanged(self, value):
         self.volumeNode = self.inputSelector.currentNode()
         if self.volumeNode != None: 
@@ -398,19 +286,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             self.sx=sp[0]
             self.sy=sp[1]
             self.sz=sp[2]
-        #self.createModels()
-
-    def onTypeChanged(self, value):
-        self.calcificationType = value
-        if self.calcificationType == 0:
-            self.roiCollapsibleButton.setEnabled(1)
-            self.ROIWidget.setEnabled(1)
-            self.roiNode.SetDisplayVisibility(1)
-            #self.logic.cropVolumeWithROI(self.volumeNode, self.roiNode, self.croppedVolumeNode)
-        else:
-            self.roiCollapsibleButton.setEnabled(0)
-            self.ROIWidget.setEnabled(0)
-            self.roiNode.SetDisplayVisibility(0)
         #self.createModels()
 
     def onMinSizeChanged(self, value):
@@ -429,10 +304,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.ThresholdMax = value
         #self.createModels()
 
-    def onROIChangedEvent(self, observee, event):
-        pass
-        #self.createModels()
-    
     def onUpdate(self):
         self.createModels()
 
@@ -442,24 +313,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             slicer.mrmlScene.RemoveNode(m.GetDisplayNode())
             slicer.mrmlScene.RemoveNode(m)
         self.modelNodes = []
-        self.selectedLabels = {}
-
-    def PickProp(self, object, event):  
-        # print "PICK"
-        pickedActor = self.propPicker.GetActor()
-        poly = pickedActor.GetMapper().GetInput()
-        label = self.selectedLabels[poly]
-        print(("picked label = ", label))
-
-    def processEvent(self,observee,event):
-        # print "PICK EVENT", event
-        self.xy = self.iren.GetEventPosition()
-        self.propPicker.PickProp(self.xy[0], self.xy[1], self.renderer)
-        pickedActor = self.propPicker.GetActor()
-        if pickedActor:
-            poly = pickedActor.GetMapper().GetInput()
-            label = self.selectedLabels[poly]
-            print(("picked label = ", label))
 
     def onSaveReport(self):
         """ Save the current values in a persistent csv file
@@ -497,9 +350,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         for sr in self.summary_reports:
             self.labelScores[sr]=[]
         self.selectedLabelList = []
-        if self.calcificationType == 0 and self.volumeNode and self.roiNode:
-            #print 'in Heart Create Models'
-
+        if self.volumeNode and self.roiNode:
             slicer.vtkSlicerCropVolumeLogic().CropVoxelBased(self.roiNode, self.volumeNode, self.croppedNode)
             croppedImage    = sitk.ReadImage( sitkUtils.GetSlicerITKReadWriteAddress(self.croppedNode.GetName()))
             thresholdImage  = sitk.BinaryThreshold(croppedImage,self.ThresholdMin, self.ThresholdMax, 1, 0)
@@ -576,44 +427,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 count = count+1
 
                 self.modelNodes.append(modelNode)
-                self.selectedLabels[poly] = n
-                #a = slicer.util.array(tn.GetID())
-                #sa = sitk.GetImageFromArray(a)
             for sr in self.summary_reports:
                 self.scoreField[sr].setText(self.totalScores[sr])
-        else:
-            print ("not implemented")
-
-
-#
-# CIP_CalciumScoringLogic
-#
-
-class CIP_CalciumScoringLogic(ScriptedLoadableModuleLogic):
-    """This class should implement all the actual
-    computation done by your module.  The interface
-    should be such that other python code can import
-    this class and make use of the functionality without
-    requiring an instance of the Widget
-    """
-
-    def __init__(self):
-        self.cropVolumeLogic = slicer.vtkSlicerCropVolumeLogic()
-        self.threshold = vtk.vtkImageThreshold()
-
-    def cropVolumeWithROI(self, volumeNode, roiNode, croppedVolume):
-        self.cropVolumeLogic.CropVoxelBased(roiNode, volumeNode, croppedVolume)
-        #print croppedVolume
-
-    def thresoldImage(self, inImage, value, threshImage):
-        self.threshold.SetInputData(inImage)
-        self.threshold.ThresholdByUpper(value)
-        self.threshold.SetReplaceIn(1)
-        self.threshold.SetReplaceOut(1)
-        self.threshold.SetInValue(1)
-        self.threshold.SetOutValue(0)
-        self.threshold.Update()
-        threshImage.DeepCopy(self.threshold.GetOutput())
 
 
 class CIP_CalciumScoringTest(unittest.TestCase):
