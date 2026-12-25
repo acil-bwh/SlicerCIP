@@ -60,10 +60,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.selectedLabelList = []
         self.labelScores = []
         self.modelNodes = []
-        self.voxelVolume = 1.
-        self.sx = 1.
-        self.sy = 1.
-        self.sz = 1.
+        self.numberOfLargeLesions = 0   # Regions that are not listed because of their size
+        self.resultsState = None    # Data that were used to compute the lesions that are displayed (see getCurrentState)
         self.selectedRGB = [1,0,0]
 
         self.summary_reports=["Agatston Score","Mass Score","Volume"]
@@ -94,6 +92,10 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
         # Layout within the dummy collapsible button
         parametersFormLayout = qt.QFormLayout(parametersCollapsibleButton)
+
+        # State of the scores. It is displayed below the table
+        self.statusLabel = qt.QLabel()
+        self.statusLabel.setWordWrap(True)
 
         #
         # target volume selector
@@ -136,7 +138,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.scoreField=dict()
         for sr in self.summary_reports:
           self.scoreField[sr] = qt.QLineEdit()
-          self.scoreField[sr].setText(0)
+          self.scoreField[sr].setText("0")
+          # The values that are saved are always the computed ones
+          self.scoreField[sr].setReadOnly(True)
           parametersFormLayout.addRow("Total "+sr, self.scoreField[sr])
         
         
@@ -167,6 +171,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         
         parametersFormLayout.addRow(self.updateButton, self.selectLabels)
 
+        parametersFormLayout.addRow(self.statusLabel)
 
         #
         # Save Widget Area
@@ -261,7 +266,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                     self.totalScores[sr] = self.totalScores[sr] + self.labelScores[sr][n]
 
         for sr in self.summary_reports:
-            self.scoreField[sr].setText(self.totalScores[sr])
+            self.scoreField[sr].setText(str(self.totalScores[sr]))
 
     def updateModels(self):
         for n in range(0, len(self.selectedLabelList)):
@@ -278,6 +283,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
 
     def onVolumeChanged(self, value):
+        # The lesions that are displayed belong to the previous volume
+        self.clearResults()
         self.volumeNode = self.inputSelector.currentNode()
         if self.volumeNode != None: 
             xyz = [0,0,0]
@@ -286,31 +293,73 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             xyz[:]=[x*0.2 for x in xyz]
             self.roiNode.SetXYZ(c)
             self.roiNode.SetRadiusXYZ(xyz)
-            sp = self.volumeNode.GetSpacing()
-            self.voxelVolume = sp[0]*sp[1]*sp[2]
-            self.sx=sp[0]
-            self.sy=sp[1]
-            self.sz=sp[2]
         #self.createModels()
 
     def onMinSizeChanged(self, value):
         self.MinimumLesionSize = value
-        #self.createModels()
+        self.updateStatus()
 
     def onMaxSizeChanged(self, value):
         self.MaximumLesionSize = value
-        #self.createModels()
+        self.updateStatus()
 
     def onThresholdMinChanged(self, value):
         self.ThresholdMin = value
-        #self.createModels()
+        self.updateStatus()
 
     def onThresholdMaxChanged(self, value):
         self.ThresholdMax = value
-        #self.createModels()
+        self.updateStatus()
 
     def onUpdate(self):
         self.createModels()
+
+    def getCurrentState(self):
+        """ Get everything that the list of lesions depends on: the voxels and the geometry of the volume, the voxels that are
+        inside of the ROI, and the limits of the panel
+        :return: tuple, or None if there is not a volume
+        """
+        if self.volumeNode is None or self.volumeNode.GetImageData() is None or self.roiNode is None:
+            return None
+        ijkToRAS = vtk.vtkMatrix4x4()
+        self.volumeNode.GetIJKToRASMatrix(ijkToRAS)
+        return self.volumeNode.GetID(), self.volumeNode.GetImageData().GetMTime(), \
+            tuple(ijkToRAS.GetElement(i, j) for i in range(4) for j in range(4)), self.getROIExtent(), \
+            self.ThresholdMin, self.ThresholdMax, self.MinimumLesionSize, self.MaximumLesionSize
+
+    def getROIExtent(self):
+        """ Get the indexes of the voxels that are inside of the ROI
+        :return: tuple (minI, maxI, minJ, maxJ, minK, maxK), or None if the ROI does not contain any voxel
+        """
+        extent = [0, -1, 0, -1, 0, -1]
+        if not slicer.vtkSlicerCropVolumeLogic.GetVoxelBasedCropOutputExtent(self.roiNode, self.volumeNode, extent, True) \
+                or any(extent[2 * i] > extent[2 * i + 1] for i in range(3)):
+            return None
+        return tuple(extent)
+
+    def clearResults(self):
+        """ Remove the lesions and the scores that are displayed """
+        self.resultsState = None
+        self.deleteModels()
+        self.selectLabels.setRowCount(0)
+        self.selectedLabelList = []
+        for sr in self.summary_reports:
+            self.labelScores[sr] = []
+        self.computeTotalScore()
+        self.updateStatus()
+
+    def updateStatus(self, caller=None, event=None):
+        """ Tell the user if the scores that are displayed are the ones of the current data """
+        if self.resultsState is None:
+            text = "Press Update to search the lesions inside of the ROI."
+        elif self.resultsState != self.getCurrentState():
+            text = "The volume, the ROI or the limits have changed. Press Update to compute the lesions again. " \
+                   "The scores cannot be saved until then."
+        else:
+            text = "{} lesions found. Check the ones that have to be included in the total.".format(len(self.selectedLabelList))
+            if self.numberOfLargeLesions > 0:
+                text += " {} regions larger than {:g} mm^3 are not listed.".format(self.numberOfLargeLesions, self.MaximumLesionSize)
+        self.statusLabel.setText(text)
 
     def deleteModels(self):
         for m in self.modelNodes:
@@ -325,8 +374,14 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         self.statsAsCSV(self.reportsWidget, self.volumeNode)
 
     def statsAsCSV(self, repWidget, volumeNode):
-        if self.totalScores is None:
-            slicer.util.warningDisplay("No statistics calculated", windowTitle="Data not existing")
+        if self.resultsState is None:
+            slicer.util.warningDisplay("No statistics calculated. Please press Update first.", windowTitle="Data not existing")
+            return
+        if self.resultsState != self.getCurrentState():
+            # The volume, the ROI or the limits of the panel are not the ones that were used
+            self.updateStatus()
+            slicer.util.warningDisplay("The volume, the ROI or the limits have changed after the scores were computed. "
+                                       "The data were not saved. Please press Update again.", windowTitle="Data out of date")
             return
         row={}
         row['CaseID']=volumeNode.GetName()
@@ -354,11 +409,11 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
         return score
 
     def createModels(self):
-        self.deleteModels()
-        for sr in self.summary_reports:
-            self.labelScores[sr]=[]
-        self.selectedLabelList = []
-        if self.volumeNode and self.roiNode:
+        self.clearResults()
+        if self.volumeNode and self.volumeNode.GetImageData() and self.roiNode:
+            if self.getROIExtent() is None:
+                slicer.util.warningDisplay("The ROI does not contain any voxel of the volume.", windowTitle="Calcium Scoring")
+                return
             slicer.vtkSlicerCropVolumeLogic().CropVoxelBased(self.roiNode, self.volumeNode, self.croppedNode)
             croppedImage    = sitkUtils.PullVolumeFromSlicer(self.croppedNode)
             thresholdImage  = sitk.BinaryThreshold(croppedImage,self.ThresholdMin, self.ThresholdMax, 1, 0)
@@ -371,6 +426,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
             sitkUtils.PushVolumeToSlicer(relabelImage, targetNode=self.labelsNode)
 
             count = 0
+            self.numberOfLargeLesions = 0
+            # The spacing of the volume could have changed since it was selected
+            sx, sy, sz = self.volumeNode.GetSpacing()
             #Computation of the score follows this paper:
             #C. H McCollough, Radiology, 243(2), 2007
             
@@ -379,8 +437,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 max = labelStatFilter.GetMaximum(n)
                 mean = labelStatFilter.GetMean(n)
                 size = labelStatFilter.GetCount(n)
-                volume = size*self.voxelVolume
+                volume = size*(sx*sy*sz)
                 if volume > self.MaximumLesionSize:
+                    self.numberOfLargeLesions += 1
                     continue
 
                 if volume < self.MinimumLesionSize:
@@ -390,7 +449,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
 
                 #Agatston score is \sum_i area_i * density_score_i
                 #For now we assume that all the plaques have the same density score
-                score = size*(self.sx*self.sy)*density_score
+                score = size*(sx*sy)*density_score
                 
                 mass_score = mean*volume
 
@@ -432,8 +491,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 count = count+1
 
                 self.modelNodes.append(modelNode)
-            for sr in self.summary_reports:
-                self.scoreField[sr].setText(self.totalScores[sr])
+            self.resultsState = self.getCurrentState()
+            self.updateStatus()
 
 
 class CIP_CalciumScoringTest(unittest.TestCase):
