@@ -1978,14 +1978,18 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         return [node for node in nodes if node is not None]
 
     def hideAllNodules(self):
-        """ Hide the seeds, the axis and the model of all the nodules of all the volumes
+        """ Hide the seeds, the axis and the model of all the nodules of all the volumes, also the ones of the volumes that were
+        removed from the scene
         """
         self.rulers.hideAll()
         for volume in SlicerUtil.getNodesByClass("vtkMRMLScalarVolumeNode"):
-            for node in self.getAllFiducialNodes(volume):
-                node.SetDisplayVisibility(False)
             for noduleIndex in self.getAllNoduleKeys(volume):
-                model = self.getNthNoduleModelNode(volume, noduleIndex)
+                # Import the nodes of the old versions if necessary
+                self.getNthNoduleModelNode(volume, noduleIndex)
+        for fiducialsNode in SlicerUtil.getNodesByClass("vtkMRMLMarkupsFiducialNode"):
+            if fiducialsNode.GetAttribute(self.REFERENCES_ATTRIBUTE):
+                fiducialsNode.SetDisplayVisibility(False)
+                model = fiducialsNode.GetNodeReference(self.REFERENCE_PREFIX + self.NODULE_MODEL)
                 if model is not None:
                     model.SetDisplayVisibility(False)
 
@@ -2851,6 +2855,22 @@ class CIP_LesionModelTest(ScriptedLoadableModuleTest):
         widget.removeNoduleButton.click()
         self.assertEqual((logic.getAllNoduleKeys(volume), widget.nodulesComboBox.count), ([], 0))
         self.assertIsNotNone(labelmap.GetScene())
+
+    def test_removedVolume(self):
+        """ The nodules of a volume that is removed from the scene are not displayed over another volume """
+        widget, volume = self._createWidgetWithNodule()
+        self._simulateSegmentation()
+        widget.segmentButton.click()
+        self._finishSegmentation((8 - self._getDistances()) / 4)
+        widget.showAxisButton.click()
+        nodes = [widget.logic.getNthFiducialsListNode(volume, 1), widget.logic.getNthNoduleModelNode(volume, 1)] \
+            + widget.logic.getNthAxis(volume, 1)
+        self.assertEqual([node.GetDisplayVisibility() for node in nodes], [1] * 5)
+        other = self._createVolume("other")
+        slicer.mrmlScene.RemoveNode(volume)
+        slicer.app.processEvents()
+        self.assertIs(widget.currentVolume, other)
+        self.assertEqual([node.GetName() for node in nodes if node.GetScene() is not None and node.GetDisplayVisibility()], [])
 
     def test_axis(self):
         """ Default axis around the first seed. They are saved in the report and removed with the nodule """
