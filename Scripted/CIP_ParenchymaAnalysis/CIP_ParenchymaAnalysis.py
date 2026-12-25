@@ -4,6 +4,7 @@ from collections import OrderedDict
 import numpy as np
 import vtk, qt, ctk, slicer
 import SimpleITK as sitk
+import sitkUtils
 
 from slicer.ScriptedLoadableModule import *
 
@@ -437,28 +438,7 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
 
         self.preProcessingWidget.createPartialLM(inputNode, self.lungMaskNode)
 
-        label_image = self.lungMaskNode.GetImageData()
-        shape = list(label_image.GetDimensions())
-        input_array = vtk.util.numpy_support.vtk_to_numpy(label_image.GetPointData().GetScalars())
-        original_shape = input_array.shape
-        input_array = input_array.reshape(shape[2], shape[1], shape[0])  # input_array.transpose([2, 1, 0]) would not work!
-
-        input_image = sitk.GetImageFromArray(input_array)
-        input_image.SetSpacing(self.lungMaskNode.GetSpacing())
-        input_image.SetOrigin(self.lungMaskNode.GetOrigin())
-
-        my_lung_splitter = lung_splitter(split_thirds=True)
-        split_lm = my_lung_splitter.execute(input_image)
-
-        split = sitk.GetArrayFromImage(split_lm)
-
-        input_aa = vtk.util.numpy_support.vtk_to_numpy(label_image.GetPointData().GetScalars())
-
-        input_aa[:] = split.reshape(original_shape)
-
-        self.lungMaskNode.StorableModified()
-        self.lungMaskNode.Modified()
-        self.lungMaskNode.InvokeEvent(slicer.vtkMRMLVolumeNode.ImageDataModifiedEvent, self.lungMaskNode)
+        CIP_ParenchymaAnalysisLogic.splitLungs(self.lungMaskNode)
 
         SlicerUtil.changeLabelmapOpacity(0.5)
 
@@ -978,6 +958,15 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         #colorTableNode.NamesInitialisedOn()
 
         #chartNode.SetProperty(valueToPlot, 'lookupTable', colorTableNode.GetID())
+
+    @staticmethod
+    def splitLungs(labelNode):
+        """ Split a labelmap of the whole lung in right and left, and each lung in upper, middle and lower thirds
+        :param labelNode: vtkMRMLLabelMapVolumeNode. It is modified
+        """
+        # The image needs its real direction matrix to know the right, left, upper and lower sides
+        labelmap = sitkUtils.PullVolumeFromSlicer(labelNode)
+        sitkUtils.PushVolumeToSlicer(lung_splitter(split_thirds=True).execute(labelmap), targetNode=labelNode)
 
     @staticmethod
     def haveSameGeometry(volumeNode1, volumeNode2):
