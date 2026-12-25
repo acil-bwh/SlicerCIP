@@ -285,6 +285,8 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.logic.linkSegmentation(segmentationNode, volumeNode)
             labelmapNode = self.logic.findLabelmap(volumeNode)
             try:
+                if labelmapNode is not None:
+                    self.logic.checkLabelmapValues(labelmapNode)
                 self.editor.loadLabelmap(labelmapNode, segmentationNode)
                 if labelmapNode is not None:
                     self.logic.linkLabelmap(labelmapNode, volumeNode)
@@ -329,11 +331,13 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def loadLabelmap(self, labelmapNode):
         """ Replace the segmentation of the current volume with the contents of a labelmap
         :param labelmapNode: labelmap node. It becomes the labelmap of the volume
-        :return: True if the labelmap was loaded. Otherwise, the user has already been informed
+        :return: True if the labelmap was loaded. Otherwise, the user has already been informed and nothing is modified
         """
         previousLabelmapNode = self.logic.getLabelmap(self.currentVolumeLoaded)
         self.isLoadingLabels = True
         try:
+            # Check it before the editor removes the current labels
+            self.logic.checkLabelmapValues(labelmapNode)
             self.editor.loadLabelmap(labelmapNode, self.editor.segmentationNode)
         except ValueError as ex:
             slicer.util.errorDisplay(str(ex))
@@ -653,6 +657,15 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
                       if node.GetName() == self.getLabelmapName(volumeNode) and not node.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)]
         return candidates[0] if len(volumes) == 1 and len(candidates) == 1 else None
 
+    def checkLabelmapValues(self, labelmapNode):
+        """ Raise a ValueError if a labelmap does not contain labels (ex: a CT that was loaded as a labelmap) """
+        if labelmapNode.GetImageData() is None:
+            return
+        array = slicer.util.arrayFromVolume(labelmapNode)
+        if array.min() < 0 or (np.issubdtype(array.dtype, np.floating) and np.any(array != np.floor(array))):
+            raise ValueError("The volume '{}' is not a labelmap, because it has values that are negative or not integer".format(
+                labelmapNode.GetName()))
+
     ########## Changes
     def observeSegmentation(self, segmentationNode):
         """ Start detecting the changes in a segmentation """
@@ -869,6 +882,32 @@ class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
         open(fileName, "w").close()
         widget.saveResultsDirectoryButton.directory = os.path.join(fileName, "results")
         self.assertFalse(widget.saveResults())
+
+    def test_loadCT(self):
+        """ The labels and the file are kept when the user tries to load the file of the CT as the results """
+        if not self._hasViews("test_loadCT"):
+            return
+        widget = self._createWidget()
+        volumeNode = self._createVolume("case")
+        ctPath = os.path.join(self.folder, "ct.nrrd")
+        slicer.util.saveNode(volumeNode, ctPath)
+        widget.enter()
+        self._select(widget, typeId=1)
+        self._paint(widget, np.s_[1:3, 2:4, 3:6])
+        self.assertTrue(widget.saveResults())
+        filePath = os.path.join(widget.saveResultsDirectoryButton.directory, "case_parenchymaTrainingLabelMap.nrrd")
+        self._paint(widget, np.s_[4, 4, 4])
+        expected = np.zeros((6, 8, 10), np.int16)
+        expected[1:3, 2:4, 3:6] = expected[4, 4, 4] = 256
+        labelmapNode = widget.logic.getLabelmap(volumeNode)
+        with unittest.mock.patch("slicer.util.errorDisplay") as errorDisplay:
+            self.assertFalse(widget.loadResults(ctPath))
+            self.assertEqual(errorDisplay.call_count, 1)
+        self.assertEqual(widget.logic.getLabelmap(volumeNode), labelmapNode)
+        self.assertEqual(widget.editor.currentLabel, 256)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLLabelMapVolumeNode"), 1)
+        self.assertTrue(widget.saveResults())
+        np.testing.assert_array_equal(self._readFile(filePath)[0], expected)
 
     def test_selection(self):
         """ The panel and the editor always have the same label """
