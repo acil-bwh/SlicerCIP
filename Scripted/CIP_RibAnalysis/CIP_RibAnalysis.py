@@ -167,15 +167,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # Identify and measure each rib segment.
         segmentation = ribSegmentationNode.GetSegmentation()
         ribMetrics = {}  # keyed by (side, level)
-        for i in range(segmentation.GetNumberOfSegments()):
-            segId = segmentation.GetNthSegmentID(i)
-            segName = segmentation.GetSegment(segId).GetName()
-
-            rib = self._segmentToRib(segId, segName)
-            if rib is None:
-                continue
-            side, level = rib
-
+        for (side, level), segId in self._getRibSegmentIds(segmentation).items():
             mask = slicer.util.arrayFromSegmentBinaryLabelmap(
                 ribSegmentationNode, segId, ctVolumeNode
             )
@@ -212,20 +204,45 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         self._showRegionDensityChart(ribMetrics)
         logging.info("Rib analysis complete")
 
+    def _getRibSegmentIds(self, segmentation):
+        """Return a dictionary (side, level) -> segment ID with the ribs of the segmentation.
+
+        :raises ValueError: if two segments are the same rib
+        """
+        segmentIds = {}
+        for segId in segmentation.GetSegmentIDs():
+            segName = segmentation.GetSegment(segId).GetName()
+            rib = self._segmentToRib(segId, segName)
+            if rib is None:
+                continue
+            if rib in segmentIds:
+                otherName = segmentation.GetSegment(segmentIds[rib]).GetName()
+                raise ValueError(
+                    f"The segments '{otherName}' and '{segName}' are both the {'left' if rib[0] == 'L' else 'right'} "
+                    f"rib {rib[1]}. Rename or remove one of them."
+                )
+            segmentIds[rib] = segId
+        return segmentIds
+
     def _segmentToRib(self, segmentId, segmentName):
-        """Return for a rib segment, or None if it isn't a rib.
+        """Return (side, level) for a rib segment, or None if it isn't a rib.
 
         Works for raw TotalSegmentator IDs (rib_left_1) and terminology display names
         (e.g. "Left 1st rib") that the standard-names option may apply.
+        The name has priority, because it is what the user sees and can correct. The ID is used
+        when the name does not tell the rib.
         """
-        for text in (segmentId, segmentName):
+        for text in (segmentName, segmentId):
             if not text:
                 continue
-            t = text.lower()
-            if "rib" not in t:
+            # Separate also names like LeftRib1
+            t = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", text).lower()
+            # Whole words only ("Contribution left 5" is not a rib). The number can follow "rib" directly,
+            # but not other letters ("T10 left rib 3" is the rib 3)
+            if not re.search(r"(?<![a-z])ribs?(?![a-z])", t):
                 continue
-            sideMatch = re.search(r"(left|right)", t)
-            levelMatch = re.search(r"(\d{1,2})", t)
+            sideMatch = re.search(r"(?<![a-z])(left|right)(?![a-z])", t)
+            levelMatch = re.search(r"(?:(?<![a-z0-9])|(?<=rib))(\d{1,2})(?:st|nd|rd|th)?(?![a-z0-9])", t)
             if sideMatch and levelMatch:
                 level = int(levelMatch.group(1))
                 if 1 <= level <= 12:
@@ -301,15 +318,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         # Build a lookup from (level) back to the actual segment ID, since
         # ribMetrics is keyed by (level) but display colors are set per segment ID.
-        keyToSegmentId = {}
-        allSegmentIds = []
-        for i in range(segmentation.GetNumberOfSegments()):
-            segId = segmentation.GetNthSegmentID(i)
-            allSegmentIds.append(segId)
-            segName = segmentation.GetSegment(segId).GetName()
-            rib = self._segmentToRib(segId, segName)
-            if rib is not None:
-                keyToSegmentId[rib] = segId
+        keyToSegmentId = self._getRibSegmentIds(segmentation)
+        allSegmentIds = segmentation.GetSegmentIDs()
 
         ribSegmentIds = set(keyToSegmentId.values())
 
