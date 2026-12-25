@@ -1,7 +1,4 @@
-'''Body Composition is a Slicer module that allows to segment different parts of the lungs in a manual or semi-automatic basis
-with the help of a customized Slicer Editor.
-It also performs a set of operations to analyze the different structures of
-the volume based on its label map, like Area, Mean, Std.Dev., etc.
+'''Calibrate a CT from the mean value of an area with air and an area with blood, which are marked by the user.
 First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 
 import qt, ctk, slicer
@@ -15,7 +12,7 @@ from slicer.util import VTKObservationMixin
 
 
 class CIP_Calibration(ScriptedLoadableModule):
-    """Module that allows to segment different parts of the lungs in a manual or semi-automatic basis"""
+    """Module to calibrate a scan with air and blood"""
 
     def __init__(self, parent):
         """Constructor for main class"""
@@ -342,22 +339,6 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         """Constructor. """
         ScriptedLoadableModuleLogic.__init__(self)
 
-    def setDefaultParameters(self, parameterNode):
-        """
-        Initialize parameter node with default settings.
-        """
-
-    def createColormapNode(self, nodeName):
-        """
-        Create a new colormap node for the editor
-        @param nodeName:
-        """
-        colorNode = SlicerUtil.createNewColormapNode(nodeName, numberOfColors=3)
-        colorNode.SetColor(0, "Background", 0, 0, 0, 0)
-        colorNode.SetColor(1, "Air", 0, 1.0, 0)
-        colorNode.SetColor(2, "Blood", 1.0, 0, 0)
-        return colorNode
-
     def calibrate(self, scalarNode, labelmapNode, air_output, blood_output):
         """
         Calibrate the volume. Take the mean value of each region marked and rescale the volume to the values
@@ -405,38 +386,3 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         # If the CT was filtered, the filters must not be applied to the volume without calibration
         calibratedNode.RemoveNodeReferenceIDs(PreProcessingLogic.ORIGINAL_CT_REFERENCE_ROLE)
         return calibratedNode
-
-    @staticmethod
-    def normalize_CT_image_intensity(image_array, min_value=-300, max_value=700, min_output=0.0, max_output=1.0,
-                                     inplace=True):
-        """
-        Threshold and adjust contrast range in a CT image.
-        :param image_array: int numpy array (CT or partial CT image)
-        :param min_value: int. Min threshold (everything below that value will be thresholded). If None, ignore
-        :param max_value: int. Max threshold (everything below that value will be thresholded). If None, ignore
-        :param min_output: float. Min output value
-        :param max_output: float. Max output value
-        :return: None if in_place==True. Otherwise, float numpy array with adapted intensity
-        """
-        clip = min_value is not None or max_value is not None
-        if min_value is None:
-            min_value = np.min(image_array)
-        if max_value is None:
-            max_value = np.max(image_array)
-        if clip:
-            np.clip(image_array, min_value, max_value, image_array)
-
-        if inplace and image_array.dtype != np.float32:
-            raise Exception(
-                "The image array must contain float32 elements, because the transformation will be performed in place")
-        if not inplace:
-            # Copy the array!
-            image_array = image_array.astype(np.float32)
-
-        # Change of range
-        image_array -= min_value
-        image_array /= (max_value - min_value)
-        image_array *= (max_output - min_output)
-        image_array += min_output
-        if not inplace:
-            return image_array
