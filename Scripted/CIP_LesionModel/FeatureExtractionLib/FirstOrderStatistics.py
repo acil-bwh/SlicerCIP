@@ -1,5 +1,3 @@
-from __main__ import vtk, qt, ctk, slicer
-import string
 import numpy
 import math
 import operator
@@ -79,7 +77,7 @@ class FirstOrderStatistics:
         # Keep just the points that are in the range (-1000, 0]
         arr = parameterArray[((parameterArray > -1000) & (parameterArray <= 0))]
         # Convert to float to apply the formula
-        arr = arr.astype(numpy.float)
+        arr = arr.astype(float)
         # Apply formula
         arr = -arr / (arr + 1000)
         arr **= (1/3.0)

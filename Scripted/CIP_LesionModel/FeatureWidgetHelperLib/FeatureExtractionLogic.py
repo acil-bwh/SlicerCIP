@@ -1,4 +1,5 @@
-from __main__ import vtk, qt, ctk, slicer
+import qt
+import slicer
 
 import math
 import operator
@@ -247,7 +248,7 @@ class FeatureExtractionLogic:
         # numpy version 1.7 has np.pad function
 
         # center coordinates onto padded matrix    # consider padding with NaN or eps = np.spacing(1)
-        pad = tuple(map(operator.div, tuple(map(operator.sub, dims, a.shape)), ([2,2,2])))
+        pad = tuple(map(operator.floordiv, tuple(map(operator.sub, dims, a.shape)), ([2,2,2])))
         matrixCoordinatesPadded = tuple(map(operator.add, matrixCoordinates, pad))
         matrix2 = np.zeros(dims)
         matrix2[matrixCoordinatesPadded] = voxelArray

@@ -1,5 +1,4 @@
-from __main__ import vtk, qt, ctk, slicer
-import string
+import qt
 import collections
 import FeatureWidgetHelperLib
 
@@ -30,8 +29,8 @@ class CheckableTabsWidget(qt.QTabWidget):
         self.featureClassFeatureWidgets[featureClass] = checkBox
 
         self.tab_bar.setTabButton(self.tab_bar.count - 1, qt.QTabBar.LeftSide, checkBox)
-        self.connect(checkBox, qt.SIGNAL('stateChanged(int)'),
-                     lambda checkState: self.stateChanged(checkBox, checkState, featureWidgets))
+        checkBox.connect('stateChanged(int)',
+                         lambda checkState: self.stateChanged(checkBox, checkState, featureWidgets))
 
     def isChecked(self, index):
         return self.tab_bar.tabButton(index, qt.QTabBar.LeftSide).checkState() != 0

@@ -1,5 +1,4 @@
-from __main__ import vtk, qt, ctk, slicer
-import string
+import qt
 
 
 class FeatureDescriptionLabel(qt.QLabel):

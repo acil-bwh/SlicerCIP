@@ -1,4 +1,3 @@
-from __main__ import vtk, qt, ctk, slicer
 import numpy as np
 from collections import OrderedDict
 
@@ -47,14 +46,13 @@ class ParenchymalVolume:
         return list(ParenchymalVolume.getAllEmphysemaTypes().keys())
 
     def analyzeType(self, code):
-        print(("DEBUG: analyze code {0}.".format(code)))
         # Calculate volume for the studied ROI (tumor)
         totalVolume = np.sum(self.parenchymaLabelmapArray == code)
         if totalVolume == 0:
             return 0
 
         # Calculate total volume in the sphere for this emphysema type
-        sphereVolume = np.sum(self.parenchymaLabelmapArray[self.sphereWithoutTumorLabelmapArray.astype(np.bool)] == code)
+        sphereVolume = np.sum(self.parenchymaLabelmapArray[self.sphereWithoutTumorLabelmapArray.astype(bool)] == code)
 
         # Result: SV / PV
         return float(sphereVolume) / totalVolume
