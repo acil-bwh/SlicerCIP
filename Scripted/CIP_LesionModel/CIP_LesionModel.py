@@ -697,7 +697,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def addNewNodule(self):
         """
         Add a new nodule to the scene
-        @return: hiearchy node corresponding to the nodule
+        @return: index of the nodule
         """
         # Add the new hierarchy node to the scene
         hierNode = self.logic.addNewNodule(self.currentVolume)
@@ -721,7 +721,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Uncheck fiducials button
         self.showAxisButton.setChecked(False)
 
-        return hierNode
+        return index
 
     def setActiveNodule(self, noduleIndex):
         """
@@ -1020,13 +1020,23 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if showConfirmation:
             qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully')
 
+    def getSeedsFilePaths(self, volume):
+        """ Files where the seeds of a volume can be stored
+        @return: tuple with the current file, and the file used by the old versions (in the folder of the module)
+        """
+        fileName = volume.GetName() + "_seedEvaluation.xml"
+        return os.path.join(SlicerUtil.getResultsDirectory(self.moduleName)[0], fileName), \
+            os.path.join(SlicerUtil.getModuleFolder(self.moduleName), "Results", fileName)
+
     def saveCurrentSeedsToXML(self):
         """ Save the current selected seed to a GeometryTopologyData object that will be
-        stored in the Results folder of the module, with the preffix _seedEvaluation.xml
+        stored in the results directory of the module, with the suffix _seedEvaluation.xml
+        @return: path of the file, or None if it could not be saved
         """
-        dirPath = os.path.join(SlicerUtil.getModuleFolder(self.moduleName), "Results")
-        Util.create_directory(dirPath)
-        filePath = os.path.join(dirPath, self.currentVolume.GetName() + "_seedEvaluation.xml")
+        if self.currentVolume is None:
+            slicer.util.warningDisplay("Please select an input volume", windowTitle="Select a volume")
+            return None
+        filePath = self.getSeedsFilePaths(self.currentVolume)[0]
         geom = GeometryTopologyData()
         geom.coordinate_system = GeometryTopologyData.LPS
 
@@ -1042,34 +1052,46 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 descr = "{}-{}".format(nodule, self.logic.getLesionType(self.currentVolume, nodule))
                 geom.add_point(Point(0, 86, 0, coords, descr))
 
-        geom.to_xml_file(filePath)
-        qt.QMessageBox.information(slicer.util.mainWindow(), 'Data saved', 'The data were saved successfully in ' + filePath)
+        try:
+            os.makedirs(os.path.dirname(filePath), exist_ok=True)
+            geom.to_xml_file(filePath)
+        except OSError as ex:
+            slicer.util.errorDisplay("The seeds could not be saved in {}: {}".format(filePath, ex))
+            return None
+        slicer.util.infoDisplay("The data were saved successfully in " + filePath, windowTitle="Data saved")
+        return filePath
 
     def loadSeedsFromXML(self):
         """ Load all the seeds from a GeometryTopologyData object that is expected to be
-        in Results folder of the module
+        in the results directory of the module (or in the folder used by the old versions)
         """
         if self.currentVolume is None:
+            slicer.util.warningDisplay("Please select an input volume", windowTitle="Select a volume")
             return
 
-        #     self.logic.setActiveVolume(SlicerUtil.getFirstScalarNode().GetID())
-        dirPath = os.path.join(SlicerUtil.getModuleFolder(self.moduleName), "Results")
-        filePath = os.path.join(dirPath, self.currentVolume.GetName() + "_seedEvaluation.xml")
+        paths = self.getSeedsFilePaths(self.currentVolume)
+        filePath = next((path for path in paths if os.path.isfile(path)), None)
+        if filePath is None:
+            slicer.util.warningDisplay("There are not any seeds saved for this volume ({})".format(paths[0]),
+                                       windowTitle="File not found")
+            return
         geom = GeometryTopologyData.from_xml_file(filePath)
         noduleKeys = {}
 
         for point in geom.points:
-            noduleKey = int(point.description.split("-")[0])
+            # Description: [nodule]-[type of lesion]
+            noduleKey, separator, lesionType = point.description.partition("-")
             if noduleKey not in noduleKeys:
                 # New nodule
-                hn = self.addNewNodule()
-                index = int(hn.GetName())
+                index = self.addNewNodule()
                 noduleKeys[noduleKey] = index
+                if lesionType in self.logic.LESION_TYPES:
+                    self.logic.setLesionType(self.currentVolume, index, lesionType)
             else:
                 index = noduleKeys[noduleKey]
             fidNode = self.logic.getNthFiducialsListNode(self.currentVolume, index)
             if geom.coordinate_system == geom.IJK:
-                position = Util.ijk_to_ras(point.coordinate)
+                position = Util.ijk_to_ras(self.currentVolume, point.coordinate)
             elif geom.coordinate_system == geom.LPS:
                 position = Util.lps_to_ras(point.coordinate)
             else:
@@ -1077,11 +1099,9 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             fidNode.AddControlPointWorld(vtk.vtkVector3d(*position))
         SlicerUtil.setCrosshairCursor(False)
         SlicerUtil.setFiducialsCursorMode(False)
-        # coords = Util.lps_to_ras(geom.points[0].coordinate)
-        # SlicerUtil.jumpToSeed(coords)
-
-        # self.timer.start()
-
+        if self.currentNoduleIndex is not None:
+            # Display the last nodule with its seeds and its type
+            self.setActiveNodule(self.currentNoduleIndex)
 
     def zoomToSeed(self):
         """ Dynamic zoom to the center of the current view in all the 2D windows
