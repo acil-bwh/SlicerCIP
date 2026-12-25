@@ -1186,10 +1186,11 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         import numpy as np
         import SimpleITK as sitk
 
-        image_arr = slicer.util.array(CTNode.GetName()).transpose([2, 1, 0])
-        label_arr = slicer.util.array(labelNode.GetName()).transpose([2, 1, 0])
+        image_arr = slicer.util.arrayFromVolume(CTNode).transpose([2, 1, 0])
+        label_arr = slicer.util.arrayFromVolume(labelNode).transpose([2, 1, 0])
 
-        sl = int(image_arr.shape[2] / 2.0)
+        # Central row
+        sl = image_arr.shape[1] // 2
 
         ct_slice = image_arr[:, sl, :]
         # Work on a copy: the labelmap belongs to the user, and it can be analyzed again
