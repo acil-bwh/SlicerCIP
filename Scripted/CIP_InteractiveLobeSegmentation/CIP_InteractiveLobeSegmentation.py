@@ -3,7 +3,7 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 from slicer.util import VTKObservationMixin
 
-from CIP.logic.SlicerUtil import SlicerUtil
+from CIP.logic.SlicerUtil import SlicerUtil, CLINotAvailableError, CLIExecutionError
 from CIP.ui import PreProcessingWidget
 
 #
@@ -50,12 +50,10 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
             # By default, work with the CT that is being displayed
             self.CTSelector.setCurrentNode(self.getDisplayedCT())
         if self.labelSelector.currentNode():
-            for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID(self.labelSelector.currentNode().GetID())
+            SlicerUtil.displayLabelmapVolume(self.labelSelector.currentNode().GetID())
 
     def exit(self):
-        for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID('None')
+        SlicerUtil.displayLabelmapVolume(None)
         self.logic.stopPlacement()
 
     def getDisplayedCT(self):
@@ -70,8 +68,6 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         # Instantiate and connect widgets ...
         ScriptedLoadableModuleWidget.setup(self)
 
-        if SlicerUtil.IsDevelopment:
-            self.reloadAndTestButton.visible = False    # No valid tests at the moment
         #
         # Parameters Area
         #
@@ -136,14 +132,15 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         self.preProcessingWidget = PreProcessingWidget(self.moduleName, parentWidget=self.parent)
         self.preProcessingWidget.setup()
         self.preProcessingWidget.filterApplication.hide()
-        self.preProcessingWidget.enableFilteringFrame(True)
         self.preProcessingWidget.enableFilterOptions(True)
-        self.preProcessingWidget.enableLMFrame(True)
+        canCreateLabelmap = SlicerUtil.isCLIAvailable("GeneratePartialLungLabelMap")
+        self.preProcessingWidget.enableFilteringFrame(canCreateLabelmap)
+        self.preProcessingWidget.enableLMFrame(canCreateLabelmap)
 
         self.layoutCollapsibleButton = ctk.ctkCollapsibleButton()
         self.layoutCollapsibleButton.text = "Layout Selection"
         self.layoutCollapsibleButton.setChecked(False)
-        self.layoutCollapsibleButton.setFixedSize(600, 40)
+        self.layoutCollapsibleButton.setFixedWidth(600)
         self.layout.addWidget(self.layoutCollapsibleButton, 0, 4)
         self.layoutFormLayout = qt.QFormLayout(self.layoutCollapsibleButton)
         """spacer = ""
@@ -198,7 +195,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         # Green Slice Button
         #
         self.greenViewButton = qt.QPushButton()
-        self.greenViewButton.toolTip = "Yellow slice only."
+        self.greenViewButton.toolTip = "Green slice only."
         self.greenViewButton.enabled = True
         self.greenViewButton.setFixedSize(40, 40)
         greenIcon = qt.QIcon(":/Icons/LayoutOneUpGreenSliceView.png")
@@ -222,7 +219,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         redLabel = qt.QLabel("       Axial")
         self.labelsGroupBox.layout().addWidget(redLabel)
 
-        yellowLabel = qt.QLabel("       Saggital")
+        yellowLabel = qt.QLabel("       Sagittal")
         self.labelsGroupBox.layout().addWidget(yellowLabel)
 
         greenLabel = qt.QLabel("          Coronal")
@@ -276,7 +273,10 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         self.applyButton.enabled = False
         self.applyButton.setFixedSize(150, 45)
         self.layout.addWidget(self.applyButton, 0, 4)
-        # self.layout.setAlignment(2)
+        # Reason why the button is disabled
+        self.problemLabel = qt.QLabel()
+        self.problemLabel.setWordWrap(True)
+        self.layout.addWidget(self.problemLabel)
 
         #
         # Show Fiducials
@@ -344,20 +344,54 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
             button.enabled = CTNode is not None
             button.setChecked(fissure == currentFissure)
 
+    def getProblem(self):
+        """ Get the reason why it is not possible to segment the lobes
+        :return: text for the user, or None if everything is ready
+        """
+        if not SlicerUtil.isCLIAvailable(self.logic.CLI_NAME):
+            return "The lobes cannot be segmented because the program {} is not available. Please check that the Chest Imaging " \
+                   "Platform extension was completely installed for this version of Slicer.".format(self.logic.CLI_NAME)
+        CTNode = self.CTSelector.currentNode()
+        if CTNode is None:
+            return "Please select the input CT."
+        labelNode = self.labelSelector.currentNode()
+        if labelNode is None and not SlicerUtil.isCLIAvailable("GeneratePartialLungLabelMap"):
+            return "Please select a lung label map. It cannot be created because the program GeneratePartialLungLabelMap is not " \
+                   "available."
+        outputNode = self.outputSelector.currentNode()
+        if outputNode is not None:
+            if outputNode is labelNode:
+                return "The fissures volume cannot be the lung label map. Please select another one."
+            otherCT = self.logic.getCTOfLabelmap(outputNode, excludedCT=CTNode)
+            if otherCT is not None:
+                return "The fissures volume {} belongs to the CT {}. Please select another one.".format(
+                    outputNode.GetName(), otherCT.GetName())
+
+        numberOfPoints = dict((fissure, self.logic.getNumberOfPoints(self.logic.getPointList(CTNode, fissure)))
+                              for fissure in self.logic.FISSURES)
+        if max(numberOfPoints.values()) == 0:
+            return "Please place points in the fissures."
+        for fissure, otherFissure in (("RO", "RH"), ("RH", "RO")):
+            if numberOfPoints[fissure] == 0 and numberOfPoints[otherFissure] > 0:
+                return "Please place fiducials on the {}. The lobes of the right lung need both fissures.".format(
+                    self.logic.FISSURE_NAMES[fissure])
+        for fissure, number in numberOfPoints.items():
+            if 0 < number < self.logic.MINIMUM_POINTS:
+                return "Please place at least {} points in the {}.".format(self.logic.MINIMUM_POINTS, self.logic.FISSURE_NAMES[fissure])
+        return None
+
     def updateApplyButton(self):
-        self.applyButton.enabled = any(self.logic.getNumberOfPoints(self.logic.getPointList(self.CTSelector.currentNode(), fissure)) > 0
-                                       for fissure in self.logic.FISSURES)
+        problem = self.getProblem()
+        self.applyButton.enabled = problem is None
+        self.applyButton.toolTip = problem or "Run the algorithm."
+        self.problemLabel.setText(problem or "")
+        self.problemLabel.setVisible(problem is not None)
 
     def onCTSelect(self, CTNode):
         self.logic.stopPlacement()
         self.updateVolumes(CTNode)
         self.updatePoints()
-        if CTNode:
-            for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(CTNode.GetID())  
-        else:
-            for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID('None')
+        SlicerUtil.displayBackgroundVolume(CTNode.GetID() if CTNode else None)
 
     def updateVolumes(self, CTNode):
         """ Select the lung labelmap and the result that belong to a CT, instead of the ones of the previous CT """
@@ -390,17 +424,15 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
     def onSelect(self):
         self.linkVolumes()
         self.layoutCollapsibleButton.setChecked(True)
-        if self.labelSelector.currentNode():
-            self.preProcessingWidget.enableFilteringFrame(False)
-            self.preProcessingWidget.enableLMFrame(False)
-            for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID(self.labelSelector.currentNode().GetID())
-            SlicerUtil.changeLabelmapOpacity(0.5)            
-        else:
-            self.preProcessingWidget.enableFilteringFrame(True)
-            self.preProcessingWidget.enableLMFrame(True)
-            for color in ['Red', 'Yellow', 'Green']:
-                slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID('None')
+        labelNode = self.labelSelector.currentNode()
+        # The options to create a labelmap are used only if there is not one, and if it is possible to create it
+        canCreateLabelmap = labelNode is None and SlicerUtil.isCLIAvailable("GeneratePartialLungLabelMap")
+        self.preProcessingWidget.enableFilteringFrame(canCreateLabelmap)
+        self.preProcessingWidget.enableLMFrame(canCreateLabelmap)
+        SlicerUtil.displayLabelmapVolume(labelNode.GetID() if labelNode else None)
+        if labelNode:
+            SlicerUtil.changeLabelmapOpacity(0.5)
+        self.updateApplyButton()
 
     def onFourUpButton(self):
         # If the user is placing points, it is possible to continue in the new layout
@@ -441,85 +473,76 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget, VTKObs
         self.updatePoints()
 
     def onApplyButton(self):
-        CTNode = self.CTSelector.currentNode()
-        if self.labelSelector.currentNode() == None:
-           warning = self.preProcessingWidget.warningMessageForLM()
-           if warning == 16384:
-               labelNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLLabelMapVolumeNode())
-               labelNode.SetName(CTNode.GetName() + '_partialLungLabelMap')               
-               
-               if not CTNode:
-                   self.applyButton.enabled = True
-                   return False
-               self.createLungLabelMap(CTNode,labelNode)
-               
-           else:
-               qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                       "Parenchyma Analysis", "Please select a Lung Label Map.")
-               self.applyButton.enabled = True
-               return False
-           
-        elif not self.logic.haveSameGeometry(CTNode, self.labelSelector.currentNode()):
-            if not slicer.util.confirmYesNoDisplay("The lung label map {} does not have the same size or position as the CT {}. "
-                                                   "Is it the label map of this CT?".format(
-                                                       self.labelSelector.currentNode().GetName(), CTNode.GetName()),
-                                                   windowTitle="Interactive Lobe Segmentation"):
-                return False
-
+        # The point that follows the mouse is not one of the points of the fissure
         self.logic.stopPlacement()
-
-        self.applyButton.text = "Segmenting Lobes..."
-        self.applyButton.repaint()
-        slicer.app.processEvents()
-
-        outputNode = self.outputSelector.currentNode()
-        if not outputNode:
-            outputNode = slicer.vtkMRMLLabelMapVolumeNode()
-            slicer.mrmlScene.AddNode(outputNode)
-            
-        fissureVolume = None
+        problem = self.getProblem()
+        if problem:
+            slicer.util.warningDisplay(problem, windowTitle="Interactive Lobe Segmentation")
+            return False
+        CTNode = self.CTSelector.currentNode()
+        newOutputNode = None
         try:
-            fissureVolume = self.logic.run(CTNode, self.labelSelector.currentNode(), outputNode)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Running", 'Exception!\n\n' + str(e) + "\n\nSee Python Console for Stack Trace")
-        
-        # if fissureVolume is not None:
-        self.outputSelector.setCurrentNode(fissureVolume)
-        SlicerUtil.changeLabelmapOpacity(0.5)
+            if self.labelSelector.currentNode() is None:
+                if self.preProcessingWidget.warningMessageForLM() != qt.QMessageBox.Yes:
+                    slicer.util.warningDisplay("Please select a Lung Label Map.", windowTitle="Interactive Lobe Segmentation")
+                    return False
+                self.createLungLabelMap(CTNode)
+            elif not self.logic.haveSameGeometry(CTNode, self.labelSelector.currentNode()):
+                if not slicer.util.confirmYesNoDisplay("The lung label map {} does not have the same size or position as the CT {}. "
+                                                       "Is it the label map of this CT?".format(
+                                                           self.labelSelector.currentNode().GetName(), CTNode.GetName()),
+                                                       windowTitle="Interactive Lobe Segmentation"):
+                    return False
 
-        self.onFourUpButton()
-        self.applyButton.text = "Apply"
+            self.showProgress("Segmenting Lobes...")
+            outputNode = self.outputSelector.currentNode()
+            if not outputNode:
+                newOutputNode = outputNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
+            self.logic.run(CTNode, self.labelSelector.currentNode(), outputNode)
+            newOutputNode = None
+        except (CLINotAvailableError, CLIExecutionError) as ex:
+            slicer.util.errorDisplay(str(ex), windowTitle="Interactive Lobe Segmentation")
+            return False
+        finally:
+            if newOutputNode is not None:
+                # Do not leave an empty result
+                slicer.mrmlScene.RemoveNode(newOutputNode)
+            self.applyButton.text = "Apply"
+            self.updateApplyButton()
+
+        self.outputSelector.setCurrentNode(outputNode)
+        if slicer.app.layoutManager() is not None:
+            self.onFourUpButton()
+        SlicerUtil.displayBackgroundVolume(CTNode.GetID())
+        SlicerUtil.displayLabelmapVolume(outputNode.GetID())
+        SlicerUtil.changeLabelmapOpacity(0.5)
+        return True
+
+    def showProgress(self, text):
+        self.applyButton.enabled = False
+        self.applyButton.text = text
         self.applyButton.repaint()
         slicer.app.processEvents()
-        self.applyButton.enabled = True
 
-        for color in ['Red', 'Yellow', 'Green']:
-            slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(
-                CTNode.GetID())
-            slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID(
-                self.outputSelector.currentNode().GetID())
-        
-    def createLungLabelMap(self, input_node, label_node):
+    def createLungLabelMap(self, input_node):
         """Create the lung label map from the CT, or from the filtered CT if the user turned on the filter. The CT is not modified
         """
         if self.preProcessingWidget.isFilterEnabled:
-            self.applyButton.text = "Filtering..."
-            self.applyButton.repaint()
-            slicer.app.processEvents()
+            self.showProgress("Filtering...")
         volume = self.preProcessingWidget.getVolumeForLabelMap(input_node)
 
-        self.applyButton.text = "Creating Label Map..."
-        self.applyButton.repaint()
-        slicer.app.processEvents()
-
-        self.preProcessingWidget.createPartialLM(volume, label_node)
+        self.showProgress("Creating Label Map...")
+        label_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", input_node.GetName() + '_partialLungLabelMap')
+        try:
+            self.preProcessingWidget.createPartialLM(volume, label_node)
+        except Exception:
+            slicer.mrmlScene.RemoveNode(label_node)
+            raise
         label_node.SetAndObserveTransformNodeID(input_node.GetTransformNodeID())
 
         SlicerUtil.changeLabelmapOpacity(0.5)
         self.labelSelector.setCurrentNode(label_node)
+
 
 class ILSVisualizationWidget(object):
     """
@@ -552,6 +575,7 @@ class ILSVisualizationWidget(object):
         self.tableWidget.setColumnWidth(1, 190)
         self.tableWidget.setColumnWidth(2, 190)
         self.tableWidget.setMaximumWidth(590)
+        self.tableWidget.setMinimumHeight(180)
         horizontalBar = self.tableWidget.horizontalScrollBar()
         horizontalBar.setDisabled(True)
         horizontalBar.hide()
@@ -661,6 +685,10 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
     FISSURE_ATTRIBUTE = "CIP.Fissure"
     CT_REFERENCE_ROLE = "CIP.Fissure.CT"
     POINT_LIST_CLASS = "vtkMRMLMarkupsFiducialNode"
+    # Program that segments the lobes
+    CLI_NAME = "SegmentLungLobes"
+    # It ignores the fissures with less points
+    MINIMUM_POINTS = 3
     # References from a CT to its labelmaps
     LUNG_LABELMAP_REFERENCE_ROLE = "CIP.LobeSegmentation.LungLabelMap"
     LOBES_REFERENCE_ROLE = "CIP.LobeSegmentation.Lobes"
@@ -814,38 +842,29 @@ class CIP_InteractiveLobeSegmentationLogic(ScriptedLoadableModuleLogic):
     def run(self, CTNode, labelVolume, outputVolume):
         """
         Run the actual algorithm
+        :param CTNode: CT whose points will be used
+        :param labelVolume: lung labelmap
+        :param outputVolume: labelmap node where the lobes will be saved
+        :return: outputVolume
+        If the program is not available or it fails, a CLINotAvailableError or a CLIExecutionError is raised
         """
-        leftObliqueFiducials, rightObliqueFiducials, rightHorizontalFiducials = [
-            node if self.getNumberOfPoints(node) > 0 else None
-            for node in (self.getPointList(CTNode, fissure) for fissure in self.FISSURES)]
-
         parameters = {
             "inLabelMapFileName": labelVolume.GetID(),
             "outLabelMapFileName": outputVolume.GetID(),
         }
 
         fiducials = {}
-        if leftObliqueFiducials:
-            fiducials["leftObliqueFiducials"] = leftObliqueFiducials
-        if rightObliqueFiducials:
-            if rightHorizontalFiducials:
-                fiducials["rightObliqueFiducials"] = rightObliqueFiducials
-                fiducials["rightHorizontalFiducials"] = rightHorizontalFiducials
-            else:
-                qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Interactive Lobe Segmentation", "Please place fiducials on the right horizontal fissure.")
-                return False
-        elif rightHorizontalFiducials:
-            qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Interactive Lobe Segmentation", "Please place fiducials on the right oblique fissure.")
-            return False
+        for name, fissure in (("leftObliqueFiducials", "LO"), ("rightObliqueFiducials", "RO"), ("rightHorizontalFiducials", "RH")):
+            node = self.getPointList(CTNode, fissure)
+            if self.getNumberOfPoints(node) > 0:
+                fiducials[name] = node
 
         temporaryNodes = []
         try:
             for name, node in fiducials.items():
                 parameters[name] = self.createCLIPointList(node, labelVolume)
                 temporaryNodes.append(parameters[name])
-            slicer.cli.run(slicer.modules.segmentlunglobes, None, parameters, wait_for_completion=True)
+            SlicerUtil.runCLI(self.CLI_NAME, parameters)
         finally:
             for node in temporaryNodes:
                 slicer.mrmlScene.RemoveNode(node)
