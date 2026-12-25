@@ -500,9 +500,10 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
                 continue
             m.SetAndObservePolyData(None)
             dnode = m.GetDisplayNode()
-            slicer.mrmlScene.RemoveNode(m)
             if dnode is not None:
+                # It has to be the first one, because it is removed from the scene with its model
                 slicer.mrmlScene.RemoveNode(dnode)
+            slicer.mrmlScene.RemoveNode(m)
         self.modelNodes = []
 
     def onSaveReport(self):
@@ -974,6 +975,12 @@ class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
         self.widget.updateButton.click()
         volume = self.createVolumeWith4Lesions("second")
         self.update(volume)
+        log = slicer.app.errorLogModel()
+        entries = log.logEntryCount()
+        self.widget.updateButton.click()
+        slicer.app.processEvents()
+        descriptions = [log.logEntryDescription(i) for i in range(entries, log.logEntryCount())]
+        self.assertEqual([text for text in descriptions if "subject hierarchy node" in text or "Invalid scene" in text], [])
         self.assertEqual(len(self.getRows()), 4)
         # The user removes a model
         slicer.mrmlScene.RemoveNode(self.widget.modelNodes[1])
