@@ -75,6 +75,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.isLabelmapOutdated = False # The segmentation was modified after the last time that it was copied to the labelmap
         self.savedDisplays = {}         # Contrast that the volumes had before the module modified it
         self.closedStates = {}          # State of the segmentations that are not being edited, to know if they are modified in another module
+        self.labelmapStates = {}        # Labelmap of each segmentation and its modification time when both had the same contents
+        self.isExporting = False        # The labelmap is being modified by this module
         self.labelMapSlices = {}  # Dict. with the slices that contain data for each label in a label map volume
 
         # Create the appropiate color maps for each type of segmentation
@@ -325,6 +327,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             self.__observeSegmentation__()
             if self.__wasModifiedOutside__():
                 self.__onSegmentationModified__(None, None)
+            self.__onLabelmapModified__(None, None)
         self.checkVolumes()
         self.__setStructureProperties__()
 
@@ -472,6 +475,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                 self.__initSegmentation__()
                 if wasModified:
                     self.__onSegmentationModified__(None, None)
+                self.__onLabelmapModified__(None, None)
             self.editor.segmentationNode.GetDisplayNode().SetVisibility(True)
             if self.__getDisplayedVolume__() != node:
                 SlicerUtil.displayBackgroundVolume(node.GetID())
@@ -484,17 +488,11 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         :return: False if the labelmap is not valid or does not have the same geometry as the volume. Then nothing is modified"""
         self.updateLabelmap()
         try:
-            # Check it before the editor removes the current structures
-            message = self.logic.checkLabelmapValues(node) if node is not None else ""
-            if message:
-                raise ValueError(message)
-            self.editor.loadLabelmap(node, self.getCurrentSegmentationNode())
+            self.__loadLabelmap__(node)
         except ValueError as ex:
             slicer.util.errorDisplay(str(ex), windowTitle="Labelmap not valid")
             self.refreshGUI()
             return False
-        self.editor.segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, node.GetID() if node is not None else None)
-        self.__initSegmentation__()
         if node is not None:
             # The segmentation is displayed instead of the labelmap
             for compositeNode in slicer.util.getNodesByClass("vtkMRMLSliceCompositeNode"):
@@ -502,6 +500,19 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                     compositeNode.SetLabelVolumeID(None)
         self.refreshGUI()
         return True
+
+    def __loadLabelmap__(self, node):
+        """Replace the structures in the editor with the ones of a labelmap. If it is not valid, a ValueError is raised and nothing is
+        modified
+        :param node: vtkMRMLLabelMapVolumeNode or None"""
+        # Check it before the editor removes the current structures
+        message = self.logic.checkLabelmapValues(node) if node is not None else ""
+        if message:
+            raise ValueError(message)
+        self.editor.loadLabelmap(node, self.getCurrentSegmentationNode())
+        self.editor.segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, node.GetID() if node is not None else None)
+        self.__saveLabelmapState__()
+        self.__initSegmentation__()
 
     def __initSegmentation__(self):
         """There is a new segmentation in the editor"""
@@ -514,10 +525,20 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.__setStructureProperties__()
 
     def __observeSegmentation__(self):
-        """Detect the changes in the current segmentation"""
+        """Detect the changes in the current segmentation and its labelmap"""
         self.removeObservers(self.__onSegmentationModified__)
         for event in (slicer.vtkSegmentation.SourceRepresentationModified, slicer.vtkSegmentation.SegmentRemoved):
             self.addObserver(self.editor.segmentationNode.GetSegmentation(), event, self.__onSegmentationModified__)
+        self.__observeLabelmap__()
+
+    def __observeLabelmap__(self):
+        """Detect the changes that are made in the labelmap out of this panel (a script, another module...)"""
+        self.removeObservers(self.__onLabelmapModified__)
+        labelmapNode = self.getCurrentLabelMapNode()
+        if labelmapNode is not None:
+            # slicer.util.arrayFromVolumeModified only invokes ModifiedEvent
+            for event in (slicer.vtkMRMLVolumeNode.ImageDataModifiedEvent, vtk.vtkCommand.ModifiedEvent):
+                self.addObserver(labelmapNode, event, self.__onLabelmapModified__)
 
     @staticmethod
     def __getSegmentationState__(segmentationNode):
@@ -526,6 +547,49 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         images = [(segmentID, segmentation.GetSegment(segmentID).GetRepresentation(
             slicer.vtkSegmentationConverter.GetSegmentationBinaryLabelmapRepresentationName())) for segmentID in segmentation.GetSegmentIDs()]
         return [(segmentID, image.GetMTime() if image is not None else None) for segmentID, image in images]
+
+    @staticmethod
+    def __getLabelmapState__(labelmapNode):
+        """Value that is different when the voxels of the labelmap are modified"""
+        image = labelmapNode.GetImageData()
+        return labelmapNode.GetID(), image.GetMTime() if image is not None else None
+
+    def __saveLabelmapState__(self):
+        """The labelmap and the segmentation have the same contents now"""
+        segmentationID, labelmapNode = self.editor.segmentationNode.GetID(), self.getCurrentLabelMapNode()
+        if labelmapNode is None:
+            self.labelmapStates.pop(segmentationID, None)
+        else:
+            self.labelmapStates[segmentationID] = self.__getLabelmapState__(labelmapNode)
+
+    def __checkLabelmapModifiedOutside__(self):
+        """If the labelmap was modified out of this panel, continue with its new contents. It is never overwritten if that is not possible,
+        or if there are also changes in the panel. In that case the structures of the panel will be saved in another labelmap"""
+        segmentationNode, labelmapNode = self.getCurrentSegmentationNode(), self.getCurrentLabelMapNode()
+        state = self.labelmapStates.get(segmentationNode.GetID())
+        if state is None or (labelmapNode is not None and state == self.__getLabelmapState__(labelmapNode)):
+            return
+        self.__clearResults__()
+        if labelmapNode is None:
+            # The labelmap was removed from the scene
+            del self.labelmapStates[segmentationNode.GetID()]
+            self.isLabelmapOutdated = True
+            return
+        reason = "There are also changes in the panel."
+        if not self.isLabelmapOutdated:
+            try:
+                self.__loadLabelmap__(labelmapNode)
+                slicer.util.showStatusMessage("The labelmap {} was modified, and it was loaded again".format(labelmapNode.GetName()), 5000)
+                return
+            except ValueError as ex:
+                reason = str(ex)
+        segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, None)
+        del self.labelmapStates[segmentationNode.GetID()]
+        self.isLabelmapOutdated = True
+        self.refreshGUI()
+        slicer.util.warningDisplay(
+            "The labelmap {0} was modified out of this panel. {1}\nThe labelmap {0} will be kept as it is, and the structures of the panel "
+            "will be stored in another labelmap".format(labelmapNode.GetName(), reason), windowTitle="Labelmap modified")
 
     def __wasModifiedOutside__(self):
         """True if the current segmentation could have been modified in another module since it was closed"""
@@ -537,6 +601,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.updateLabelmap()
         self.labelmapTimer.stop()
         self.removeObservers(self.__onSegmentationModified__)
+        self.removeObservers(self.__onLabelmapModified__)
         segmentationNode = self.getCurrentSegmentationNode()
         if segmentationNode is not None:
             if self.getCurrentLabelMapNode() is None and not self.isLabelmapOutdated:
@@ -553,15 +618,18 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                 self.closedStates.pop(segmentationNode.GetID(), None)
 
     def updateLabelmap(self):
-        """Copy the segmentation to the labelmap if it was modified, or if the volume was moved
+        """Copy the segmentation to the labelmap if it was modified, or if the volume was moved. If the labelmap was modified out of
+        this panel, it is loaded in the editor before
         :return: labelmap node (None if nothing has been painted, or if it could not be updated. In that case the user has already
         been informed, and isLabelmapOutdated is True)"""
         self.labelmapTimer.stop()
         segmentationNode = self.getCurrentSegmentationNode()
         if segmentationNode is None:
             return None
+        self.__checkLabelmapModifiedOutside__()
         labelmapNode = self.getCurrentLabelMapNode()
         if self.isLabelmapOutdated or (labelmapNode is not None and not self.editor.hasVolumeGeometry(labelmapNode)):
+            self.isExporting = True
             try:
                 exportedNode = self.editor.exportLabelmap(labelmapNode)
             except ValueError as ex:
@@ -570,6 +638,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                 self.__clearResults__()
                 slicer.util.errorDisplay("The labelmap was not updated. {}".format(ex), windowTitle="Labelmap not updated")
                 return None
+            finally:
+                self.isExporting = False
             self.isLabelmapOutdated = False
             self.labelMapSlices = {}
             if labelmapNode is None:
@@ -577,7 +647,9 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                 labelmapNode.SetName(slicer.mrmlScene.GenerateUniqueName(
                     self.getCurrentGrayscaleNode().GetName() + self.labelmapNodeNameExtension))
                 segmentationNode.SetNodeReferenceID(self.LABELMAP_REFERENCE_ROLE, labelmapNode.GetID())
+                self.__observeLabelmap__()
                 self.refreshGUI()
+            self.__saveLabelmapState__()
         return labelmapNode
 
     #############################################
@@ -977,6 +1049,16 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.isLabelmapOutdated = True
         self.labelmapTimer.start()
 
+    def __onLabelmapModified__(self, caller, event):
+        """The labelmap could have been modified out of this panel. The results are not valid, and the labelmap will be loaded again when
+        there are no more changes during a while"""
+        labelmapNode = self.getCurrentLabelMapNode()
+        if self.isExporting or labelmapNode is None or slicer.mrmlScene.IsClosing():
+            return
+        if self.labelmapStates.get(self.editor.segmentationNode.GetID()) not in (None, self.__getLabelmapState__(labelmapNode)):
+            self.__clearResults__()
+            self.labelmapTimer.start()
+
     def onVolumeSelected(self, node):
         """Event when a CT volume is selected"""
         if not self.updatingGUI and not slicer.mrmlScene.IsClosing():
@@ -1092,12 +1174,14 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         """ Scene closed. Reset currently loaded volumes """
         self.labelmapTimer.stop()
         self.removeObservers(self.__onSegmentationModified__)
+        self.removeObservers(self.__onLabelmapModified__)
         self.editor.setSourceVolume(None)
         self.isLabelmapOutdated = False
         self.labelMapSlices = {}
         self.lastAnalysisResults = None
         self.savedDisplays = {}
         self.closedStates = {}
+        self.labelmapStates = {}
         # Reset the region/type comboboxes to be adjusted properly with the next volume
         self.regionComboBox.currentIndex = 0
         self.refreshGUI()
@@ -2125,6 +2209,92 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         slicer.util.selectModule("CIP_BodyComposition")
         self.assertIsNone(self.widget.lastAnalysisResults)
         checkAnalysis()
+
+    def test_labelmapModifiedOutside(self):
+        """ The changes that a script or another module make in the labelmap are used, and never overwritten """
+        if not self._openModule():
+            return
+        ct = self._createCT()
+        self._showVolume(ct)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1:3, 10:15, 10:15] = True
+        self._addToSegment(mask)
+
+        def analyze():
+            self.widget.analysisButton.click()
+            return [self._getStats(self.widget.lastAnalysisResults, label)[0].Count
+                    for label in (self.LEFT_PECTORALIS_MAJOR, self.PARAVERTEBRAL_MUSCLE)]
+
+        self.assertEqual(analyze(), [50, 0])
+        # Displaying or saving the labelmap is not a change
+        labelmap = self.widget.getCurrentLabelMapNode()
+        slicer.util.setSliceViewerLayers(label=labelmap)
+        slicer.util.saveNode(labelmap, os.path.join(self.folder, "labelmap.nrrd"))
+        slicer.app.processEvents()
+        slicer.util.setSliceViewerLayers(label=None)
+        self.assertIsNotNone(self.widget.lastAnalysisResults)
+
+        # The results do not match the labelmap any more. The new ones do, also after painting something else
+        labels = np.zeros((5, 40, 40), np.int16)
+        labels[3, 0:3, 0:3] = self.LEFT_PECTORALIS_MAJOR
+        slicer.util.updateVolumeFromArray(labelmap, labels)
+        self.assertIsNone(self.widget.lastAnalysisResults)
+        self.assertFalse(self.widget.reportsWidget.saveButton.enabled)
+        self.assertEqual(analyze(), [9, 0])
+        self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+        mask[:] = False
+        mask[0, 20:25, 10:15] = True
+        self._addToSegment(mask)
+        self.assertEqual(analyze(), [9, 25])
+        labels[mask] = self.PARAVERTEBRAL_MUSCLE
+        self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), labels)
+
+        # It is loaded in the editor without pressing any button, and also when it was modified from another module
+        slicer.util.arrayFromVolume(labelmap)[4, 0, 0] = labels[4, 0, 0] = self.LIVER
+        slicer.util.arrayFromVolumeModified(labelmap)
+        end = time.time() + 10
+        while self.LIVER not in self.widget.editor.getLabels() and time.time() < end:
+            slicer.app.processEvents()
+        self.assertIn(self.LIVER, self.widget.editor.getLabels())
+        self.assertEqual(analyze(), [9, 25])
+        slicer.util.selectModule("Data")
+        slicer.util.arrayFromVolume(labelmap)[4, 1] = labels[4, 1] = self.LEFT_PECTORALIS_MAJOR
+        slicer.util.arrayFromVolumeModified(labelmap)
+        slicer.util.selectModule("CIP_BodyComposition")
+        self.assertIsNone(self.widget.lastAnalysisResults)
+        self.assertEqual(analyze(), [49, 25])
+
+        # Modified at the same time in both places: nothing is lost
+        self._selectStructure("PARAVERTEBRAL", "MUSCLE")
+        mask[0, 30:35, 10:15] = True
+        self._addToSegment(mask)
+        outside = labels.copy()
+        outside[2, 2, 2] = self.LIVER
+        slicer.util.updateVolumeFromArray(labelmap, outside)
+        with unittest.mock.patch("slicer.util.warningDisplay") as warningDisplay:
+            self.assertEqual(analyze(), [49, 50])
+            self.assertEqual(warningDisplay.call_count, 1)
+        labels[mask] = self.PARAVERTEBRAL_MUSCLE
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), outside)
+        labelmap2 = self.widget.getCurrentLabelMapNode()
+        self.assertNotEqual(labelmap2, labelmap)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap2), labels)
+
+        # The new contents are not valid
+        slicer.util.updateVolumeFromArray(labelmap2, slicer.util.arrayFromVolume(ct))
+        with unittest.mock.patch("slicer.util.warningDisplay") as warningDisplay:
+            self.assertEqual(analyze(), [49, 50])
+            self.assertEqual(warningDisplay.call_count, 1)
+        self.assertEqual(slicer.util.arrayFromVolume(labelmap2).min(), -100)
+
+        # The labelmap is removed from the scene
+        slicer.mrmlScene.RemoveNode(self.widget.getCurrentLabelMapNode())
+        self.widget.volumeSelector.setCurrentNode(self._createCT("ct2"))
+        self.widget.volumeSelector.setCurrentNode(ct)
+        self.assertEqual(analyze(), [49, 50])
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(self.widget.getCurrentLabelMapNode()), labels)
 
     def test_changeVolume(self):
         """ Each volume keeps its own structures """
