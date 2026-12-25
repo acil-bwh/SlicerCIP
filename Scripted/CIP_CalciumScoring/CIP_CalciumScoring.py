@@ -443,13 +443,26 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
 
     def getROIExtent(self):
         """ Get the indexes of the voxels that are inside of the ROI
-        :return: tuple (minI, maxI, minJ, maxJ, minK, maxK), or None if the ROI does not contain any voxel
+        :return: tuple (minI, maxI, minJ, maxJ, minK, maxK), or None if the ROI does not contain any voxel or there is a non-linear
+            transform
         """
+        if self.getNodeWithNonLinearTransform() is not None:
+            return None
         extent = [0, -1, 0, -1, 0, -1]
         if not slicer.vtkSlicerCropVolumeLogic.GetVoxelBasedCropOutputExtent(self.roiNode, self.volumeNode, extent, True) \
                 or any(extent[2 * i] > extent[2 * i + 1] for i in range(3)):
             return None
         return tuple(extent)
+
+    def getNodeWithNonLinearTransform(self):
+        """ The volume cannot be cropped with a non-linear transform. Slicer adds one to the CTs with variable slice spacing
+        :return: the volume, the ROI, or None if both of them can be used
+        """
+        for node in (self.volumeNode, self.roiNode):
+            if node is not None and node.GetParentTransformNode() is not None \
+                    and not node.GetParentTransformNode().IsTransformToWorldLinear():
+                return node
+        return None
 
     def clearResults(self):
         """ Remove the lesions and the scores that are displayed """
@@ -534,6 +547,12 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
     def createModels(self):
         self.clearResults()
         if self.volumeNode and self.volumeNode.GetImageData() and self.roiNode:
+            node = self.getNodeWithNonLinearTransform()
+            if node is not None:
+                slicer.util.warningDisplay("\"{}\" has a non-linear transform (\"{}\"). Please harden it first (Transforms module). "
+                                           "Slicer adds this kind of transform to the CTs with variable slice spacing.".format(
+                                               node.GetName(), node.GetParentTransformNode().GetName()), windowTitle="Calcium Scoring")
+                return
             if self.getROIExtent() is None:
                 slicer.util.warningDisplay("The ROI does not contain any voxel of the volume.", windowTitle="Calcium Scoring")
                 return
@@ -873,6 +892,47 @@ class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
         bounds = [0] * 6
         self.widget.modelNodes[0].GetRASBounds(bounds)
         self.assertAlmostEqual(bounds[0], 124.75, delta=0.01)
+
+    def test_nonLinearTransform(self):
+        """ A CT with variable slice spacing has a non-linear transform. The user knows why it cannot be used, and how to solve it """
+        volume = self.createVolumeWith4Lesions("variable")
+        # Displacement of 1 mm in S for the whole volume
+        image = vtk.vtkImageData()
+        image.SetDimensions(5, 5, 5)
+        image.SetSpacing(100, 100, 100)
+        image.SetOrigin(-200, -200, -200)
+        image.AllocateScalars(vtk.VTK_DOUBLE, 3)
+        for component, value in enumerate((0, 0, 1)):
+            image.GetPointData().GetScalars().FillComponent(component, value)
+        displacement = slicer.vtkOrientedGridTransform()
+        displacement.SetDisplacementGridData(image)
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLGridTransformNode", "acquisition")
+        transform.SetAndObserveTransformToParent(displacement)
+
+        messages = []
+        warningDisplay = slicer.util.warningDisplay
+        slicer.util.warningDisplay = lambda text, *args, **kwargs: messages.append(text)
+        try:
+            for node, name in ((volume, "variable"), (self.widget.roiNode, "Calcium ROI")):
+                self.update(volume)
+                self.assertEqual((len(self.getRows()), messages), (4, []))
+                node.SetAndObserveTransformNodeID(transform.GetID())
+                self.assertIn("have changed", self.widget.statusLabel.text)
+                self.widget.updateButton.click()
+                self.assertEqual((self.getRows(), len(messages)), ([], 1))
+                self.assertIsNone(self.widget.resultsState)
+                self.assertIn(name, messages[0])
+                self.assertIn("non-linear transform (\"acquisition\")", messages[0])
+                node.SetAndObserveTransformNodeID(None)
+                messages.clear()
+        finally:
+            slicer.util.warningDisplay = warningDisplay
+
+        # The volume can be used after following the instructions
+        volume.SetAndObserveTransformNodeID(transform.GetID())
+        self.assertTrue(volume.HardenTransform())
+        self.update(volume)
+        self.assertEqual(len(self.getRows()), 4)
 
     def test_sceneCloseAndCleanup(self):
         """ The module works after closing the scene, and it does not leave temporary nodes or observers """
