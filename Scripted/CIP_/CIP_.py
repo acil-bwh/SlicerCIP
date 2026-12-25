@@ -905,6 +905,19 @@ class CIP_Test(ScriptedLoadableModuleTest):
         editor.exportLabelmap(exported)
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(exported), expected)
 
+        # Volumes that are not labelmaps. The current segments are kept, also when the same node would be used again
+        numberOfNodes = slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode")
+        for value in (-1, 0.5, np.nan):
+            wrong = labels.astype(np.float32)
+            wrong[0, 0, 0] = value
+            wrongNode = self._createVolume(wrong, "wrong", (0.5, 0.6, 2), "vtkMRMLLabelMapVolumeNode")
+            for node in (None, segmentationNode):
+                with self.assertRaisesRegex(ValueError, "is not a labelmap"):
+                    editor.loadLabelmap(wrongNode, node)
+            self.assertEqual(editor.segmentationNode, segmentationNode)
+            self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), numberOfNodes)
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(editor.exportLabelmap(exported)), expected)
+
         # Another volume
         with self.assertRaises(ValueError):
             editor.setSourceVolume(self._createVolume(np.zeros((3, 3, 3)), "other"))

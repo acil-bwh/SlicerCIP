@@ -133,7 +133,8 @@ class LabelmapSegmentEditor(EventsTrigger):
         self.colorNode = colorNode
 
     def loadLabelmap(self, labelmapNode=None, segmentationNode=None):
-        """ Start editing a labelmap. The labelmap node is not modified until exportLabelmap is called
+        """ Start editing a labelmap. The labelmap node is not modified until exportLabelmap is called.
+        If the labelmap is not valid, a ValueError is raised and the current segmentation does not change
         :param labelmapNode: labelmap with the same geometry as the source volume. If it is None, start with an empty segmentation.
             Its transform must be the one of the volume. It can also have none, because the files do not contain it
         :param segmentationNode: node that will be used (its segments are removed). By default, a new one
@@ -147,6 +148,8 @@ class LabelmapSegmentEditor(EventsTrigger):
             if message:
                 raise ValueError("The labelmap {} does not match the volume {}. {}".format(
                     labelmapNode.GetName(), volumeNode.GetName(), message))
+            # Check the labels before anything is modified. Otherwise, the user would lose the current segments
+            labels = self.__getArrayLabels__(labelmapNode)
 
         if segmentationNode is None:
             segmentationNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode")
@@ -161,12 +164,23 @@ class LabelmapSegmentEditor(EventsTrigger):
 
         if labelmapNode is not None and labelmapNode.GetImageData() is not None:
             array = slicer.util.arrayFromVolume(labelmapNode)
-            for label in np.unique(array):
-                if label != 0:
-                    segmentID = self.addLabel(int(label))
-                    slicer.util.updateSegmentBinaryLabelmapFromArray((array == label).astype(np.uint8), segmentationNode,
-                                                                     segmentID, volumeNode)
+            for label in labels:
+                slicer.util.updateSegmentBinaryLabelmapFromArray((array == label).astype(np.uint8), segmentationNode,
+                                                                 self.addLabel(label), volumeNode)
         return segmentationNode
+
+    @staticmethod
+    def __getArrayLabels__(labelmapNode):
+        """ Get the labels of a labelmap node, without the background. All of them must be positive integers, in any type of data.
+        :return: list of integers
+        """
+        if labelmapNode.GetImageData() is None:
+            return []
+        values = np.unique(slicer.util.arrayFromVolume(labelmapNode))
+        if not np.all(np.isfinite(values)) or np.any(values < 0) or np.any(values != np.floor(values)):
+            raise ValueError("The volume {} is not a labelmap, because it has values that are negative or not integer".format(
+                labelmapNode.GetName()))
+        return [int(value) for value in values if value != 0]
 
     def editSegmentation(self, segmentationNode):
         """ Continue editing a segmentation of the source volume that was created before by loadLabelmap
