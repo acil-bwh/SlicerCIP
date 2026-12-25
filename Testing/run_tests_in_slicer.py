@@ -126,6 +126,9 @@ def runModule(name):
         originalHook(exceptionType, value, tb)
 
     sys.excepthook = excepthook
+    if slicer.util.mainWindow() is not None:
+        # Leave the previous module, as the user does. Otherwise it would react to the volumes of this test
+        slicer.util.selectModule("Welcome")
     test = testClass()
     try:
         test.runTest()
