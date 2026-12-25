@@ -23,6 +23,18 @@ SCRIPTED_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__f
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 
+# Arguments for macOS (not for Slicer) that run_tests.py adds. Slicer passes them to this script
+MACOS_ARGUMENTS = ["-ApplePersistenceIgnoreState", "YES"]
+
+
+def removeMacOSArguments(arguments):
+    """ Get the arguments of the script without the ones for macOS """
+    arguments = list(arguments)
+    while MACOS_ARGUMENTS[0] in arguments:
+        i = arguments.index(MACOS_ARGUMENTS[0])
+        del arguments[i:i + len(MACOS_ARGUMENTS)]
+    return arguments
+
 
 def getAllModules():
     """ Names of all the scripted modules in the repository """
@@ -169,7 +181,7 @@ def run():
     """ Run the tests and close Slicer with the right exit code """
     exitCode = 2
     try:
-        exitCode = main(sys.argv[1:])
+        exitCode = main(removeMacOSArguments(sys.argv[1:]))
     except SystemExit as ex:    # Raised by the arguments parser
         exitCode = ex.code or 0
     except Exception:
