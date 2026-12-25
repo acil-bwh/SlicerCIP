@@ -345,9 +345,6 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         :param newVolumeNode:
         :return:
         """
-        # Filter the name of the volume to remove possible suffixes added by Slicer
-        filteredName = SlicerUtil.filterVolumeName(newVolumeNode.GetName())
-        newVolumeNode.SetName(filteredName)
         if newVolumeNode.GetImageData() is None:
             # The volume is still being created. Wait until it can be displayed
             qt.QTimer.singleShot(0, lambda: self._onEmptyVolumeAdded_(newVolumeNode))
