@@ -5,6 +5,7 @@ import numpy as np
 import vtk
 import slicer
 from slicer.ScriptedLoadableModule import *
+from slicer.util import VTKObservationMixin
 
 
 # TotalSegmentator rib structures (original label indices 92-115). SlicerTotalSegmentator sets each
@@ -58,8 +59,13 @@ WORKFLOW:
 # CIP_RibAnalysisWidget
 #
 
-class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget):
+class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     """Widget for rib analysis"""
+
+    def __init__(self, parent=None):
+        ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
+        self.logic = None
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -74,6 +80,7 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget):
         self.ui.ctInputSelector.setMRMLScene(slicer.mrmlScene)
         self.ui.ribSegmentationSelector.setMRMLScene(slicer.mrmlScene)
         self.ui.outputTableSelector.setMRMLScene(slicer.mrmlScene)
+        self.ui.resultsTableView.setMRMLScene(slicer.mrmlScene)
         
         # Create logic
         self.logic = CIP_RibAnalysisLogic()
@@ -85,8 +92,38 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget):
         self.ui.ctInputSelector.currentNodeChanged.connect(self.updateButtonStates)
         self.ui.ribSegmentationSelector.currentNodeChanged.connect(self.updateButtonStates)
         
+        self.ui.outputTableSelector.currentNodeChanged.connect(self.updateResults)
+
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneClosed)
+
         # Initial button state
         self.updateButtonStates()
+        self.updateResults()
+
+    def enter(self):
+        if self.logic is not None:
+            self.logic.showAnnotation3D(True)
+
+    def exit(self):
+        if self.logic is not None:
+            self.logic.showAnnotation3D(False)
+
+    def cleanup(self):
+        self.removeObservers()
+        if self.logic is not None:
+            self.logic.setAnnotation3D("")
+
+    def onSceneClosed(self, caller=None, event=None):
+        """The text of the 3D view is not a node, so it is not removed with the scene"""
+        self.logic.setAnnotation3D("")
+        self.updateResults()
+
+    def updateResults(self, node=None):
+        """Display the selected table, and the images that were used to calculate it"""
+        table = self.ui.outputTableSelector.currentNode()
+        self.ui.resultsTableView.setMRMLTableNode(table)
+        source = table.GetAttribute(CIP_RibAnalysisLogic.SOURCE_ATTRIBUTE) if table is not None else None
+        self.ui.resultsSourceLabel.setText(source or "")
 
     def updateButtonStates(self):
         """Enable/disable buttons based on selections"""
@@ -124,10 +161,8 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget):
             
             self.logic.analyzeRibs(ribSegmentation, ctVolume, outputTable)
             
-            # Display table in the view
-            self.ui.resultsTableView.setMRMLScene(slicer.mrmlScene)
-            self.ui.resultsTableView.setMRMLTableNode(outputTable)
-            
+            self.updateResults()
+
             slicer.util.infoDisplay("Analysis complete!")
             
         except Exception as e:
@@ -144,6 +179,13 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget):
 
 class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
     """Logic for rib analysis"""
+
+    # Attribute of the results table with the names of the CT and the segmentation
+    SOURCE_ATTRIBUTE = "CIP_RibAnalysis.Source"
+
+    def __init__(self):
+        ScriptedLoadableModuleLogic.__init__(self)
+        self.annotationText = ""
 
     def analyzeRibs(self, ribSegmentationNode, ctVolumeNode, outputTableNode):
         """Compute per-rib volume, density and mass from a TotalSegmentator rib segmentation.
@@ -200,8 +242,12 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         logging.info(f"Measured {len(ribMetrics)} rib segments")
         self._populateResultsTable(outputTableNode, ribMetrics)
-        self._colorRibsByDensity3D(ribSegmentationNode, ribMetrics)
-        self._showRegionDensityChart(ribMetrics)
+        outputTableNode.SetAttribute(
+            self.SOURCE_ATTRIBUTE, f"CT: {ctVolumeNode.GetName()}, segmentation: {ribSegmentationNode.GetName()}")
+        # Do not leave the density of a previous analysis if there are no true ribs in this one
+        self.setAnnotation3D("")
+        self._colorRibsByDensity3D(ribSegmentationNode, ribMetrics, ctVolumeNode.GetName())
+        self._showRegionDensityChart(ribMetrics, ctVolumeNode.GetName())
         logging.info("Rib analysis complete")
 
     def _getRibSegmentIds(self, segmentation):
@@ -289,7 +335,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         return pheno_val
 
-    def _colorRibsByDensity3D(self, ribSegmentationNode, ribMetrics):
+    def _colorRibsByDensity3D(self, ribSegmentationNode, ribMetrics, caseName):
         """Show all rib segments in the 3D view. Highlight the ribs used for the main metrics.
         True Rib levels (2-7) are colored a single flat blue color; all other rib levels (1, and 8-12) 
         are colored a flat neutral gray. Both groups are visible together.
@@ -363,12 +409,19 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # Show the True Rib Region average density as a 3D corner annotation.
         trueDensities = [m['density'] for m in trueRibs.values()]
         avgDensity = sum(trueDensities) / len(trueDensities)
-        self._showRegionAnnotation3D(
-            f"True Rib Region Density: {avgDensity:.4f} g/cm³ (shown in blue)"
+        self.setAnnotation3D(
+            f"{caseName}\nTrue Rib Region Density: {avgDensity:.4f} g/cm³ (shown in blue)"
         )
 
-    def _showRegionAnnotation3D(self, text):
-        """Display a text annotation in the 3D view's corner.
+    def setAnnotation3D(self, text):
+        """Set the text of the 3D view's corner. Empty to remove it."""
+        previousText = self.annotationText
+        self.annotationText = text
+        if text or previousText:
+            self.showAnnotation3D(True)
+
+    def showAnnotation3D(self, show):
+        """Display (or hide) the text annotation in the 3D view's corner.
 
         Uses the 3D view's CornerAnnotation actor directly via the view's renderer,
         so no extra MRML nodes are needed.
@@ -378,7 +431,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             return
         threeDWidget = layoutManager.threeDWidget(0)
         threeDView = threeDWidget.threeDView()
-        threeDView.cornerAnnotation().SetText(2, text)  # upper-right corner
+        threeDView.cornerAnnotation().SetText(2, self.annotationText if show else "")  # upper-right corner
         threeDView.cornerAnnotation().GetTextProperty().SetColor(1, 1, 1)
         threeDView.forceRender()
 
@@ -545,7 +598,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         return plotChartNode
 
-    def _showRegionDensityChart(self, ribMetrics):
+    def _showRegionDensityChart(self, ribMetrics, caseName):
         """Show two stacked bar charts for the True/False/Floating rib regions:
         Density (g/cm^3) on top, Mass (g) below. Both use the exact same per-region
         average computed for the results table (_aggregateSimpleAverage), so the
@@ -567,18 +620,20 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         if not regionDensities:
             logging.warning("No rib region data available; skipping region charts.")
+            # Do not leave the charts of a previous analysis
+            self._showCharts(None, None)
             return
 
         densityChartNode = self._buildRegionBarChart(
             regionNames, regionDensities,
             valueColumnName="Density (g/cm³)",
-            chartTitle="Rib Region Density",
+            chartTitle=f"Rib Region Density - {caseName}",
             role="regionDensity",
         )
         massChartNode = self._buildRegionBarChart(
             regionNames, regionMasses,
             valueColumnName="Mass (g)",
-            chartTitle="Rib Region Mass",
+            chartTitle=f"Rib Region Mass - {caseName}",
             role="regionMass",
         )
 
@@ -593,10 +648,14 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             return
         layoutManager.setLayout(layoutId)
 
+        self._showCharts(densityChartNode, massChartNode)
+
+    def _showCharts(self, densityChartNode, massChartNode):
+        """Display the charts in the plot views of the layout. None for an empty view."""
         for viewTag, chartNode in (("PlotView1", densityChartNode), ("PlotView2", massChartNode)):
             plotViewNode = slicer.mrmlScene.GetSingletonNode(viewTag, "vtkMRMLPlotViewNode")
             if plotViewNode is not None:
-                plotViewNode.SetPlotChartNodeID(chartNode.GetID())
+                plotViewNode.SetPlotChartNodeID(chartNode.GetID() if chartNode is not None else None)
 
     def _populateResultsTable(self, tableNode, ribMetrics):
         """Populate the output table with one row per rib LEVEL (1-12), averaging
