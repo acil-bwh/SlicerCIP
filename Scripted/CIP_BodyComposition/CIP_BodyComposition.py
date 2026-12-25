@@ -917,25 +917,40 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
 
         # Get the current slice number (we will assume we are in Red Node)
         sliceNode = slicer.app.layoutManager().sliceWidget('Red').mrmlSliceNode()
-        # Position of the center of the first slice, and distance between slices in the axial direction. The image can be tilted
+        # Position of the center of each slice in the views. The image can be tilted or have a transform
         ijkToRAS = vtk.vtkMatrix4x4()
         labelmapNode.GetIJKToRASMatrix(ijkToRAS)
+        transform = vtk.vtkGeneralTransform()
+        slicer.vtkMRMLTransformNode.GetTransformBetweenNodes(labelmapNode.GetParentTransformNode(), None, transform)
         dimensions = labelmapNode.GetImageData().GetDimensions()
-        origin = ijkToRAS.MultiplyPoint([(dimensions[0] - 1) / 2.0, (dimensions[1] - 1) / 2.0, 0, 1])[2]
-        distance = ijkToRAS.GetElement(2, 2)
-        sliceK = (sliceNode.GetSliceOffset() - origin) / distance
+
+        def getPosition(k):
+            point = ijkToRAS.MultiplyPoint([(dimensions[0] - 1) / 2.0, (dimensions[1] - 1) / 2.0, float(k), 1])
+            return np.array(transform.TransformPoint(point[:3]))
+
+        # Distance between slices
+        lastSlice = max(dimensions[2] - 1, 1)
+        direction = (getPosition(lastSlice) - getPosition(0)) / lastSlice
+        if np.argmax(np.abs(direction)) != 2:
+            slicer.util.warningDisplay("The navigation is only possible when the slices of the CT are axial",
+                                       windowTitle="The slices are not axial")
+            return
+        distance = direction[2]
+        # Position of each slice relative to the current one, in slices
+        offset = sliceNode.GetSliceOffset()
+        relativePositions = dict((k, (getPosition(k)[2] - offset) / distance) for k in slices)
 
         # Tolerance (in slices) for the numeric errors in the position
         tolerance = 0.1
         if backwards:
             # Get the previous slice, or the last one (continuous navigation)
-            candidates = [x for x in slices if x < sliceK - tolerance]
+            candidates = [k for k in slices if relativePositions[k] < -tolerance]
             nextSlice = max(candidates if candidates else slices)
         else:
             # Get the next slice, or the first one (continuous navigation)
-            candidates = [x for x in slices if x > sliceK + tolerance]
+            candidates = [k for k in slices if relativePositions[k] > tolerance]
             nextSlice = min(candidates if candidates else slices)
-        sliceNode.SetSliceOffset(origin + float(nextSlice) * distance)
+        sliceNode.SetSliceOffset(getPosition(nextSlice)[2])
 
     #############################################
     # SIGNALS
@@ -1960,6 +1975,49 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         # Without a structure, all the slices that contain anything
         self._selectStructure("UNDEFINED", "UNDEFINEDTYPE")
         np.testing.assert_allclose(getPositions(self.widget.btnGoToNextStructure, 3), [2, 5, 7], atol=1e-6)
+
+    def test_navigationWithTransform(self):
+        """ The slices are found when the CT has a transform, and the user is told when the slices are not axial """
+        if not self._openModule():
+            return
+        ct = self._createCT()       # Slices of 2 mm
+        self._showVolume(ct)
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask = np.zeros((5, 40, 40), bool)
+        mask[[1, 3], 10:15, 10:15] = True
+        self._addToSegment(mask)
+        sliceNode = slicer.app.layoutManager().sliceWidget("Red").mrmlSliceNode()
+
+        def checkPositions(expected):
+            for button, position in zip([self.widget.btnGoToNextStructure] * 3 + [self.widget.btnGoToPreviousStructure], expected):
+                button.click()
+                self.assertAlmostEqual(sliceNode.GetSliceOffset(), position, 6)
+
+        sliceNode.SetSliceOffset(0)
+        checkPositions([2, 6, 2, 6])
+        # Displacement of 100 mm
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        matrix = np.eye(4)
+        matrix[2, 3] = 100
+        transform.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(matrix))
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        sliceNode.SetSliceOffset(100)
+        checkPositions([102, 106, 102, 106])
+        # Upside down
+        matrix[1, 1] = matrix[2, 2] = -1
+        transform.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(matrix))
+        sliceNode.SetSliceOffset(100)
+        checkPositions([98, 94, 98, 94])
+
+        # Coronal slices
+        ct.SetAndObserveTransformNodeID(None)
+        ct.SetIJKToRASDirections(-1, 0, 0, 0, 0, -1, 0, -1, 0)
+        offset = sliceNode.GetSliceOffset()
+        for button in (self.widget.btnGoToNextStructure, self.widget.btnGoToPreviousStructure):
+            with unittest.mock.patch("slicer.util.warningDisplay") as warningDisplay:
+                button.click()
+                self.assertEqual(warningDisplay.call_count, 1)
+        self.assertEqual(sliceNode.GetSliceOffset(), offset)
 
     def test_analysisAndReport(self):
         """ Analyze what was painted, save it and export it to a CSV file """
