@@ -826,15 +826,12 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
-            a1_long = a2_long = v1_long = v2_long = None
-            a1_short = a2_short = v1_short = v2_short = None
-            a1_mean = a2_mean = v1_mean = v2_mean = None
-
-            airwayLongMm = airwayShortMm = vesselLongMm = vesselShortMm = 0
-
-            avRatioLong = avRatioShort = avRationMean = 0
-
             for rr in self.logic.getSets(volumeId):
+                a1_long = a2_long = v1_long = v2_long = None
+                a1_short = a2_short = v1_short = v2_short = None
+                airwayLongMm = airwayShortMm = vesselLongMm = vesselShortMm = 0
+                avRatioLong = avRatioShort = 0
+
                 # AIRWAY
                 longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(volumeId, self.logic.AIRWAY, rr)
 
