@@ -364,14 +364,12 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                 relabelImage = sitk.Cast( relabelImage, sitk.sitkInt16 )
             sitkUtils.PushVolumeToSlicer(relabelImage, targetNode=self.labelsNode)
 
-            nLabels = labelStatFilter.GetNumberOfLabels()
-            #print "Number of labels = ", nLabels
-            self.totalScore = 0
             count = 0
             #Computation of the score follows this paper:
             #C. H McCollough, Radiology, 243(2), 2007
             
-            for n in range(0,nLabels):
+            # The lesions are sorted by size. The label 0 is the background, not a lesion
+            for n in sorted(label for label in labelStatFilter.GetLabels() if label != 0):
                 max = labelStatFilter.GetMaximum(n)
                 mean = labelStatFilter.GetMean(n)
                 size = labelStatFilter.GetCount(n)
@@ -380,7 +378,6 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget):
                     continue
 
                 if volume < self.MinimumLesionSize:
-                    nLabels = n+1
                     break
                 
                 density_score = self.computeDensityScore(max)
