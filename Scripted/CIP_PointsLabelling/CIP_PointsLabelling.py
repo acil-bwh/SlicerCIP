@@ -1,5 +1,6 @@
 import os
 import logging
+import re
 from shutil import copyfile
 import time
 from collections import OrderedDict
@@ -43,7 +44,9 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         from functools import partial
         def __onNodeAddedObserver__(self, caller, eventId, callData):
             """Node added to the Slicer scene"""
-            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and self.isEntered:
+            # The volumes of a scene are handled when all the nodes have been loaded (see __onSceneImported__)
+            if callData.GetClassName() == 'vtkMRMLScalarVolumeNode' and self.isEntered \
+                    and not caller.IsImporting() and not callData.GetHideFromEditors():
                 self.__onNewVolumeLoaded__(callData)
             # elif callData.GetClassName() == 'vtkMRMLLabelMapVolumeNode':
             #     self.__onNewLabelmapLoaded__(callData)
@@ -196,6 +199,7 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         self.observers.append(
             slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAddedObserver__))
         self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__))
+        self.observers.append(slicer.mrmlScene.AddObserver(slicer.vtkMRMLScene.EndImportEvent, self.__onSceneImported__))
 
     def saveResultsCurrentNode(self):
         """ Get current active node and save the xml fiducials file
@@ -240,7 +244,8 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
             localFilePath = os.path.join(d, fileName)
             self.logic.saveCurrentFiducials(localFilePath, caseNavigatorWidget=self.caseNavigatorWidget,
-                                            callbackFunction=self.uploadFileResult, saveInRemoteRepo=saveInRemoteRepo)
+                                            callbackFunction=self.uploadFileResult, saveInRemoteRepo=saveInRemoteRepo,
+                                            volumeNode=self.currentVolumeLoaded)
             qt.QMessageBox.information(slicer.util.mainWindow(), 'Results saved',
                 "The results have been saved succesfully")
         except:
@@ -268,38 +273,41 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
             qt.QMessageBox.information(slicer.util.mainWindow(), "File loaded", "File loaded successfully")
 
     ## PROTECTED/PRIVATE METHODS
+    def _setCurrentVolume_(self, volumeNode):
+        """ Display a volume and its fiducials. The fiducials of the other volumes are hidden, and they are kept in the scene
+        @param volumeNode: volume node or None
+        """
+        if volumeNode is not None:
+            SlicerUtil.setActiveVolumeIds(volumeNode.GetID())
+        self.currentVolumeLoaded = volumeNode
+        self.logic.setCurrentVolume(volumeNode)
+        self.updateState()
+        if self.isEntered:
+            # Without a volume, the fiducials would not belong to any of the lists of the module
+            SlicerUtil.setFiducialsCursorMode(volumeNode is not None, True)
+
     def _checkNewVolume_(self, newVolumeNode):
         """ New volume loaded in the scene in some way.
-        If it's really a new volume, try to save and close the current one
+        If it's really a new volume, offer to save the fiducials of the current one
         @param newVolumeNode:
         """
-        if self.blockNodeEvents:
+        if self.blockNodeEvents or newVolumeNode == self.currentVolumeLoaded:
             # "Semaphore" to avoid duplicated events
             return
 
         self.blockNodeEvents = True
-        volume = self.currentVolumeLoaded
-        if volume is not None and newVolumeNode is not None \
-                and newVolumeNode.GetID() != volume.GetID()  \
-                and not self.logic.isVolumeSaved(volume.GetName()):
-            # Ask the user if he wants to save the previously loaded volume
-            if qt.QMessageBox.question(slicer.util.mainWindow(), "Save results?",
-                    "The fiducials for the volume '{0}' have not been saved. Do you want to save them?"
-                    .format(volume.GetName()),
-                    qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
-                self.saveResultsCurrentNode()
-        # Remove all the previously existing nodes
-        if self.currentVolumeLoaded is not None and newVolumeNode != self.currentVolumeLoaded:
-            # Remove previously existing node
-            self.logic.removeMarkupsAndNode(self.currentVolumeLoaded)
-
-        if newVolumeNode is not None:
-            SlicerUtil.setActiveVolumeIds(newVolumeNode.GetID())
-            SlicerUtil.setFiducialsCursorMode(True, True)
-
-        self.currentVolumeLoaded = newVolumeNode
-        self.updateState()
-        self.blockNodeEvents = False
+        try:
+            volume = self.currentVolumeLoaded
+            if volume is not None and newVolumeNode is not None and not self.logic.isVolumeSaved(volume):
+                # Ask the user if he wants to save the previously loaded volume
+                if qt.QMessageBox.question(slicer.util.mainWindow(), "Save results?",
+                        "The fiducials for the volume '{0}' have not been saved. Do you want to save them?"
+                        .format(volume.GetName()),
+                        qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
+                    self.saveResultsCurrentNode()
+            self._setCurrentVolume_(newVolumeNode)
+        finally:
+            self.blockNodeEvents = False
 
 
     def _getColorTable_(self):
@@ -313,12 +321,9 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
         self.isEntered = True
         self.blockNodeEvents = False
-        SlicerUtil.setFiducialsCursorMode(True, True)
-
-        if self.volumeSelector.currentNodeId != "":
-            SlicerUtil.setActiveVolumeIds(self.volumeSelector.currentNodeId)
-            self.currentVolumeLoaded = slicer.mrmlScene.GetNodeByID(self.volumeSelector.currentNodeId)
-            self.updateState()
+        self._checkNewVolume_(self.volumeSelector.currentNode())
+        # Activate the list again, because the user could have used other markups
+        self._setCurrentVolume_(self.currentVolumeLoaded)
 
     def exit(self):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
@@ -343,12 +348,24 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         # Filter the name of the volume to remove possible suffixes added by Slicer
         filteredName = SlicerUtil.filterVolumeName(newVolumeNode.GetName())
         newVolumeNode.SetName(filteredName)
+        if newVolumeNode.GetImageData() is None:
+            # The volume is still being created. Wait until it can be displayed
+            qt.QTimer.singleShot(0, lambda: self._onEmptyVolumeAdded_(newVolumeNode))
+            return
         self._checkNewVolume_(newVolumeNode)
         self.blockNodeEvents = True
         self.volumeSelector.setCurrentNode(newVolumeNode)
         self.blockNodeEvents = False
 
+    def _onEmptyVolumeAdded_(self, volumeNode):
+        """ A volume that did not have an image was added. Display it if it has been completed """
+        if self.isEntered and volumeNode.GetScene() is not None and volumeNode.GetImageData() is not None:
+            self.__onNewVolumeLoaded__(volumeNode)
+
     def __onCurrentNodeChanged__(self, volumeNode):
+        if slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsImporting():
+            # The nodes of the scene are not complete. See __onSceneClosed__ and __onSceneImported__
+            return
         self._checkNewVolume_(volumeNode)
 
     def _onFinishCaseBundleLoad_(self, result, id, ids, additionalFilePaths):
@@ -382,6 +399,12 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
         self.logic.removeObservers()
         self._initLogic_()
 
+    def __onSceneImported__(self, arg1, arg2):
+        """ A scene was loaded. It could contain fiducials of the current volume """
+        if self.isEntered:
+            self._checkNewVolume_(self.volumeSelector.currentNode())
+            self._setCurrentVolume_(self.currentVolumeLoaded)
+
     def updateState(self):
         """ Refresh the GUI and activate the list where the fiducials will be added.
         This base module does not have any types. It must be implemented by child classes"""
@@ -391,6 +414,13 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 # CIP_PointsLabellingLogic
 #
 class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin):
+    """ The fiducials of a volume are stored in several markups nodes (one per combination of types).
+    Each node has a reference to its volume, and the name is only used to display it. All of it is saved with the scene.
+    """
+    OWNER_ATTRIBUTE = "CIP.PointsLabelling.Owner"               # Class that created the list
+    TYPES_ATTRIBUTE = "CIP.PointsLabelling.Types"               # Combination of types of the list (see getListKey)
+    VOLUME_REFERENCE_ROLE = "CIP.PointsLabelling.Volume"
+
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
         VTKObservationMixin.__init__(self)
@@ -399,8 +429,8 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
 
         self.currentVolumeId = None
         self.currentTypesList = None
-        self.savedVolumes = {}
-        self.currentGeometryTopologyData = None
+        self.savedVolumes = {}                  # Volume id: True if there are not any changes
+        self.geometryTopologyDataObjects = {}   # Volume id: last GeometryTopologyData object that was loaded or saved
 
     @property
     def _xmlFileExtensionKey_(self):
@@ -421,6 +451,81 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         :param nodeName:
         :param typesList: list of types
         :return: fiducials list node
+        """
+        raise NotImplementedError("This method should be implemented by a child class")
+
+    def getListKey(self, typesList):
+        """
+        Text that identifies the fiducials list node where the points of these types are stored. The name of the node was
+        VolumeName_fiducials_Key in previous versions, so the format cannot be changed
+        :param typesList: list of types-subtypes. It can be a region-type-artifact or any other combination
+        :return: str
+        """
+        raise NotImplementedError("This method should be implemented by a child class")
+
+    def getFiducialsListNodes(self, volumeNode):
+        """ Get all the fiducials list nodes of this module that belong to a volume
+        :param volumeNode: volume node. If it is None, get the nodes of all the volumes
+        :return: list of vtkMRMLMarkupsFiducialNode
+        """
+        return [node for node in slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode")
+                if node.GetAttribute(self.OWNER_ATTRIBUTE) == type(self).__name__
+                and (volumeNode is None or node.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE) == volumeNode.GetID())]
+
+    def getFiducialsListNode(self, volumeNode, listKey):
+        """ Get the fiducials list node of a volume for a combination of types
+        :param volumeNode: volume node
+        :param listKey: value returned by getListKey
+        :return: vtkMRMLMarkupsFiducialNode, or None if it does not exist
+        """
+        for node in self.getFiducialsListNodes(volumeNode):
+            if node.GetAttribute(self.TYPES_ATTRIBUTE) == listKey:
+                return node
+        return None
+
+    def linkFiducialsListNode(self, fiducialsNode, volumeNode, listKey):
+        """ Make a markups node one of the lists of a volume """
+        fiducialsNode.SetAttribute(self.OWNER_ATTRIBUTE, type(self).__name__)
+        fiducialsNode.SetAttribute(self.TYPES_ATTRIBUTE, listKey)
+        fiducialsNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, volumeNode.GetID())
+
+    def setCurrentVolume(self, volumeNode):
+        """ Show the fiducials of a volume and hide the ones of the other volumes
+        :param volumeNode: volume node or None
+        """
+        if volumeNode is not None:
+            self._linkListsFromPreviousVersions_(volumeNode)
+        currentLists = [] if volumeNode is None else self.getFiducialsListNodes(volumeNode)
+        for node in self.getFiducialsListNodes(None):
+            if node.GetDisplayNode() is not None:
+                node.GetDisplayNode().SetVisibility(node in currentLists)
+        for node in currentLists:
+            # The nodes of a scene do not have observers yet
+            self._observeFiducialsListNode_(node)
+        self.currentVolumeId = None if volumeNode is None else volumeNode.GetID()
+
+    def _linkListsFromPreviousVersions_(self, volumeNode):
+        """ In the scenes saved by previous versions, the lists are identified only by the name of the volume.
+        They are not used if there are several volumes with that name, because it is not possible to know which one is the right one
+        """
+        name = volumeNode.GetName()
+        if len([node for node in SlicerUtil.getNodesByClass("vtkMRMLScalarVolumeNode") if node.GetName() == name]) != 1:
+            return
+        for node in slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode"):
+            match = re.match("^" + re.escape(name) + r"_fiducials_(\d+_\d+_\d+)$", node.GetName())
+            if match and node.GetAttribute(self.OWNER_ATTRIBUTE) is None \
+                    and self.getFiducialsListNode(volumeNode, match.group(1)) is None:
+                self.linkFiducialsListNode(node, volumeNode, match.group(1))
+
+    def _observeFiducialsListNode_(self, fiducialsNode):
+        """ Listen to the new markups of a list """
+        if not self.hasObserver(fiducialsNode, fiducialsNode.PointPositionDefinedEvent, self.onMarkupAdded):
+            self.addObserver(fiducialsNode, fiducialsNode.PointPositionDefinedEvent, self.onMarkupAdded)
+
+    def onMarkupAdded(self, markupListNode, event):
+        """ New markup added
+        :param markupListNode: Markup LIST Node that was added
+        :param event:
         """
         raise NotImplementedError("This method should be implemented by a child class")
 
@@ -462,15 +567,16 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         with open(fileName, "r") as f:
             xml = f.read()
 
-        self.currentGeometryTopologyData = gtd.GeometryTopologyData.from_xml(xml)
-        for point in self.currentGeometryTopologyData.points:
+        geometryTopologyData = gtd.GeometryTopologyData.from_xml(xml)
+        self.geometryTopologyDataObjects[volumeNode.GetID()] = geometryTopologyData
+        for point in geometryTopologyData.points:
             # Activate the current fiducials list based on the type list
             typesList = self.getTypesListFromXmlPoint(point)
             fidListNode = self.setActiveFiducialsListNode(volumeNode, typesList)
             # Check if the coordinate system is RAS (and make the corresponding transform otherwise)
-            if self.currentGeometryTopologyData.coordinate_system == self.currentGeometryTopologyData.LPS:
+            if geometryTopologyData.coordinate_system == geometryTopologyData.LPS:
                 coord = Util.lps_to_ras(point.coordinate)
-            elif self.currentGeometryTopologyData.coordinate_system == self.currentGeometryTopologyData.IJK:
+            elif geometryTopologyData.coordinate_system == geometryTopologyData.IJK:
                 coord = Util.ijk_to_ras(volumeNode, point.coordinate)
             else:
                 # Try default mode (RAS)
@@ -488,14 +594,16 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         raise NotImplementedError("This method should be implemented by a child class")
 
 
-    def saveCurrentFiducials(self, localFilePath, caseNavigatorWidget=None, callbackFunction=None, saveInRemoteRepo=False):
-        """ Save all the fiducials for the current volume.
+    def saveCurrentFiducials(self, localFilePath, caseNavigatorWidget=None, callbackFunction=None, saveInRemoteRepo=False,
+                             volumeNode=None):
+        """ Save all the fiducials of a volume.
         The name of the file will be VolumeName_parenchymaTraining.xml"
         :param filePath: destination file (local)
         :param caseNavigatorWidget: case navigator widget (optional)
         :param callbackFunction: function to invoke when the file has been uploaded to the server (optional)
+        :param volumeNode: volume node (by default, the current one)
         """
-        volume = slicer.mrmlScene.GetNodeByID(self.currentVolumeId)
+        volume = volumeNode if volumeNode is not None else slicer.mrmlScene.GetNodeByID(self.currentVolumeId)
         #fileName = volume.GetName() + Util.file_conventions_extensions[self._xmlFileExtensionKey_]
         # If there is already a xml file in the results directory, make a copy.
         #localFilePath = os.path.join(directory, fileName)
@@ -516,16 +624,17 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         geometryTopologyData.dimensions = volume.GetImageData().GetDimensions()
 
         # Get the hashtable and seed from previously loaded GeometryTopologyData object (if available)
-        if self.currentGeometryTopologyData is None:
+        previousData = self.geometryTopologyDataObjects.get(volume.GetID())
+        if previousData is None:
             hashTable = {}
         else:
-            hashTable = self.currentGeometryTopologyData.get_hashtable()
-            geometryTopologyData.seed_id = self.currentGeometryTopologyData.seed_id
+            hashTable = previousData.get_hashtable()
+            geometryTopologyData.seed_id = previousData.seed_id
 
         # Get a timestamp that will be used for all the points
         timestamp = gtd.GeometryTopologyData.get_timestamp()
 
-        for fidListNode in slicer.util.getNodes("{0}_fiducials_*".format(volume.GetName())).values():
+        for fidListNode in self.getFiducialsListNodes(volume):
             # Get all the markups
             for i in range(fidListNode.GetNumberOfControlPoints()):
                 fidListNode.GetNthControlPointPosition(i, pos)
@@ -551,14 +660,14 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             f.write(xml)
 
         # Use the new object as the current GeometryTopologyData
-        self.currentGeometryTopologyData = geometryTopologyData
+        self.geometryTopologyDataObjects[volume.GetID()] = geometryTopologyData
 
         # Upload to MAD if we are using the ACIL case navigator
         if saveInRemoteRepo:
              caseNavigatorWidget.uploadFile(localFilePath, callbackFunction=callbackFunction)
 
         # Mark the current volume as saved
-        self.savedVolumes[volume.GetName()] = True
+        self.savedVolumes[volume.GetID()] = True
 
 
     def removeLastFiducial(self):
@@ -570,22 +679,12 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             fiducialsList.RemoveNthControlPoint(fiducialsList.GetNumberOfControlPoints()-1)
         self.savedVolumes[self.currentVolumeId] = False
 
-    def isVolumeSaved(self, volumeName):
+    def isVolumeSaved(self, volumeNode):
         """ True if there are no markups unsaved for this volume
-        :param volumeName:
+        :param volumeNode: volume node
         :return:
         """
-        if volumeName not in self.savedVolumes:
-            raise Exception("Volume {0} is not in the list of managed volumes".format(volumeName))
-        return self.savedVolumes[volumeName]
-
-    def removeMarkupsAndNode(self, volume):
-        nodes = slicer.util.getNodes(volume.GetName() + "_*")
-        for node in nodes.values():
-            slicer.mrmlScene.RemoveNode(node)
-        slicer.mrmlScene.RemoveNode(volume)
-        self.currentGeometryTopologyData = None
-
+        return self.savedVolumes.get(volumeNode.GetID(), True)
 
 
 class CIP_PointsLabellingTest(ScriptedLoadableModuleTest):

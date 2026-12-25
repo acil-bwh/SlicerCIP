@@ -199,7 +199,7 @@ class CIP_ParenchymaSubtypeTrainingWidget(CIP_PointsLabellingWidget):
         :param button:
         :return:
         """
-        selectedVolume = self.volumeSelector.currentNode()
+        selectedVolume = self.currentVolumeLoaded
         if selectedVolume is not None:
             typesList = (self.typesRadioButtonGroup.checkedId(), self.subtypesRadioButtonGroup.checkedId(),
                          self.regionsRadioButtonGroup.checkedId(), self.artifactsRadioButtonGroup.checkedId())
@@ -268,10 +268,11 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         displayNode.SetSelectedColor(self.params.getColor(typeId, artifactId))
         displayNode.SetTextScale(2)
 
-        # Add an observer when a new markup is added
-        self.addObserver(fidNode, fidNode.PointPositionDefinedEvent, self.onMarkupAdded)
-
         return fidNode
+
+    def getListKey(self, typesList):
+        """ Overriden. There is a list for each main type, region and artifact """
+        return "{}_{}_{}".format(self.getTypeId(typesList), self.getRegionId(typesList), self.getArtifactId(typesList))
 
     def setActiveFiducialsListNode(self, volumeNode, typesList, createIfNotExists=True):
         """ Overrriden. Create a fiducials list node corresponding to this volume and this type list.
@@ -281,22 +282,17 @@ class CIP_ParenchymaSubtypeTrainingLogic(CIP_PointsLabellingLogic):
         :param createIfNotExists: create the fiducials node if it doesn't exist yet for this subtype list
         :return: fiducials volume node
         """
-        typeId = self.getTypeId(typesList)
-        artifactId = self.getArtifactId(typesList)
-        regionId = self.getRegionId(typesList)
         if volumeNode is not None:
-            if artifactId == -1:
-                # No artifact
-                nodeName = "{}_fiducials_{}_{}".format(volumeNode.GetName(), typeId, regionId)
-            else:
-                # Artifact. Add the type of artifact to the node name
-                nodeName = "{}_fiducials_{}_{}_{}".format(volumeNode.GetName(), typeId, regionId, artifactId)
-            fid = SlicerUtil.getNode(nodeName)
+            listKey = self.getListKey(typesList)
+            fid = self.getFiducialsListNode(volumeNode, listKey)
             if fid is None and createIfNotExists:
+                nodeName = "{}_fiducials_{}".format(volumeNode.GetName(), listKey)
                 SlicerUtil.logDevelop("DEBUG: creating a new fiducials node: " + nodeName)
                 fid = self._createFiducialsListNode_(nodeName, typesList)
+                self.linkFiducialsListNode(fid, volumeNode, listKey)
+                self._observeFiducialsListNode_(fid)
                 # Add the volume to the list of "managed" cases
-                self.savedVolumes[volumeNode.GetName()] = False
+                self.savedVolumes[volumeNode.GetID()] = False
 
             self.currentVolumeId = volumeNode.GetID()
             self.currentTypesList = typesList
