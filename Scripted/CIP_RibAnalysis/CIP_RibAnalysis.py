@@ -692,7 +692,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         table.RemoveAllColumns()
         table.RemoveAllRows()
 
-        labelCol = vtk.vtkStringArray()  # string so aggregate rows can leave it blank
+        labelCol = vtk.vtkStringArray()  # string because the aggregate rows do not have a label
         labelCol.SetName("TS Label")
         ribCol = vtk.vtkStringArray()
         ribCol.SetName("Rib")
@@ -708,6 +708,10 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         densCol.SetName("Density (g/cm³)")
         massCol = vtk.vtkFloatArray()
         massCol.SetName("Mass (g)")
+
+        # Not an empty text: when Slicer loads a table, it skips the first cell of a row if it is empty, and the
+        # other values of the row are moved to the previous column
+        noLabel = "-"
 
         def addRow(label, rib, values, count, expectedCount, metrics):
             labelCol.InsertNextValue(label)
@@ -750,11 +754,11 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             subset = [m for (side, level), m in ribMetrics.items() if level in levels]
             if not subset:
                 continue
-            addRow("", f"{regionName} (avg)", "Mean per rib", len(subset), 2 * len(levels),
+            addRow(noLabel, f"{regionName} (avg)", "Mean per rib", len(subset), 2 * len(levels),
                    self._aggregateSimpleAverage(subset))
 
         # Grand totals row across all ribs, including the level 1, which is not in any region.
-        addRow("", "ALL RIBS (total)", "Total", len(ribMetrics), len(RIB_STRUCTURE_NAMES),
+        addRow(noLabel, "ALL RIBS (total)", "Total", len(ribMetrics), len(RIB_STRUCTURE_NAMES),
                self._aggregate(list(ribMetrics.values())))
 
         table.AddColumn(labelCol)
