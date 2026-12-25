@@ -501,7 +501,8 @@ void qSlicerAirwayInspectorModuleWidget::updateMRMLFromWidget(vtkMRMLAirwayNode*
     if (computeCenter != airwayNode->GetComputeCenter() || refineCenter != airwayNode->GetRefineCenter() ||
         threshold != airwayNode->GetThreshold() || reformat != airwayNode->GetReformat())
       {
-      // The results were measured with the previous settings
+      // The slice was created and the results were measured with the previous settings
+      airwayNode->SetAirwayImage(0);
       airwayNode->RemoveAllResults();
       }
     }

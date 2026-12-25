@@ -374,6 +374,37 @@ class AirwayInspectorTest(unittest.TestCase):
         self.assertEqual(len(self.table()), 21)
         self.assertAlmostEqual(self.table()[0], self.results(airways[0], airways[0].GetMethod())[0], places=4)
 
+    @unittest.skipIf(slicer.app.layoutManager() is None, "The layout manager is needed")
+    def test_9_settingsOfAllAirways(self):
+        """ "Analyze all" measures all the airways with the settings of the panel """
+        volumeNode = self.createVolume()
+        self.createWidget(volumeNode)
+        self.child("DetectAutomaticallyCheckBox").setChecked(False)
+
+        def addAirway():
+            # The point is not in the center of the airway, so the results depend on the settings
+            airwayNode = self.addAirway(volumeNode, 1, createSlice=False)
+            x, y, z = airwayNode.GetXYZ()
+            airwayNode.SetXYZ(x + 1.5, y, z)
+            return airwayNode
+
+        expected = addAirway()
+        expected.SetComputeCenter(0)
+        expected.SetRefineCenter(0)
+        self.logic.CreateAirwaySlice(expected)
+        self.logic.ComputeAirwayWall(expected.GetAirwayImage(), expected, FWHM)
+
+        # The slice of this airway was created with other settings
+        airwayNode = addAirway()
+        self.logic.CreateAirwaySlice(airwayNode)
+        self.child("AirwayComboBox").setCurrentNode(expected)
+        self.child("MethodComboBox").setCurrentIndex(FWHM)
+        self.child("AnalyzeAllButton").pressed()
+        self.assertEqual((airwayNode.GetComputeCenter(), airwayNode.GetRefineCenter()), (0, 0))
+        self.assertEqual(airwayNode.GetCenterXYZ(), expected.GetCenterXYZ())
+        self.assertEqual(self.results(airwayNode, FWHM), self.results(expected, FWHM))
+
+    @unittest.skipIf(slicer.app.layoutManager() is None, "The layout manager is needed")
     def test_10_pickAirway(self):
         """ The key creates the airway in the point of the mouse, in any slice view """
         volumeNode = self.createVolume()
