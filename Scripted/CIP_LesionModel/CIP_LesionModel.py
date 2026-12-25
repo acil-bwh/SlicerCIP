@@ -847,11 +847,16 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             qt.QMessageBox.warning(slicer.util.mainWindow(), "Select a volume",
                                    "Please select and segment an input volume")
             return
-        # currentLabelmap = self.logic.getNthNoduleLabelmapNode(volume, noduleIndex)
-        # if currentLabelmap is None:
-        #     qt.QMessageBox.warning(slicer.util.mainWindow(), "Nodule not segmented",
-        #                            "The current nodule has not being segmented yet")
-        #     return
+        # The arrays of the volume and the labelmaps are compared voxel by voxel
+        labelmaps = [self.logic.getNthNoduleLabelmapNode(volume, noduleIndex)]
+        if "Parenchymal Volume" in self.selectedMainFeaturesKeys:
+            labelmaps.append(self.parenchymaLabelmapSelector.currentNode())
+        for labelmap in labelmaps:
+            if labelmap is not None and not self.logic.hasSameGeometry(volume, labelmap):
+                slicer.util.warningDisplay("The labelmap \"{}\" and the volume \"{}\" have different dimensions, spacing, origin or "
+                                           "orientation. Please resample the labelmap to the geometry of the volume".format(
+                                               labelmap.GetName(), volume.GetName()), windowTitle="Invalid labelmap")
+                return
         if len(self.selectedFeatureKeys) == 0:
             qt.QMessageBox.information(slicer.util.mainWindow(), "Select a feature",
                                        "Please select at least one feature from the menu to calculate")
@@ -909,7 +914,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if "Parenchymal Volume" in self.selectedMainFeaturesKeys:
                     # If the parenchymal volume analysis is required, we need the numpy array represeting the whole
                     # emphysema segmentation labelmap
-                    labelmapWholeVolumeArray = slicer.util.array(self.parenchymaLabelmapSelector.currentNode().GetName())
+                    labelmapWholeVolumeArray = slicer.util.arrayFromVolume(self.parenchymaLabelmapSelector.currentNode())
                 else:
                     labelmapWholeVolumeArray = None
 
@@ -2030,6 +2035,52 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
                                                                             onCLISegmentationFinishedCallback))
         return result
 
+    @staticmethod
+    def hasSameGeometry(volumeNode1, volumeNode2):
+        """ Check if all the voxels of two volumes are in the same position (with a tolerance of 1% of a voxel)
+        """
+        if volumeNode1.GetImageData() is None or volumeNode2.GetImageData() is None:
+            return False
+        dims = volumeNode1.GetImageData().GetDimensions()
+        if dims != volumeNode2.GetImageData().GetDimensions():
+            return False
+        matrices = []
+        for node in (volumeNode1, volumeNode2):
+            matrix = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(matrix)
+            matrices.append(slicer.util.arrayFromVTKMatrix(matrix))
+        # The biggest difference is always in one of the corners of the volume
+        corners = np.array([[i, j, k, 1] for i in (0, dims[0] - 1) for j in (0, dims[1] - 1) for k in (0, dims[2] - 1)]).T
+        difference = np.abs(np.dot(matrices[0] - matrices[1], corners)).max()
+        return bool(difference <= 0.01 * min(volumeNode1.GetSpacing()))
+
+    def __matchVolumeGeometry__(self, vtkMRMLScalarVolumeNode, levelSetNode):
+        """ The segmentation algorithm returns the axes of the volume in LPS order. Put the voxels in the same position than in the
+        volume when the original orientation is different. The values are not interpolated
+        """
+        if self.hasSameGeometry(vtkMRMLScalarVolumeNode, levelSetNode):
+            return
+        volumeIJKToRAS = vtk.vtkMatrix4x4()
+        vtkMRMLScalarVolumeNode.GetIJKToRASMatrix(volumeIJKToRAS)
+        rasToLevelSetIJK = vtk.vtkMatrix4x4()
+        levelSetNode.GetRASToIJKMatrix(rasToLevelSetIJK)
+        transform = vtk.vtkTransform()
+        transform.SetMatrix(rasToLevelSetIJK)
+        transform.Concatenate(volumeIJKToRAS)
+
+        dims = vtkMRMLScalarVolumeNode.GetImageData().GetDimensions()
+        reslice = vtk.vtkImageReslice()
+        reslice.SetInputData(levelSetNode.GetImageData())
+        reslice.SetResliceTransform(transform)
+        reslice.SetInterpolationModeToNearestNeighbor()
+        reslice.SetBackgroundLevel(levelSetNode.GetImageData().GetScalarRange()[0])     # Out of the nodule
+        reslice.SetOutputSpacing(1, 1, 1)
+        reslice.SetOutputOrigin(0, 0, 0)
+        reslice.SetOutputExtent(0, dims[0] - 1, 0, dims[1] - 1, 0, dims[2] - 1)
+        reslice.Update()
+        levelSetNode.SetAndObserveImageData(reslice.GetOutput())
+        levelSetNode.SetIJKToRASMatrix(volumeIJKToRAS)
+
     def getThresholdLimits(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """ Limits of the threshold for the result of the segmentation algorithm
         @return: tuple (minimum, maximum), multiplied by 100, or None if the nodule was not segmented with the algorithm
@@ -2254,6 +2305,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         Create the labelmap and the model node with the result of the process
         @param noduleIndex: index of the nodule that is being processed
         """
+        self.__matchVolumeGeometry__(vtkMRMLScalarVolumeNode,
+                                     self.getNthAlgorithmSegmentationNode(vtkMRMLScalarVolumeNode, noduleIndex))
         isNew = self.getNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex) is None
         if callbackFunction is not None:
             # Delegate the responsibility of updating the models with a chosen threshold (regular case)
