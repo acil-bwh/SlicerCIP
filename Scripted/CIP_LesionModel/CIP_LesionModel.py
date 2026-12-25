@@ -1501,7 +1501,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 
         # self.origin = None                  # Current origin (centroid of the nodule)
         self.currentDistanceMaps = {}   # Dictionary of distance maps from the specified origin for each nodule in a particular volume
-        self.currentCentroids = {}      # Dictionary of centroid of the nodule in a particular volume
+        self.currentCentroids = {}      # Centroid, dimensions and spacing used to calculate each one of the distance maps
         self.lesionTypes = {}       # Dict of (Volume, nodule) with the type of lesion (nodule, tumor)
 
         # Different sphere sizes depending on the case
@@ -2061,15 +2061,18 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
     def getCurrentDistanceMap(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """ Calculate the distance map to the centroid for the current labelmap volume.
         To that end, we have to calculate first the centroid.
-        Please note the results could be cached
+        Please note the results could be cached while the centroid is the same
         @return:
         """
-        if (vtkMRMLScalarVolumeNode.GetID(), noduleIndex) not in self.currentDistanceMaps:
-            labelmapArray = slicer.util.array(self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex).GetID())
-            centroid = Util.centroid(labelmapArray)
+        key = (vtkMRMLScalarVolumeNode.GetID(), noduleIndex)
+        labelmapArray = slicer.util.array(self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex).GetID())
+        centroid = Util.centroid(labelmapArray)
+        # Get the dimensions of the volume in ZYX coords
+        dims = Util.vtk_numpy_coordinate(vtkMRMLScalarVolumeNode.GetImageData().GetDimensions())
+        # The labelmap could have been edited or replaced since the last time
+        origin = (tuple(centroid), tuple(dims), vtkMRMLScalarVolumeNode.GetSpacing())
+        if key not in self.currentDistanceMaps or self.currentCentroids.get(key) != origin:
             # Calculate the distance map for the specified origin
-            # Get the dimensions of the volume in ZYX coords
-            dims = Util.vtk_numpy_coordinate(vtkMRMLScalarVolumeNode.GetImageData().GetDimensions())
             # Speed map (all ones because the growth will be constant).
             # The dimensions are reversed because we want the format in ZYX coordinates
             input = np.ones(dims, np.int32)
@@ -2081,47 +2084,39 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             seeds = [Util.numpy_itk_coordinate(centroid)]
             fastMarchingFilter.SetTrialPoints(seeds)
             output = fastMarchingFilter.Execute(sitkImage)
-            self.currentDistanceMaps[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)] = sitk.GetArrayFromImage(output)
+            self.currentDistanceMaps[key] = sitk.GetArrayFromImage(output)
+            self.currentCentroids[key] = origin
 
-        return self.currentDistanceMaps[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
+        return self.currentDistanceMaps[key]
 
     def getSphereLabelMapArray(self, vtkMRMLScalarVolumeNode, noduleIndex, radius):
         """ Get a labelmap numpy array that contains a sphere centered in the nodule centroid, with radius "radius" and that
         EXCLUDES the nodule itself.
-        If the results are not cached, this method creates the volume and calculates the labelmap
+        The sphere is always calculated for the current labelmap of the nodule, and saved in a labelmap node to display it
         @param radius: radius of the sphere
         @return: labelmap array for a sphere of this radius
         """
-        # If the shere was already calculated, return the results
-        #name = "SphereLabelmap_r{0}".format(radius)
-        # Try to get first the node from the subject hierarchy tree
+        labelmapNodule = self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex)
+        labelmapArray = slicer.util.array(labelmapNodule.GetID())
         sphereLabelmap = self.getNthSphereLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, radius)
         if sphereLabelmap is not None:
-            return slicer.util.array(sphereLabelmap.GetID())
-
-        # Otherwise, Init with the current segmented nodule labelmap
+            # It could belong to another labelmap of the nodule
+            slicer.mrmlScene.RemoveNode(sphereLabelmap)
+        # Init with the current segmented nodule labelmap
         # Create and save the labelmap in the Subject hierarchy
-        labelmapNodule = self.getNthNoduleLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex)
         newSphereLabelmap = SlicerUtil.cloneVolume(labelmapNodule,
                         "{}_SphereLabelmap_r{}_{}".format(vtkMRMLScalarVolumeNode.GetName(), radius, noduleIndex))
+        newSphereLabelmap.RemoveAttribute(self.THRESHOLD_ATTRIBUTE)
         array = slicer.util.array(newSphereLabelmap.GetID())
         # Mask with the voxels that are inside the radius of the sphere
-        dm = self.currentDistanceMaps[(vtkMRMLScalarVolumeNode.GetID(), noduleIndex)]
+        dm = self.getCurrentDistanceMap(vtkMRMLScalarVolumeNode, noduleIndex)
         array[dm <= radius] = 1
         # Exclude the nodule
-        labelmapArray = slicer.util.array(labelmapNodule.GetID())
         array[labelmapArray == 1] = 0
+        slicer.util.arrayFromVolumeModified(newSphereLabelmap)
         # Save the result
         self.setNthSphereLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, newSphereLabelmap, radius)
-        # self.spheresLabelmaps[radius] = array
-        # Create a mrml labelmap node for sphere visualization purposes (this step could be skipped)
-        # self.__createLabelmapSphereVolume__(array, radius)
         return array
-
-    # def getSphereLabelMap(self, radius):
-    #     if SlicerUtil.IsDevelopment:
-    #         print("DEBUG: get sphere lm ", radius)
-    #     return SlicerUtil.getNode("{0}_r{1}".format(self.vtkMRMLScalarVolumeNode.GetName(), radius))
 
     def removeNthNodule(self, vtkMRMLScalarVolumeNode, noduleIndex):
         """
@@ -2316,8 +2311,6 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         if (vtkMRMLScalarVolumeNode.GetID(), noduleIndex) in self.currentCentroids:
             # Extract item
             self.currentCentroids.pop((vtkMRMLScalarVolumeNode.GetID(), noduleIndex))
-        # self.currentCentroids = {}
-        #self.spheresLabelmaps = dict()
         for node in self.getAllSphereLabelmapNodes(vtkMRMLScalarVolumeNode, noduleIndex):
             slicer.mrmlScene.RemoveNode(node)
 
