@@ -418,7 +418,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # The slice views already have the segmentation of the user
         ribsNode.GetDisplayNode().SetVisibility2D(False)
         ribsNode.GetDisplayNode().SetVisibility3D(True)
-        slicer.util.resetThreeDViews()
+        if slicer.app.layoutManager() is not None:
+            slicer.util.resetThreeDViews()
 
         if not trueRibs:
             logging.warning("No True Rib segments (levels 2-7) found; their density is not displayed.")
