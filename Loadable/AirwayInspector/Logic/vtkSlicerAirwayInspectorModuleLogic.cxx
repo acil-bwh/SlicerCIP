@@ -233,9 +233,7 @@ bool vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
      // Use self tune phase congruency
      vtkComputeAirwayWall *tmp = vtkComputeAirwayWall::New();
      this->SetWallSolver(this->WallSolver,tmp);
-     // KNOWN ISSUE (see Docs/KnownIssues.md): this is the last airway that was resliced, which
-     // is not the airway of the node if several airways are analyzed one after the other.
-     tmp->SetInputData(this->Reslicer->GetOutput());
+     tmp->SetInputData(sliceImage);
      tmp->ActivateSectorOff();
      tmp->SetBandwidth(1.577154);
      tmp->SetNumberOfScales(12);
@@ -257,7 +255,7 @@ bool vtkSlicerAirwayInspectorModuleLogic::ComputeAirwayWall(vtkImageData* sliceI
      weights->Delete();
      if (!tuned)
      {
-       vtkErrorMacro("ComputeAirwayWall: the phase congruency could not be tuned, create first the slice of the airway");
+       vtkErrorMacro("ComputeAirwayWall: the phase congruency could not be tuned");
        return false;
      }
      double ml;

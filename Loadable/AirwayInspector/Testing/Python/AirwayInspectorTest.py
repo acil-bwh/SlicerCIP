@@ -237,6 +237,19 @@ class AirwayInspectorTest(unittest.TestCase):
                 measured = np.hypot(*(points[:, :2] - 127.5).T).mean() * 0.1
                 self.assertAlmostEqual(measured, radius, delta=0.4)
 
+    def test_7_tuning(self):
+        """ The phase congruency is tuned with the slice that is measured, and not with the last one that was created """
+        volumeNode = self.createVolume()
+        airwayNode = self.addAirway(volumeNode, 0)
+        self.assertTrue(self.logic.ComputeAirwayWall(airwayNode.GetAirwayImage(), airwayNode, PHASE_CONGRUENCY))
+        expected = self.results(airwayNode, PHASE_CONGRUENCY)
+        other = self.addAirway(volumeNode, 1)
+        self.assertTrue(self.logic.ComputeAirwayWall(airwayNode.GetAirwayImage(), airwayNode, PHASE_CONGRUENCY))
+        self.assertEqual(self.results(airwayNode, PHASE_CONGRUENCY), expected)
+        # The airways are different for this method, so the test can fail
+        self.assertTrue(self.logic.ComputeAirwayWall(other.GetAirwayImage(), other, PHASE_CONGRUENCY))
+        self.assertNotEqual(self.results(other, PHASE_CONGRUENCY), expected)
+
     @unittest.skipIf(slicer.app.layoutManager() is None, "The layout manager is needed")
     def test_8_widget(self):
         volumeNode = self.createVolume()
@@ -310,7 +323,6 @@ class AirwayInspectorTest(unittest.TestCase):
         selector.setCurrentNode(None)
         self.assertEqual(self.table(), [])
 
-    @unittest.skipIf(slicer.app.layoutManager() is None, "The layout manager is needed")
     def test_10_pickAirway(self):
         """ The key creates the airway in the point of the mouse, in any slice view """
         volumeNode = self.createVolume()
