@@ -1192,7 +1192,9 @@ class CIP_ParenchymaAnalysisLogic(ScriptedLoadableModuleLogic):
         sl = int(image_arr.shape[2] / 2.0)
 
         ct_slice = image_arr[:, sl, :]
-        slice_label = label_arr[:, sl, :]
+        # Work on a copy: the labelmap belongs to the user, and it can be analyzed again
+        slice_label = label_arr[:, sl, :].copy()
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the trachea and other regions that are not lung are also included in the picture
         slice_label[np.logical_and(slice_label > 1, slice_label < 512)] = 1
         slice_label[slice_label >= 512] = 0
 
