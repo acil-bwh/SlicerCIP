@@ -2,6 +2,7 @@ import os
 import re
 import logging
 import numpy as np
+import vtk
 import slicer
 from slicer.ScriptedLoadableModule import *
 
@@ -458,15 +459,25 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         layoutNode.AddLayoutDescription(self.REGION_DENSITY_LAYOUT_ID, customLayout)
         return self.REGION_DENSITY_LAYOUT_ID
 
+    def _getOwnNode(self, className, role):
+        """Get the node that this module uses for something (ex: the table of a chart), or create it.
+
+        The node is identified by an attribute that is saved in the scene. The ID cannot be used to know if a
+        node is still valid: after the scene is closed, the new nodes get the IDs of the old ones.
+        """
+        for node in slicer.util.getNodesByClass(className):
+            if node.GetAttribute("CIP_RibAnalysis.Role") == role:
+                return node
+        node = slicer.mrmlScene.AddNewNodeByClass(className, f"RibAnalysis_{role}")
+        node.SetAttribute("CIP_RibAnalysis.Role", role)
+        return node
+
     def _buildRegionBarChart(self, regionNames, regionValues, valueColumnName,
-                              chartTitle, tableNodeAttrName, seriesNodeAttrName,
-                              chartNodeAttrName):
+                              chartTitle, role):
         """Shared helper to build/update a (vertical) bar chart for the 3 rib
         regions, identifying each region via the LEGEND rather than axis tick text.
 
-        Per the actual Slicer source (Libs/MRML/Core/vtkMRMLPlotChartNode.h and
-        vtkMRMLPlotSeriesNode.h, fetched directly from GitHub):
-
+        :param role: text that identifies the nodes of this chart
         Returns the vtkMRMLPlotChartNode that was built/updated.
         """
         REGION_COLORS = {
@@ -484,15 +495,9 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # therefore the same computed bar width.
         seriesNodes = []
         for i, (name, value) in enumerate(zip(regionNames, regionValues)):
-            tableAttr = f"{tableNodeAttrName}_{i}"
-            seriesAttr = f"{seriesNodeAttrName}_{i}"
-
-            chartTableNode = getattr(self, tableAttr, None)
-            if chartTableNode is None or slicer.mrmlScene.GetNodeByID(chartTableNode.GetID()) is None:
-                chartTableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode")
-                chartTableNode.SetName(f"RibAnalysis_{tableNodeAttrName}_{i}")
-                setattr(self, tableAttr, chartTableNode)
-
+            chartTableNode = self._getOwnNode("vtkMRMLTableNode", f"{role}ChartTable_{i}")
+            # It is only the source of the chart. Do not offer it as an output table
+            chartTableNode.SetHideFromEditors(True)
             table = chartTableNode.GetTable()
             table.RemoveAllColumns()
             table.RemoveAllRows()
@@ -508,10 +513,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             table.AddColumn(valueCol)
             chartTableNode.Modified()
 
-            plotSeriesNode = getattr(self, seriesAttr, None)
-            if plotSeriesNode is None or slicer.mrmlScene.GetNodeByID(plotSeriesNode.GetID()) is None:
-                plotSeriesNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotSeriesNode")
-                setattr(self, seriesAttr, plotSeriesNode)
+            plotSeriesNode = self._getOwnNode("vtkMRMLPlotSeriesNode", f"{role}PlotSeries_{i}")
             plotSeriesNode.SetName(name)  # this populates the legend entry
             plotSeriesNode.SetAndObserveTableNodeID(chartTableNode.GetID())
             plotSeriesNode.SetXColumnName("Region Index")
@@ -522,12 +524,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
             seriesNodes.append(plotSeriesNode)
 
-        plotChartNode = getattr(self, chartNodeAttrName, None)
-        if plotChartNode is None or slicer.mrmlScene.GetNodeByID(plotChartNode.GetID()) is None:
-            plotChartNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotChartNode")
-            plotChartNode.SetName(f"RibAnalysis_{chartNodeAttrName}")
-            setattr(self, chartNodeAttrName, plotChartNode)
-
+        plotChartNode = self._getOwnNode("vtkMRMLPlotChartNode", f"{role}PlotChart")
         plotChartNode.RemoveAllPlotSeriesNodeIDs()
         for seriesNode in seriesNodes:
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
@@ -566,17 +563,13 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             regionNames, regionDensities,
             valueColumnName="Density (g/cm³)",
             chartTitle="Rib Region Density",
-            tableNodeAttrName="_regionDensityChartTable",
-            seriesNodeAttrName="_regionDensityPlotSeries",
-            chartNodeAttrName="_regionDensityPlotChart",
+            role="regionDensity",
         )
         massChartNode = self._buildRegionBarChart(
             regionNames, regionMasses,
             valueColumnName="Mass (g)",
             chartTitle="Rib Region Mass",
-            tableNodeAttrName="_regionMassChartTable",
-            seriesNodeAttrName="_regionMassPlotSeries",
-            chartNodeAttrName="_regionMassPlotChart",
+            role="regionMass",
         )
 
         # Switch the axial (Red) slot in the four-up layout to two stacked Plot
@@ -590,14 +583,10 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             return
         layoutManager.setLayout(layoutId)
 
-        if layoutManager.plotViewCount >= 1:
-            plotWidget = layoutManager.plotWidget(0)
-            if plotWidget is not None:
-                plotWidget.mrmlPlotViewNode().SetPlotChartNodeID(densityChartNode.GetID())
-        if layoutManager.plotViewCount >= 2:
-            plotWidget = layoutManager.plotWidget(1)
-            if plotWidget is not None:
-                plotWidget.mrmlPlotViewNode().SetPlotChartNodeID(massChartNode.GetID())
+        for viewTag, chartNode in (("PlotView1", densityChartNode), ("PlotView2", massChartNode)):
+            plotViewNode = slicer.mrmlScene.GetSingletonNode(viewTag, "vtkMRMLPlotViewNode")
+            if plotViewNode is not None:
+                plotViewNode.SetPlotChartNodeID(chartNode.GetID())
 
     def _populateResultsTable(self, tableNode, ribMetrics):
         """Populate the output table with one row per rib LEVEL (1-12), averaging
@@ -670,7 +659,3 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         tableNode.Modified()
         logging.info("Results table populated")
-
-
-# Import VTK at end to avoid issues
-import vtk
