@@ -131,13 +131,18 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def updateButtonStates(self):
         """Enable/disable buttons based on selections"""
         # Analysis needs both the CT image (for HU-based density) and the rib segmentation.
-        self.ui.analyzeButton.enabled = (
-            self.ui.ctInputSelector.currentNode() is not None
-            and self.ui.ribSegmentationSelector.currentNode() is not None
-        )
+        missing = []
+        if self.ui.ctInputSelector.currentNode() is None:
+            missing.append("a CT volume")
+        if self.ui.ribSegmentationSelector.currentNode() is None:
+            missing.append("a rib segmentation")
+        self.ui.analyzeButton.enabled = not missing
+        self.ui.analyzeButton.toolTip = f"Select {' and '.join(missing)} first" if missing else \
+            "Measure the ribs and write the results in the output table"
 
     def onAnalyzeButton(self):
         """Analyze rib segmentation"""
+        newTable = None
         try:
             ribSegmentation = self.ui.ribSegmentationSelector.currentNode()
             ctVolume = self.ui.ctInputSelector.currentNode()
@@ -153,9 +158,8 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Create output table if needed
             outputTable = self.ui.outputTableSelector.currentNode()
             if not outputTable:
-                outputTable = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode")
-                outputTable.SetName("RibAnalysis_Results")
-                self.ui.outputTableSelector.setCurrentNode(outputTable)
+                newTable = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", "RibAnalysis_Results")
+                outputTable = newTable
             
             # Run analysis
             self.ui.analyzeButton.enabled = False
@@ -164,6 +168,7 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             
             ribMetrics = self.logic.analyzeRibs(ribSegmentation, ctVolume, outputTable)
             
+            self.ui.outputTableSelector.setCurrentNode(outputTable)
             self.updateResults()
 
             message = f"Analysis complete! {len(ribMetrics)} of {len(RIB_STRUCTURE_NAMES)} ribs were measured."
@@ -177,11 +182,13 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 slicer.util.infoDisplay(message)
             
         except Exception as e:
+            if newTable is not None and newTable.GetNumberOfRows() == 0:
+                slicer.mrmlScene.RemoveNode(newTable)
             slicer.util.errorDisplay(f"Analysis failed: {str(e)}")
             logging.error(f"Analysis error: {e}", exc_info=True)
         finally:
-            self.ui.analyzeButton.enabled = True
             self.ui.analyzeButton.setText("Analyze")
+            self.updateButtonStates()
 
 
 #
@@ -225,7 +232,17 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # Identify and measure each rib segment.
         segmentation = ribSegmentationNode.GetSegmentation()
         ribMetrics = {}  # keyed by (side, level)
-        for (side, level), segId in self._getRibSegmentIds(segmentation).items():
+        ribSegmentIds = self._getRibSegmentIds(segmentation)
+        if not ribSegmentIds:
+            message = (f"'{ribSegmentationNode.GetName()}' has no rib segments. Expected segments named "
+                       "rib_left_1 ... rib_right_12, as the ones that TotalSegmentator creates.")
+            if not hasattr(slicer.modules, "totalsegmentator"):
+                message += (" This module does not segment the ribs. You can do it with the TotalSegmentator "
+                            "extension, which is not installed (see the Extensions Manager), or load a "
+                            "segmentation created with TotalSegmentator.")
+            raise ValueError(message)
+
+        for (side, level), segId in ribSegmentIds.items():
             mask = slicer.util.arrayFromSegmentBinaryLabelmap(
                 ribSegmentationNode, segId, ctVolumeNode
             )
@@ -252,8 +269,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         if not ribMetrics:
             raise ValueError(
-                "No rib segments found. Expected segments named rib_left_1 ... rib_right_12 "
-                "(from TotalSegmentator)."
+                f"The {len(ribSegmentIds)} rib segments of '{ribSegmentationNode.GetName()}' are empty or outside "
+                f"of the CT '{ctVolumeNode.GetName()}'. Check that both are from the same scan."
             )
 
         logging.info(f"Measured {len(ribMetrics)} rib segments")

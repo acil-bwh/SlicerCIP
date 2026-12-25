@@ -40,6 +40,9 @@
         <property name="removeEnabled">
          <bool>false</bool>
         </property>
+        <property name="showChildNodeTypes">
+         <bool>false</bool>
+        </property>
         <property name="noneDisplay">
          <string>Select CT Volume</string>
         </property>
@@ -135,6 +138,12 @@
           </property>
           <property name="removeEnabled">
            <bool>true</bool>
+          </property>
+          <property name="noneEnabled">
+           <bool>true</bool>
+          </property>
+          <property name="toolTip">
+           <string>The analysis replaces the contents of the selected table. Select "Create New Table" to keep it</string>
           </property>
           <property name="noneDisplay">
            <string>Create New Table</string>
