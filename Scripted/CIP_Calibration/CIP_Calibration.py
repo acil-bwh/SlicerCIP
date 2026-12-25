@@ -474,7 +474,10 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
 
         # Adjust the CT
         a2 = s * m + b
-        a2 = a2.astype(np.int16)
+        # The values that do not fit in the type of the CT (ex: metal) are set to the limit
+        limits = np.iinfo(np.int16)
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the values are truncated towards zero, not rounded
+        a2 = np.clip(a2, limits.min, limits.max).astype(np.int16)
         slicer.util.updateVolumeFromArray(scalarNode, a2)
 
 
