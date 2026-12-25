@@ -3,6 +3,7 @@ import logging
 from collections import OrderedDict
 
 import os
+import re
 import numpy as np
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
@@ -83,8 +84,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
         self.shortcuts = []
         self.activeRuler = None
-
-        self.rulers_ID = 0
 
     def setup(self):
         """This is called one time when the module GUI is initialized
@@ -587,10 +586,11 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.activeRuler = rulerType
         # Do not keep the rulers that were not finished
         self.logic.rulers.removeIncomplete()
-        if self.logic.getRuler(volumeId, rulerType, self.rulers_ID) is not None:
+        currentSet = self.logic.getCurrentSet(volumeId)
+        if self.logic.getRuler(volumeId, rulerType, currentSet) is not None:
             # This type of ruler already exists in the current set. Start a new one
-            self.rulers_ID += 1
-        ruler = self.logic.startRulerPlacement(volumeId, rulerType, self.rulers_ID)
+            currentSet += 1
+        ruler = self.logic.startRulerPlacement(volumeId, rulerType, currentSet)
         self.logic.rulers.addObserver(ruler, self.onRulerPlaced)
 
     def getCurrentSelectedStructure(self):
@@ -610,7 +610,6 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.logic.removeRulers(self.volumeSelector.currentNodeID)
         self.resetAVButtonsColor()
         self.refreshTextboxes(reset=True)
-        self.rulers_ID = 0
 
     def refreshTextboxes(self, reset=False):
         """
@@ -629,11 +628,13 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         meanAirwayDiameter = None
         meanVesselDiameter = None
         if not reset:
-            meanAirwayDiameter = self.logic.getMeanDiameter(self.logic.AIRWAY, self.rulers_ID)
+            # The boxes show the last set
+            currentSet = self.logic.getCurrentSet(volumeId)
+            meanAirwayDiameter = self.logic.getMeanDiameter(volumeId, self.logic.AIRWAY, currentSet)
             if meanAirwayDiameter is not None:
                 self.airwayMeanTextBox.setText(str(meanAirwayDiameter))
 
-            meanVesselDiameter = self.logic.getMeanDiameter(self.logic.VESSEL, self.rulers_ID)
+            meanVesselDiameter = self.logic.getMeanDiameter(volumeId, self.logic.VESSEL, currentSet)
             if meanVesselDiameter is not None:
                 self.vesselMeanTextBox.setText(str(meanVesselDiameter))
             if meanAirwayDiameter is not None and meanVesselDiameter is not None and meanVesselDiameter != 0:
@@ -832,28 +833,28 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
             avRatioLong = avRatioShort = avRationMean = 0
 
-            # AIRWAY
-            for rr in range(self.rulers_ID+1):
-                longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(self.logic.AIRWAY, rr)
+            for rr in self.logic.getSets(volumeId):
+                # AIRWAY
+                longAirwayRuler, shortAirwayRuler = self.logic.getRulerNodesForStructure(volumeId, self.logic.AIRWAY, rr)
 
                 if self.logic.rulers.isComplete(longAirwayRuler) and self.logic.rulers.isComplete(shortAirwayRuler):
                     airwayLongMm = round(self.logic.rulers.getLength(longAirwayRuler), 2)
                     airwayShortMm = round(self.logic.rulers.getLength(shortAirwayRuler), 2)
                     a1_long, a2_long = self.logic.rulers.getEndpoints(longAirwayRuler)
                     a1_short, a2_short = self.logic.rulers.getEndpoints(shortAirwayRuler)
-                    meanAirwayDiameter = self.logic.getMeanDiameter(self.logic.AIRWAY, rr)
+                    meanAirwayDiameter = self.logic.getMeanDiameter(volumeId, self.logic.AIRWAY, rr)
                 else:
                     meanAirwayDiameter = 0.0
 
                 # VESSEL
-                longVesselRuler, shortVesselRuler = self.logic.getRulerNodesForStructure(self.logic.VESSEL, rr)
+                longVesselRuler, shortVesselRuler = self.logic.getRulerNodesForStructure(volumeId, self.logic.VESSEL, rr)
 
                 if self.logic.rulers.isComplete(longVesselRuler) and self.logic.rulers.isComplete(shortVesselRuler):
                     vesselLongMm = round(self.logic.rulers.getLength(longVesselRuler), 2)
                     vesselShortMm = round(self.logic.rulers.getLength(shortVesselRuler), 2)
                     v1_long, v2_long = self.logic.rulers.getEndpoints(longVesselRuler)
                     v1_short, v2_short = self.logic.rulers.getEndpoints(shortVesselRuler)
-                    meanVesselDiameter = self.logic.getMeanDiameter(self.logic.VESSEL, rr)
+                    meanVesselDiameter = self.logic.getMeanDiameter(volumeId, self.logic.VESSEL, rr)
                 else:
                     meanVesselDiameter = 0.0
 
@@ -1138,6 +1139,17 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
         """
         return self.rulers.find(volumeId, '{}_{}'.format(rulerType, ruler_id))
 
+    def getSets(self, volumeId):
+        """ Sorted list with the numbers of the sets of rulers of a volume """
+        if not volumeId:
+            return []
+        matches = [re.match(r'^(AL|AS|VL|VS)_(\d+)$', role or '') for role in self.rulers.getRoles(volumeId)]
+        return sorted(set(int(match.group(2)) for match in matches if match))
+
+    def getCurrentSet(self, volumeId):
+        """ Number of the last set of rulers of a volume (0 if there are no rulers yet) """
+        return max(self.getSets(volumeId), default=0)
+
     def startRulerPlacement(self, volumeId, rulerType, ruler_id):
         """ The user will place the two ends of the ruler with the mouse
         See getRuler for the parameters
@@ -1147,31 +1159,30 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
         color = self.defaultAirwayColor if rulerType in ('AL', 'AS') else self.defaultVesselColor
         return self.rulers.startPlacement(volumeId, role, role, color)
 
-    def getRulerNodesForStructure(self, structureId, ruler_id):
-        """ Search for the two rulers of a structure (Airway or Vessel).
+    def getRulerNodesForStructure(self, volumeId, structureId, ruler_id):
+        """ Search for the two rulers of a structure (Airway or Vessel) in a volume.
+        :param volumeId:
         :param structureId: Airway (1), Vessel (2)
         :param ruler_id: number of the set
         :return: tuple with the long and the short ruler (None if it does not exist)
         """
         if structureId == self.AIRWAY:  # Airway
-            longNodeName = 'AL_{}'.format(str(ruler_id))
-            shortNodeName = 'AS_{}'.format(str(ruler_id))
+            longRole = 'AL_{}'.format(str(ruler_id))
+            shortRole = 'AS_{}'.format(str(ruler_id))
         elif structureId == self.VESSEL:  # Vessel:
-            longNodeName = 'VL_{}'.format(str(ruler_id))
-            shortNodeName = 'VS_{}'.format(str(ruler_id))
+            longRole = 'VL_{}'.format(str(ruler_id))
+            shortRole = 'VS_{}'.format(str(ruler_id))
         else:
             return None, None
 
-        longNode = slicer.mrmlScene.GetNodesByName(longNodeName).GetItemAsObject(0)
-        shortNode = slicer.mrmlScene.GetNodesByName(shortNodeName).GetItemAsObject(0)
+        return self.rulers.find(volumeId, longRole), self.rulers.find(volumeId, shortRole)
 
-        return longNode, shortNode
-
-    def getMeanDiameter(self, structureId, ruler_id):
+    def getMeanDiameter(self, volumeId, structureId, ruler_id):
         """ Mean of the long and short diameters of a structure in mm, or None if any of the two rulers is not complete
         See getRulerNodesForStructure for the parameters
         """
-        longDiameter, shortDiameter = [self.rulers.getLength(node) for node in self.getRulerNodesForStructure(structureId, ruler_id)]
+        longDiameter, shortDiameter = [self.rulers.getLength(node)
+                                       for node in self.getRulerNodesForStructure(volumeId, structureId, ruler_id)]
         if longDiameter is None or shortDiameter is None:
             return None
         return round((longDiameter + shortDiameter) / 2.0, 2)
