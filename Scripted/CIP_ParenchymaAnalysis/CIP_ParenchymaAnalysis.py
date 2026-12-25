@@ -11,7 +11,7 @@ from slicer.ScriptedLoadableModule import *
 from CIP.ui import CaseReportsWidget
 from CIP.ui import PreProcessingWidget
 from CIP.ui import PdfReporter
-from CIP.logic.SlicerUtil import SlicerUtil
+from CIP.logic.SlicerUtil import SlicerUtil, CLINotAvailableError, CLIExecutionError
 from CIP.logic.Util import Util
 from CIP.logic.lung_splitter import LungSplitter as lung_splitter
 from functools import reduce
@@ -85,6 +85,8 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         self.logic = None
         self.CTNode = None
         self.lungMaskNode = None  # segmentation node or labelmap volume node of the lung
+        self.createdLungMaskID = None   # last labelmap that was created by the module
+        self.isRunning = False
         self.fileName = None
         self.fileDialog = None
 
@@ -335,14 +337,25 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         if (not node) or (node.GetClassName() == "vtkMRMLLabelMapVolumeNode"):
             slicer.util.setSliceViewerLayers(label=self.lungMaskNode, labelOpacity=0.5)
 
-        self.preProcessingWidget.filterApplication.setChecked(self.lungMaskNode is not None)
+        if not self.isLungMaskCreatedByModule():
+            # The filter would not have any effect if there is a lung mask and the filtered volume is not analyzed.
+            # When the mask is created by the module, keep the option that was selected by the user
+            self.preProcessingWidget.filterApplication.setChecked(self.lungMaskNode is not None)
         self.updateButtonStates()
 
+    def isLungMaskCreatedByModule(self):
+        return self.lungMaskNode is not None and self.lungMaskNode.GetID() == self.createdLungMaskID
+
+    def hasLungMask(self):
+        """ There is a segmentation or a labelmap with data """
+        return self.lungMaskNode is not None and (self.lungMaskNode.GetClassName() == "vtkMRMLSegmentationNode"
+                                                  or self.lungMaskNode.GetImageData() is not None)
+
     def updateButtonStates(self):
-        self.applyButton.enabled = bool(self.CTNode)  # and bool(self.lungMaskNode)
+        self.applyButton.enabled = bool(self.CTNode) and not self.isRunning
         self.preProcessingWidget.enableFilteringFrame(bool(self.CTNode))
         self.preProcessingWidget.enableLMFrame(self.lungMaskNode is None)
-        self.preProcessingWidget.filterApplication.setEnabled(self.lungMaskNode is None)
+        self.preProcessingWidget.filterApplication.setEnabled(self.lungMaskNode is None or self.isLungMaskCreatedByModule())
 
     def updateResultsState(self):
         """ The results can be used only after clicking Apply. They belong to the volume that was analyzed """
@@ -369,13 +382,8 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
         algorithm assumptions"""
 
         # Check input CT
-        if not self.CTNode:
-            qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Parenchyma Analysis", "Please select a CT Input Volume.")
-            return False
-        if not self.CTNode.GetImageData():
-            qt.QMessageBox.warning(slicer.util.mainWindow(),
-                                   "Parenchyma Analysis", "Please select a CT Input Volume.")
+        if not self.CTNode or not self.CTNode.GetImageData():
+            slicer.util.warningDisplay("Please select a CT Input Volume.", windowTitle="Parenchyma Analysis")
             return False
 
         # Check input lung mask
@@ -387,18 +395,16 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
                 and segmentation.GetSegmentIdBySegmentName('left lung')
                 and segmentation.GetSegmentIdBySegmentName('other'))
             if not validSegmentation:
-                qt.QMessageBox.warning(slicer.util.mainWindow(), "Parenchyma Analysis",
-                    "Input segmentation not valid. It must contain segments: right lung, left lung, other.")
+                slicer.util.warningDisplay("Input segmentation not valid. It must contain segments: right lung, left lung, other.",
+                                           windowTitle="Parenchyma Analysis")
                 return False
 
         else:
             # Lung mask is a labelmap node (or not set)
-            if not self.lungMaskNode or not self.lungMaskNode.GetImageData():
-                warning = self.preProcessingWidget.warningMessageForLM()
-                if warning == 16384:
-                    self.createLungLabelMap()
-                else:
-                    qt.QMessageBox.warning(slicer.util.mainWindow(), "Parenchyma Analysis", "Please select a Lung Label Map.")
+            if not self.hasLungMask():
+                # The labelmap will be created in onApply
+                if self.preProcessingWidget.warningMessageForLM() != qt.QMessageBox.Yes:
+                    slicer.util.warningDisplay("Please select a Lung Label Map.", windowTitle="Parenchyma Analysis")
                     return False
                 return True
             if not CIP_ParenchymaAnalysisLogic.haveSameGeometry(self.CTNode, self.lungMaskNode):
@@ -409,37 +415,35 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
 
         return True
 
-    def filterInputCT(self):
-        self.applyButton.enabled = False
-        self.applyButton.text = "Filtering..."
+    def showProgress(self, text):
+        """ Show in the button what the module is doing """
+        self.applyButton.text = text
         # TODO: why doesn't processEvents alone make the label text change?
         self.applyButton.repaint()
         slicer.app.processEvents()
-
-        self.preProcessingWidget.filterInputCT(self.CTNode)
 
     def createLungLabelMap(self):
-        """Create the lung label map
+        """Create the lung label map of the CT. It will be the current lung mask
         """
-        self.applyButton.enabled = False
-        if self.preProcessingWidget.filterOnRadioButton.checked: # and not self.preProcessingWidget.filterApplication.checked:
-            self.filterInputCT()
+        if self.preProcessingWidget.isFilterEnabled:
+            self.showProgress("Filtering...")
+        inputNode = self.preProcessingWidget.getVolumeForLabelMap(self.CTNode)
 
-        inputNode = self.CTNode
+        self.showProgress("Creating Label Map...")
+        name = slicer.mrmlScene.GenerateUniqueName(self.CTNode.GetName() + '_partialLungLabelMap')
+        labelNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", name)
+        try:
+            self.preProcessingWidget.createPartialLM(inputNode, labelNode)
+            CIP_ParenchymaAnalysisLogic.splitLungs(labelNode)
+        except Exception:
+            # Do not leave an empty labelmap that could be selected
+            slicer.mrmlScene.RemoveNode(labelNode)
+            raise
+        if labelNode.GetDisplayNode() is None:
+            labelNode.CreateDefaultDisplayNodes()
 
-        self.applyButton.text = "Creating Label Map..."
-        # TODO: why doesn't processEvents alone make the label text change?
-        self.applyButton.repaint()
-        slicer.app.processEvents()
-
-        self.lungMaskNode = slicer.mrmlScene.AddNode(slicer.vtkMRMLLabelMapVolumeNode())
-        name = inputNode.GetName() + '_partialLungLabelMap'
-        self.lungMaskNode.SetName(slicer.mrmlScene.GenerateUniqueName(name))
-
-        self.preProcessingWidget.createPartialLM(inputNode, self.lungMaskNode)
-
-        CIP_ParenchymaAnalysisLogic.splitLungs(self.lungMaskNode)
-
+        self.createdLungMaskID = labelNode.GetID()
+        self.labelSelector.setCurrentNode(labelNode)
         SlicerUtil.changeLabelmapOpacity(0.5)
 
     def onApply(self):
@@ -450,38 +454,44 @@ class CIP_ParenchymaAnalysisWidget(ScriptedLoadableModuleWidget):
 
         # If there is any problem, the results of the previous case must not be displayed
         self.clearResults()
-        self.applyButton.enabled = False
+        self.isRunning = True
+        self.updateButtonStates()
+        try:
+            if not self.hasLungMask():
+                self.createLungLabelMap()
 
-        if self.preProcessingWidget.filterOnRadioButton.checked and self.preProcessingWidget.filterApplication.checked:
-            self.filterInputCT()
+            if self.preProcessingWidget.isFilterEnabled:
+                self.showProgress("Filtering...")
+            volumeToAnalyze = self.preProcessingWidget.getVolumeForAnalysis(self.CTNode)
 
-        self.applyButton.text = "Analysing..."
-        # TODO: why doesn't processEvents alone make the label text change?
-        self.applyButton.repaint()
-        slicer.app.processEvents()
-
-        self.logic = CIP_ParenchymaAnalysisLogic(self.CTNode, self.lungMaskNode, self.HistogramFreqOption.checked)
-        self.populateStats()
-        self.logic.computeEmphysemaOnSlice(self.CTNode, self.logic.labelNode)
-        self.logic.createHistogram(self.logic.labelNode)
-        for i in range(len(self.histogramCheckBoxes)):
-            self.histogramCheckBoxes[i].setChecked(False)
-            self.histogramCheckBoxes[i].hide()
+            self.showProgress("Analysing...")
+            logic = CIP_ParenchymaAnalysisLogic(volumeToAnalyze, self.lungMaskNode, self.HistogramFreqOption.checked,
+                                                caseName=self.CTNode.GetName())
+            if not logic.regionTags:
+                slicer.util.warningDisplay("{} does not have any lung region".format(self.lungMaskNode.GetName()),
+                                           windowTitle="Parenchyma Analysis")
+                return
+            logic.computeEmphysemaOnSlice(volumeToAnalyze, logic.labelNode)
+            self.logic = logic
+            self.populateStats()
+            self.logic.createHistogram(self.logic.labelNode)
+        except (CLINotAvailableError, CLIExecutionError) as ex:
+            slicer.util.errorDisplay(str(ex), windowTitle="Parenchyma Analysis")
+            return
+        finally:
+            self.isRunning = False
+            self.applyButton.text = "Apply"
+            self.updateButtonStates()
 
         self.HistogramFreqOption.show()
-        for regionTag in CIP_ParenchymaAnalysisLogic.allUniqueRegionTags:
-            if regionTag in self.logic.regionHists:
-                self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].show()
-                self.histogramCheckBoxes[CIP_ParenchymaAnalysisLogic.allUniqueRegionTags.index(regionTag)].setChecked(True)
-
+        for i, regionTag in enumerate(CIP_ParenchymaAnalysisLogic.allUniqueRegionTags):
+            hasHistogram = regionTag in self.logic.regionHists
+            self.histogramCheckBoxes[i].setChecked(hasHistogram)
+            self.histogramCheckBoxes[i].setVisible(hasHistogram)
         self.updateResultsState()
-        self.applyButton.enabled = True
-        self.applyButton.text = "Apply"
 
         slicer.util.setSliceViewerLayers(background=self.CTNode)
-
-        if self.lungMaskNode:
-            self.labelSelector.setCurrentNode(self.logic.labelNode)
+        self.labelSelector.setCurrentNode(self.logic.labelNode)
 
     def changeHistDisplay(self):
         histList = []
