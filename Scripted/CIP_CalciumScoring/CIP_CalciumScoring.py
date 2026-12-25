@@ -15,6 +15,15 @@ from CIP.logic.SlicerUtil import SlicerUtil
 # Calc Scoring
 #
 
+# KNOWN ISSUE (see Docs/KnownIssues.md): the scores do not follow the definition of the Agatston score. The formulas are kept until
+# the owner of the module decides about them. Meanwhile, this text is displayed in the panel and in the help
+SCORE_NOTICE = "<b>Research use only: this is not the standard Agatston score.</b> Each lesion has a single density weight, the one " \
+               "of its maximum value in the whole volume (not in each slice). The slice thickness is not taken into account. The " \
+               "lesions are filtered by volume, not by area, and the voxels over the upper threshold are ignored. The mass " \
+               "score is the mean HU multiplied by the volume, without calibration (it is not in mg). Do not compare these values " \
+               "with the ones of other programs or with clinical risk categories."
+
+
 class CIP_CalciumScoring(ScriptedLoadableModule):
     def __init__(self, parent):
         ScriptedLoadableModule.__init__(self, parent)
@@ -24,7 +33,8 @@ class CIP_CalciumScoring(ScriptedLoadableModule):
                                     "Brigham and Women's Hospital"]
         self.parent.categories = SlicerUtil.CIP_ModulesCategory
         self.parent.dependencies = [SlicerUtil.CIP_ModuleName]
-        self.parent.helpText = "Compute the Agatston score to measure the level of calcification in the coronary artery"
+        self.parent.helpText = "Measure the level of calcification in the coronary arteries with a variant of the Agatston score." \
+                               "<br><br>" + SCORE_NOTICE
         self.parent.acknowledgementText = SlicerUtil.ACIL_AcknowledgementText
 
         #Add to help the reference about the method.
@@ -85,6 +95,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         self.columnsDict["CaseID"] = "CaseID"
         for sr in self.summary_reports:
             self.columnsDict[sr.replace(" ","")]=sr
+        # Only the descriptions are different, so the results that were saved by previous versions are still valid
+        self.columnsDict["AgatstonScore"] = "Agatston Score (non-standard variant, research only)"
+        self.columnsDict["MassScore"] = "Mass Score (mean HU x mm^3, not calibrated)"
 
     def setup(self):
         # Instantiate and connect widgets ...
@@ -101,6 +114,10 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
 
         # Layout within the dummy collapsible button
         parametersFormLayout = qt.QFormLayout(parametersCollapsibleButton)
+
+        self.noticeLabel = qt.QLabel(SCORE_NOTICE)
+        self.noticeLabel.setWordWrap(True)
+        parametersFormLayout.addRow(self.noticeLabel)
 
         # State of the scores. It is displayed below the table
         self.statusLabel = qt.QLabel()
@@ -269,6 +286,9 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
           color=qt.QColor()
           color.setRgbF(rgb[0],rgb[1],rgb[2])
           item1.setData(qt.Qt.BackgroundRole,color)
+          # The color of the text of the theme of Slicer could be too similar to the color of the lesion
+          isLight = 0.299*rgb[0] + 0.587*rgb[1] + 0.114*rgb[2] > 0.5
+          item1.setData(qt.Qt.ForegroundRole, qt.QColor(0,0,0) if isLight else qt.QColor(255,255,255))
           item1.setText("%.02f"%val)
           self.selectLabels.setItem(row,1+ii,item1)
         self.selectLabels.blockSignals(wasBlocked)
@@ -499,6 +519,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
 
 
     def computeDensityScore(self, d):
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the result is 2 for the values under 129, if the lower threshold allows them
         score = 0
         if d > 129 and d < 200:
             score = 1
@@ -557,10 +578,14 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
                 
                 density_score = self.computeDensityScore(max)
 
+                # KNOWN ISSUE (see Docs/KnownIssues.md): it is not the standard score. The weight depends on the maximum of the whole
+                # lesion and not of each slice, it is not corrected by the slice thickness, the minimum size is a volume, and
+                # the voxels over the upper threshold and the lesions over the maximum size are ignored
                 #Agatston score is \sum_i area_i * density_score_i
                 #For now we assume that all the plaques have the same density score
                 score = size*(sx*sy)*density_score
                 
+                # KNOWN ISSUE (see Docs/KnownIssues.md): HU * mm^3, without the calibration factor of the reference
                 mass_score = mean*volume
 
                 #print "label = ", n, "  max = ", max, " score = ", score, " voxels = ", size
