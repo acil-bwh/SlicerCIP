@@ -715,10 +715,28 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         if volume is not None and volume.GetDisplayNode() is not None:
             SlicerUtil.displayBackgroundVolume(volumeId)
 
+    def __cancelPlacement__(self):
+        """ Cancel the placement of the rulers that were not finished. They are removed later, because the volume selector may be updating
+        its list of nodes, and it would not work any more if the scene is modified before it finishes """
+        rulers = [node for node in self.logic.rulers.findAll() if not self.logic.rulers.isComplete(node)]
+        for node in rulers:
+            self.logic.rulers.cancelPlacement(node)
+
+        def removeRulers():
+            for node in rulers:
+                if node.GetScene() is not None and not self.logic.rulers.isComplete(node):
+                    self.logic.rulers.remove(node)
+            if self.observers:
+                # The module is still active. The current set may be another one now
+                self.refreshTextboxes()
+
+        if rulers:
+            qt.QTimer.singleShot(0, removeRulers)
+
     def updateRulers(self):
         """ Display the selected volume with its rulers, and refresh the measurements """
         # A ruler that was not finished could belong to another volume
-        self.logic.rulers.removeIncomplete()
+        self.__cancelPlacement__()
         self.activeRuler = None
         self.resetAVButtonsColor()
         for shortcut in self.shortcuts:
@@ -1560,9 +1578,10 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
         self._addSet([4, 4, 8, 8])
         self._click("AL")   # The volume is changed before placing the ruler
         widget.volumeSelector.setCurrentNode(cts[1])
-        self.assertEqual([len(logic.rulers.findAll(ct)) for ct in cts], [8, 0])
         interactionNode = slicer.app.applicationLogic().GetInteractionNode()
         self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.ViewTransform)
+        slicer.app.processEvents()
+        self.assertEqual([len(logic.rulers.findAll(ct)) for ct in cts], [8, 0])
         # There is nothing for the second volume
         self._checkBoxes("", "", "")
         widget.onSaveReport()
@@ -1626,6 +1645,33 @@ class CIP_AVRatioTest(ScriptedLoadableModuleTest):
                 self.assertEqual(widget.logic.getSets(ct.GetID()), sets + [sets[-1] + 1])
             self.assertEqual(len(self._getRows()), n + 4)
             slicer.mrmlScene.Clear(0)
+
+    def test_addScene(self):
+        """ Add a scene to the current one while a ruler is being placed. The volume selector still works """
+        scene = self._saveScene([self._createVolume("other")], "other.mrb")
+        slicer.mrmlScene.Clear(0)
+        cts = [self._createVolume(name) for name in ("ct1", "ct2")]
+        widget = self._openWidget()
+        slicer.app.processEvents()
+        widget.volumeSelector.setCurrentNode(cts[1])
+        self._addSet([10, 8, 6, 6])
+        self._click("AL")
+        slicer.util.loadScene(scene)
+        slicer.app.processEvents()
+        self.assertEqual(widget.volumeSelector.nodeCount(), 3)
+        self.assertNotEqual(widget.currentVolumeId, "")
+        for name, boxes in (("ct1", ("", "", "")), ("other", ("", "", "")), ("ct2", ("9.0", "6.0", "1.5"))):
+            ct = slicer.util.getNode(name)
+            widget.volumeSelector.setCurrentNode(ct)
+            self.assertEqual(widget.currentVolumeId, ct.GetID())
+            self._checkBoxes(*boxes)
+        # The ruler that was not finished was removed
+        self.assertEqual(sorted(widget.logic.rulers.getRoles(cts[1])), ["AL_0", "AS_0", "VL_0", "VS_0"])
+        self.assertEqual(len(widget.logic.rulers.findAll()), 4)
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.ViewTransform)
+        self._addSet([4, 4, 8, 8])
+        self._checkBoxes("4.0", "8.0", "0.5")
 
     def test_report(self):
         """ The report can be printed when there are incomplete sets, and it does not trust the ratio saved by old versions """
