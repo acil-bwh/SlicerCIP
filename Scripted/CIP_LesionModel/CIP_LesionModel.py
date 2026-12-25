@@ -1,4 +1,7 @@
 import os, sys
+import shutil
+import sqlite3
+import tempfile
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 from slicer.util import VTKObservationMixin
@@ -2533,41 +2536,741 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
 #############################
 # CIP_LesionModel
 class CIP_LesionModelTest(ScriptedLoadableModuleTest):
+    """ Tests with synthetic nodules. The expected values were calculated by hand from the definition of each feature.
+    The segmentation program is simulated: its execution is not tested here """
+    # Center of the nodule, that is a sphere of 8 mm, and size of the volume (128 x 128 x 120 mm)
+    CENTER = (5.0, -3.0, 10.0)
+    SETTINGS = ("SaveResultsDirectory", "maximumRadius")
+
     def setUp(self):
         """ Do whatever is needed to reset the state - typically a scene clear will be enough.
         """
         slicer.mrmlScene.Clear(0)
-        slicer.util.selectModule('CIP_LesionModel')
+        self.skipped = []
+        self.widget = None
+        self.panel = None
+        # Do not write in the database nor in the settings of the user
+        self.dataFolder = tempfile.mkdtemp()
+        SlicerUtil.setSettingsDataFolderOverride(self.dataFolder)
+        self.settings = {}
+        for name in self.SETTINGS:
+            key = "CIP_LesionModel/" + name
+            self.settings[key] = slicer.app.settings().value(key)
+            slicer.app.settings().remove(key)
+        # Save the messages for the user instead of displaying them
+        self.messages = []
+        self.replaced = []
+        for name in ("infoDisplay", "warningDisplay", "errorDisplay"):
+            self._replace(slicer.util, name, lambda text, *args, kind=name, **kwargs: self.messages.append((kind, text)))
+        self._replace(slicer.util, "confirmYesNoDisplay", lambda *args, **kwargs: True)
+
+    def tearDown(self):
+        if self.widget is not None:
+            self.widget.cleanup()
+            self.panel.deleteLater()
+            self.widget = None
+        for owner, name, value in reversed(self.replaced):
+            setattr(owner, name, value)
+        for key, value in self.settings.items():
+            slicer.app.settings().remove(key)
+            if value is not None:
+                slicer.app.settings().setValue(key, value)
+        SlicerUtil.setSettingsDataFolderOverride(None)
+        shutil.rmtree(self.dataFolder, ignore_errors=True)
+        SlicerUtil.setFiducialsCursorMode(False)
+        slicer.mrmlScene.Clear(0)
 
     def runTest(self):
         """Run as few or as many tests as needed here.
         """
-        self.setUp()
-        self.test_CIP_LesionModel()
+        for name in sorted(name for name in dir(self) if name.startswith("test_")):
+            self.delayDisplay("Starting {}".format(name), 50)
+            self.setUp()
+            try:
+                getattr(self, name)()
+            finally:
+                self.tearDown()
+        self.delayDisplay("All the tests of CIP_LesionModel passed", 50)
 
-    def test_CIP_LesionModel(self):
-        # Download a case with a known nodule
-        #
-        import urllib.request, urllib.parse, urllib.error
-        downloads = (
-            ('http://midas.chestimagingplatform.org/download/item/667/1001_UVM_CANCER.nrrd', '1001_UVM_CANCER.nrrd', slicer.util.loadVolume),
-            )
+    ########## Utils
+    def _replace(self, owner, name, value):
+        """ Replace a function until the end of the test """
+        self.replaced.append((owner, name, owner.__dict__[name]))
+        setattr(owner, name, value)
 
-        for url,name,loader in downloads:
-          filePath = slicer.app.temporaryPath + '/' + name
-          if not os.path.exists(filePath) or os.stat(filePath).st_size == 0:
-            logging.info('Requesting download %s from %s...\n' % (name, url))
-            urllib.request.urlretrieve(url, filePath)
-          if loader:
-            logging.info('Loading %s...' % (name,))
-            (isLoaded, volume) = loader(filePath)
+    def _createWidget(self):
+        """ Panel for the test. The one of the user is not modified """
+        self.panel = slicer.qMRMLWidget()
+        self.panel.setLayout(qt.QVBoxLayout())
+        self.panel.setMRMLScene(slicer.mrmlScene)
+        self.widget = CIP_LesionModelWidget(self.panel)
+        self.widget.setup()
+        return self.widget
 
-        self.assertIsNotNone(volume, "Volume loading failed")
+    def _createNode(self, className, name, array, matrix):
+        node = slicer.mrmlScene.AddNewNodeByClass(className, name)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.SetIJKToRASMatrix(slicer.util.vtkMatrixFromArray(np.array(matrix, float)))
+        node.CreateDefaultDisplayNodes()
+        return node
 
-        # Make sure we have the required cli to do the segmentation
+    def _getMatrix(self):
+        """ Axial volume in LPS order, with a spacing of 2 mm in S """
+        return [[-1, 0, 0, 64], [0, -1, 0, 64], [0, 0, 2, -60], [0, 0, 0, 1]]
 
+    def _getDistances(self, center=None, matrix=None, shape=(60, 128, 128)):
+        """ Distance (mm) from each voxel to a RAS position """
+        matrix = np.array(self._getMatrix() if matrix is None else matrix, float)
+        k, j, i = np.indices(shape)
+        ras = np.tensordot(matrix[:3, :3], np.stack([i, j, k]), 1) + matrix[:3, 3].reshape(3, 1, 1, 1)
+        center = np.array(self.CENTER if center is None else center, float).reshape(3, 1, 1, 1)
+        return np.sqrt(((ras - center) ** 2).sum(0))
 
-        self.delayDisplay('Test passed!')
-        # self.assertTrue(True)
+    def _createVolume(self, name="ct"):
+        """ Noise around -850 HU, with a nodule of 8 mm """
+        distances = self._getDistances()
+        array = np.random.default_rng(0).normal(-850, 30, distances.shape)
+        array[distances <= 8] = 30
+        return self._createNode("vtkMRMLScalarVolumeNode", name, np.round(array).astype(np.int16), self._getMatrix())
 
+    def _createLabelmap(self, mask, name="labelmap", label=1):
+        return self._createNode("vtkMRMLLabelMapVolumeNode", name, (mask * label).astype(np.uint16), self._getMatrix())
 
+    def _createWidgetWithNodule(self):
+        """ Widget with a volume, one nodule and one seed
+        @return: tuple with the widget and the volume
+        """
+        volume = self._createVolume()
+        widget = self._createWidget()
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        widget.addNewNoduleButton.click()
+        self._addSeed(volume, 1, self.CENTER)
+        return widget, volume
+
+    def _addSeed(self, volume, noduleIndex, position):
+        node = self.widget.logic.getNthFiducialsListNode(volume, noduleIndex)
+        node.AddControlPointWorld(vtk.vtkVector3d(*position))
+
+    def _simulateSegmentation(self):
+        """ Replace the segmentation program. The test has to call _finishSegmentation """
+        self._replace(SlicerUtil, "isCLIAvailable", staticmethod(lambda name: True))
+        self._replace(SlicerUtil, "getCLIModule", staticmethod(lambda name: name))
+        self.cliCalls = []
+
+        def run(module, node, parameters):
+            cliNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLCommandLineModuleNode")
+            self.cliCalls.append((module, parameters, cliNode))
+            return cliNode
+        self._replace(slicer.cli, "run", run)
+        self.widget.refreshGUI()
+
+    def _finishSegmentation(self, levelSet, matrix=None, status=slicer.vtkMRMLCommandLineModuleNode.Completed):
+        """ Finish the last execution of the program
+        @param levelSet: array with the result, or None
+        """
+        module, parameters, cliNode = self.cliCalls[-1]
+        if levelSet is not None:
+            node = parameters["outputLevelSet"]
+            slicer.util.updateVolumeFromArray(node, np.maximum(-4, levelSet).astype(np.float32))
+            node.SetIJKToRASMatrix(slicer.util.vtkMatrixFromArray(np.array(self._getMatrix() if matrix is None else matrix, float)))
+        cliNode.SetStatus(status)
+        cliNode.Modified()      # The end of the process can be notified several times
+
+    def _count(self, node):
+        return None if node is None else int(np.count_nonzero(slicer.util.arrayFromVolume(node)))
+
+    def _selectFeatures(self, *names):
+        for checkbox in self.widget.featureWidgetList:
+            checkbox.checked = str(checkbox.text) in names
+
+    def _selectStructures(self, nodule=True, spheres=(), other=None):
+        self.widget.noduleCheckbox.checked = nodule
+        for radius in (15, 20, 25):
+            self.widget.spheresButtonGroup.button(radius * 10).checked = radius in spheres
+        self.widget.otherRadiusCheckbox.checked = other is not None
+        self.widget.otherRadiusTextbox.text = "" if other is None else other
+
+    def _readReports(self):
+        """ Read the rows that are really saved in the database
+        @return: list of dictionaries
+        """
+        if not os.path.isfile(SlicerUtil.modulesDbPath()):
+            return []
+        connection = sqlite3.connect(SlicerUtil.modulesDbPath())
+        try:
+            connection.row_factory = sqlite3.Row
+            return [dict(row) for row in connection.execute("SELECT * FROM CIP_LesionModel")]
+        finally:
+            connection.close()
+
+    def _runFeatures(self, array, mask, category, features, spacing=(1, 1, 1), wholeLabelmap=None):
+        """ Compute some features of a region """
+        volume = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "features")
+        slicer.util.updateVolumeFromArray(volume, np.asarray(array, np.int16))
+        volume.SetSpacing(spacing)
+        results = {}
+        FeatureExtractionLogic(volume, np.asarray(mask, np.uint8), {category}, set(features), "", wholeLabelmap).run(results)
+        slicer.mrmlScene.RemoveNode(volume)
+        return results
+
+    ########## Features
+    def test_features(self):
+        """ Box of 8 x 6 x 6 mm. Half of the voxels are 10 and the other half 30 """
+        array, mask = np.full((6, 7, 8), -700), np.zeros((6, 7, 8))
+        mask[2:4, 2:5, 2:6] = 1
+        array[2, 2:5, 2:6] = 10
+        array[3, 2:5, 2:6] = 30
+        spacing = (2, 2, 3)
+        category = "First-Order Statistics"
+        expected = {"Voxel Count": 24, "Gray Levels": 2, "Energy": 12000, "Minimum Intensity": 10, "Maximum Intensity": 30,
+                    "Mean Intensity": 20, "Median Intensity": 20, "Range": 20, "Mean Deviation": 10,
+                    "Root Mean Square": 500 ** 0.5, "Standard Deviation": 10, "Variance": 100, "Skewness": 0, "Kurtosis": -2}
+        results = self._runFeatures(array, mask, category, expected, spacing)
+        for key, value in expected.items():
+            self.assertAlmostEqual(float(results[key]), value, 9, key)
+
+        volume, surface = 288.0, 2 * (8 * 6 + 8 * 6 + 6 * 6)
+        expected = {"Volume mm^3": volume, "Volume cc": volume / 1000, "Surface Area mm^2": surface,
+                    "Surface:Volume Ratio": surface / volume, "Compactness 2": 36 * np.pi * volume ** 2 / surface ** 3,
+                    "Sphericity": np.pi ** (1 / 3.0) * (6 * volume) ** (2 / 3.0) / surface,
+                    "Maximum 3D Diameter": (8 ** 2 + 6 ** 2 + 6 ** 2) ** 0.5}
+        results = self._runFeatures(array, mask, "Morphology and Shape", expected, spacing)
+        for key, value in expected.items():
+            self.assertAlmostEqual(float(results[key]), value, 9, key)
+
+        # Every category can be calculated
+        featureClasses = self._createWidget().featureClasses
+        for category, keys in featureClasses.items():
+            if category != "Parenchymal Volume":
+                results = self._runFeatures(array, mask, category, keys, spacing)
+                self.assertEqual(sorted(key for key in keys if results[key] is None or np.size(results[key]) != 1), [])
+
+    def test_textureGLRL(self):
+        """ One line of voxels with three runs: 2 voxels of 10 HU, 3 of 20 and 1 of 10. There are no lines in the other 12 directions,
+        and the features are the mean of the 13 directions """
+        array, mask = np.zeros((3, 3, 8)), np.zeros((3, 3, 8))
+        array[1, 1, 1:7] = [10, 10, 20, 20, 20, 10]
+        mask[1, 1, 1:7] = 1
+        # Runs (gray level, length): (1, 2), (2, 3), (1, 1)
+        expected = {"SRE": (1 / 4.0 + 1 / 9.0 + 1) / 3, "LRE": (4 + 9 + 1) / 3.0, "GLN": (2 ** 2 + 1) / 3.0, "RLN": 3 / 3.0,
+                    "RP": 3 / 6.0, "LGLRE": (1 + 1 / 4.0 + 1) / 3, "HGLRE": (1 + 4 + 1) / 3.0,
+                    "SRLGLE": (1 / 4.0 + 1 / 36.0 + 1) / 3, "SRHGLE": (1 / 4.0 + 4 / 9.0 + 1) / 3,
+                    "LRLGLE": (4 + 9 / 4.0 + 1) / 3, "LRHGLE": (4 + 36 + 1) / 3.0}
+        results = self._runFeatures(array, mask, "Texture: GLRL", expected)
+        for key, value in expected.items():
+            self.assertAlmostEqual(float(results[key]), value / 13, 9, key)
+
+    def test_parenchymalVolume(self):
+        """ Ratio of the voxels of each type that are inside of the region """
+        array, mask, types = np.full((4, 5, 6), -900), np.zeros((4, 5, 6)), np.zeros((4, 5, 6), np.uint16)
+        mask[1, :, :3] = 1
+        types[1, 0, :4] = 10        # 3 of 4 voxels are in the region
+        types[2, 0, :] = 16         # Out of the region
+        results = self._runFeatures(array, mask, "Parenchymal Volume",
+                                    ("Mild paraseptal emphysema", "Mild centrilobular emphysema", "Severe panlobular emphysema"),
+                                    wholeLabelmap=types)
+        self.assertEqual({key: float(value) for key, value in results.items() if value is not None},
+                         {"Mild paraseptal emphysema": 0.75, "Mild centrilobular emphysema": 0, "Severe panlobular emphysema": 0})
+
+    def test_emptyRegion(self):
+        """ All the features are 0 when there are no voxels """
+        for category, keys in self._createWidget().featureClasses.items():
+            results = self._runFeatures(np.full((4, 5, 6), -900), np.zeros((4, 5, 6)), category, keys,
+                                        wholeLabelmap=np.zeros((4, 5, 6)))
+            self.assertEqual(results, dict((key, 0) for key in keys))
+
+    ########## Nodules
+    def test_nodules(self):
+        """ Create, select and remove nodules. The index of a nodule does not depend on its position """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        self._addSeed(volume, 1, (6, -3, 10))
+        self.assertEqual([checkbox.text for checkbox, pointId in widget.seedCheckboxes],
+                         ["5.000, -3.000, 10.000 (Center)", "6.000, -3.000, 10.000"])
+        widget.seedCheckboxes[1][0].checked = True
+        widget.removeSeedsButton.click()
+        self.assertEqual([coords for pointId, coords in logic.getSeeds(logic.getNthFiducialsListNode(volume, 1))],
+                         [list(self.CENTER)])
+        self.assertEqual(len(widget.seedCheckboxes), 1)
+
+        widget.addNewNoduleButton.click()
+        self.assertEqual((logic.getAllNoduleKeys(volume), widget.currentNoduleIndex, len(widget.seedCheckboxes)), ([1, 2], 2, 0))
+        nodes = [logic.getNthFiducialsListNode(volume, i) for i in (1, 2)]
+        self.assertEqual([node.GetDisplayVisibility() for node in nodes], [0, 1])
+        labelmap = self._createLabelmap(self._getDistances() <= 4)
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(labelmap)
+
+        # Remove the first one
+        widget.nodulesComboBox.currentIndex = 0
+        self.assertEqual([node.GetDisplayVisibility() for node in nodes], [1, 0])
+        widget.removeNoduleButton.click()
+        self.assertEqual((logic.getAllNoduleKeys(volume), widget.currentNoduleIndex), ([2], 2))
+        self.assertIsNone(nodes[0].GetScene())
+        self.assertIs(logic.getNthFiducialsListNode(volume, 2), nodes[1])
+        self.assertIs(logic.getNthNoduleLabelmapNode(volume, 2), labelmap)
+
+        # The labelmap of the user is not removed with the nodule
+        widget.removeNoduleButton.click()
+        self.assertEqual((logic.getAllNoduleKeys(volume), widget.nodulesComboBox.count), ([], 0))
+        self.assertIsNotNone(labelmap.GetScene())
+
+    def test_axis(self):
+        """ Default axis around the first seed. They are saved in the report and removed with the nodule """
+        widget, volume = self._createWidgetWithNodule()
+        self.assertEqual(widget.logic.getAxisStringRepr(volume, 1), "")
+        widget.maximumRadiusSpinbox.value = 10
+        widget.showAxisButton.click()
+        axis = widget.logic.getNthAxis(volume, 1)
+        self.assertEqual([round(widget.logic.rulers.getLength(node), 6) for node in axis], [20, 20, 20])
+        self.assertEqual([node.GetDisplayVisibility() for node in axis], [1, 1, 1])
+        self.assertEqual(widget.logic.getAxisStringRepr(volume, 1),
+                         "[[W01:-5.0,-3.0,10.0],[W02:15.0,-3.0,10.0]][W11:5.0,-13.0,10.0],[W12:5.0,7.0,10.0]]"
+                         "[W21:5.0,-3.0,0.0],[W22:5.0,-3.0,20.0]]")
+        widget.showAxisButton.click()
+        self.assertEqual([node.GetDisplayVisibility() for node in axis], [0, 0, 0])
+        widget.removeNoduleButton.click()
+        self.assertEqual([node.GetScene() for node in axis], [None, None, None])
+
+    def test_labelmapOfEachNodule(self):
+        """ Each nodule is analyzed with its own labelmap, that can be any labelmap of the scene """
+        distances = self._getDistances()
+        volume = self._createVolume()
+        other = self._createLabelmap(distances <= 20, "other")
+        widget = self._createWidget()
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        widget.addNewNoduleButton.click()
+        # A labelmap is not selected without asking the user
+        self.assertIsNone(widget.noduleLabelmapVolumeSelector.currentNode())
+        self.assertIsNone(widget.logic.getNthNoduleLabelmapNode(volume, 1))
+        labelmaps = [self._createLabelmap(distances <= radius, "mine") for radius in (8, 4)]
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(labelmaps[0])
+        widget.addNewNoduleButton.click()
+        self.assertIsNone(widget.noduleLabelmapVolumeSelector.currentNode())
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(labelmaps[1])
+        volume.SetName("renamed")
+        self._selectFeatures("Voxel Count")
+        self._selectStructures()
+        for index in (1, 2):
+            widget.nodulesComboBox.currentIndex = index - 1
+            self.assertIs(widget.noduleLabelmapVolumeSelector.currentNode(), labelmaps[index - 1])
+            widget.runAnalysisButton.click()
+        rows = self._readReports()
+        self.assertEqual([(row["CaseId"], int(row["VoxelCount"])) for row in rows],
+                         [("renamed_1", np.sum(distances <= 8)), ("renamed_2", np.sum(distances <= 4))])
+        self.assertIsNotNone(other.GetScene())
+
+    ########## Segmentation
+    def test_segmentation(self):
+        """ Parameters, result, threshold and errors of the segmentation program, that is simulated """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        if not SlicerUtil.isCLIAvailable(logic.SEGMENTATION_CLI):
+            self.assertFalse(widget.segmentButton.enabled)
+            self.assertIn(logic.SEGMENTATION_CLI, widget.segmentButton.toolTip)
+        self._simulateSegmentation()
+        self.assertTrue(widget.segmentButton.enabled)
+        distances = self._getDistances()
+        widget.maximumRadiusSpinbox.value = 25
+        widget.solidLesionCb.setChecked(True)
+
+        # Errors
+        for status, messages in ((slicer.vtkMRMLCommandLineModuleNode.CompletedWithErrors, 1),
+                                 (slicer.vtkMRMLCommandLineModuleNode.Cancelled, 0),
+                                 (slicer.vtkMRMLCommandLineModuleNode.Completed, 1)):       # Without any result
+            widget.segmentButton.click()
+            self.assertFalse(widget.segmentButton.enabled)
+            self._finishSegmentation(None, status=status)
+            self.assertTrue(widget.segmentButton.enabled)
+            self.assertEqual([kind for kind, text in self.messages], ["errorDisplay"] * messages)
+            self.assertIsNone(logic.getNthNoduleLabelmapNode(volume, 1))
+            self.messages = []
+
+        widget.segmentButton.click()
+        module, parameters, cliNode = self.cliCalls[-1]
+        self.assertEqual((module, parameters["inputImage"], parameters["maximumRadius"], parameters["partSolid"],
+                          parameters["fullSizeOutput"]), (logic.SEGMENTATION_CLI, volume.GetID(), 25, True, True))
+        self.assertIs(parameters["seedsFiducials"], logic.getNthFiducialsListNode(volume, 1))
+        self._finishSegmentation((8 - distances) / 4)
+        labelmap = logic.getNthNoduleLabelmapNode(volume, 1)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), distances <= 8)
+        self.assertIs(widget.noduleLabelmapVolumeSelector.currentNode(), labelmap)
+        bounds = [0.0] * 6
+        logic.getNthNoduleModelNode(volume, 1).GetRASBounds(bounds)
+        np.testing.assert_allclose(bounds, [-3, 13, -11, 5, 2, 18], atol=0.01)
+        # The result of the program is not offered as a volume
+        self.assertEqual(widget.inputVolumeSelector.nodeCount(), 1)
+
+        # Threshold 1: distance <= 4 mm
+        widget.distanceLevelSlider.value = 100
+        widget.distanceLevelSlider.sliderReleased()
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), distances <= 4)
+        logic.getNthNoduleModelNode(volume, 1).GetRASBounds(bounds)
+        np.testing.assert_allclose(bounds, [1, 9, -7, 1, 6, 14], atol=0.01)
+
+        # Another labelmap is analyzed until the threshold is modified
+        other = self._createLabelmap(distances <= 2)
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(other)
+        self.assertIs(logic.getNthNoduleLabelmapNode(volume, 1), other)
+        widget.distanceLevelSlider.sliderReleased()
+        self.assertIs(logic.getNthNoduleLabelmapNode(volume, 1), labelmap)
+        self.assertEqual(self._count(other), np.sum(distances <= 2))
+
+    def test_segmentationOfAnotherNodule(self):
+        """ The result belongs to the segmented nodule, although the user has selected or removed other nodules in the meantime """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        self._simulateSegmentation()
+        distances = self._getDistances()
+        widget.segmentButton.click()
+        widget.addNewNoduleButton.click()
+        self._finishSegmentation((8 - distances) / 4)
+        self.assertEqual(self._count(logic.getNthNoduleLabelmapNode(volume, 1)), np.sum(distances <= 8))
+        self.assertIsNone(logic.getNthNoduleLabelmapNode(volume, 2))
+        self.assertIsNone(widget.noduleLabelmapVolumeSelector.currentNode())
+
+        # The nodule 2 is removed, and there is a new nodule 2
+        self._addSeed(volume, 2, self.CENTER)
+        widget.segmentButton.click()
+        widget.removeNoduleButton.click()
+        widget.addNewNoduleButton.click()
+        self._finishSegmentation(None)
+        self.assertEqual(logic.getAllNoduleKeys(volume), [1, 2])
+        self.assertIsNone(logic.getNthNoduleLabelmapNode(volume, 2))
+        self.assertTrue(widget.segmentButton.enabled)
+
+        # Each nodule has its threshold
+        self._addSeed(volume, 2, self.CENTER)
+        widget.segmentButton.click()
+        self._finishSegmentation((6 - distances) / 4)
+        widget.distanceLevelSlider.value = 50
+        widget.distanceLevelSlider.sliderReleased()
+        widget.nodulesComboBox.currentIndex = 0
+        self.assertEqual(widget.distanceLevelSlider.value, 0)
+        widget.nodulesComboBox.currentIndex = 1
+        self.assertEqual(widget.distanceLevelSlider.value, 50)
+        self.assertEqual([self._count(logic.getNthNoduleLabelmapNode(volume, i)) for i in (1, 2)],
+                         [np.sum(distances <= 8), np.sum(distances <= 4)])
+
+        # Close the scene while the program is running
+        widget.segmentButton.click()
+        cliNode = self.cliCalls[-1][2]
+        slicer.mrmlScene.Clear(0)
+        self.assertFalse(logic.isSegmentationRunning)
+        cliNode.SetStatus(cliNode.Completed)
+        self.assertEqual(widget.nodulesComboBox.count, 0)
+
+    def test_orientation(self):
+        """ The program returns the axes in LPS order. The volume is sagittal: (i, j, k) = (A, S, R) """
+        matrix = np.array([[0, 0, 3, -60], [1, 0, 0, -40], [0, 1.5, 0, -50], [0, 0, 0, 1]], float)
+        distances = self._getDistances(matrix=matrix, shape=(40, 70, 80))
+        volume = self._createNode("vtkMRMLScalarVolumeNode", "sagittal", np.where(distances <= 12, 30, -850).astype(np.int16), matrix)
+        widget = self._createWidget()
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        widget.addNewNoduleButton.click()
+        self._addSeed(volume, 1, self.CENTER)
+        self._simulateSegmentation()
+        widget.segmentButton.click()
+        # Same positions in LPS order
+        levelSet = (12 - distances).transpose(1, 2, 0)[:, ::-1, ::-1]
+        self._finishSegmentation(levelSet.copy(), [[-3, 0, 0, 57], [0, -1, 0, 39], [0, 0, 1.5, -50], [0, 0, 0, 1]])
+        labelmap = widget.logic.getNthNoduleLabelmapNode(volume, 1)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), distances <= 12)
+        self._selectFeatures("Minimum Intensity", "Maximum Intensity")
+        self._selectStructures()
+        widget.runAnalysisButton.click()
+        row = self._readReports()[0]
+        self.assertEqual((row["MinimumIntensity"], row["MaximumIntensity"]), ("30", "30"))
+
+        # A labelmap with the same dimensions and another position is not valid
+        wrong = self._createNode("vtkMRMLLabelMapVolumeNode", "wrong", (distances <= 12).astype(np.uint16),
+                                 matrix + [[0, 0, 0, 5], [0] * 4, [0] * 4, [0] * 4])
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(wrong)
+        self.messages = []
+        widget.runAnalysisButton.click()
+        self.assertEqual([kind for kind, text in self.messages], ["warningDisplay"])
+        self.assertEqual(len(self._readReports()), 1)
+
+    ########## Analysis
+    def test_spheres(self):
+        """ Spheres around the centroid of the nodule, without the nodule """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        distances = self._getDistances()
+        labelmap = self._createLabelmap(distances <= 8)
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(labelmap)
+        self._selectFeatures("Voxel Count")
+        self._selectStructures(spheres=(15, 20), other="12")
+        widget.runAnalysisButton.click()
+        first = {}
+        for radius in (12, 15, 20):
+            sphere = slicer.util.arrayFromVolume(logic.getNthSphereLabelmapNode(volume, 1, radius)) != 0
+            self.assertFalse(np.any(sphere & (distances <= 8)))
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the distances are overestimated, so the spheres are smaller
+            self.assertFalse(np.any(sphere & (distances > radius)))
+            theoretical = np.sum(distances <= radius)
+            self.assertGreater(sphere.sum() + np.sum(distances <= 8), 0.75 * theoretical)
+            first[radius] = sphere.sum()
+        rows = self._readReports()
+        self.assertEqual({row["SphereRadius"]: int(row["VoxelCount"]) for row in rows},
+                         {"": np.sum(distances <= 8), "12": first[12], "15": first[15], "20": first[20]})
+
+        # Display the spheres
+        if slicer.app.layoutManager() is not None:
+            composite = slicer.app.layoutManager().sliceWidget("Red").sliceLogic().GetSliceCompositeNode()
+            for button, radius in ((150, 15), (200, 20), (-2, 12)):
+                widget.showSpheresButtonGroup.button(button).click()
+                self.assertEqual(composite.GetForegroundVolumeID(), logic.getNthSphereLabelmapNode(volume, 1, radius).GetID())
+            widget.showSpheresButtonGroup.button(0).click()
+            self.assertFalse(composite.GetForegroundVolumeID())
+
+        # The labelmap is edited: there is a smaller nodule in another position
+        center = (15, -3, 20)
+        edited = self._getDistances(center) <= 3
+        slicer.util.updateVolumeFromArray(labelmap, edited.astype(np.uint16))
+        self._selectStructures(spheres=(15,))
+        widget.runAnalysisButton.click()
+        nodes = logic.getAllSphereLabelmapNodes(volume, 1)
+        self.assertEqual(len(nodes), 3)
+        sphere = slicer.util.arrayFromVolume(logic.getNthSphereLabelmapNode(volume, 1, 15)) != 0
+        self.assertFalse(np.any(sphere & (self._getDistances(center) > 15)))
+        self.assertFalse(np.any(sphere & edited))
+        self.assertGreater(sphere.sum(), 0.75 * np.sum(distances <= 15))
+        self.assertEqual([int(row["VoxelCount"]) for row in self._readReports()[-2:]], [edited.sum(), sphere.sum()])
+
+        # Sphere inside of the nodule
+        slicer.util.updateVolumeFromArray(labelmap, (distances <= 8).astype(np.uint16))
+        self._selectStructures(nodule=False, other="4")
+        logic.printTiming = True
+        widget.runAnalysisButton.click()
+        rows = self._readReports()[-2:]
+        self.assertEqual([(row["CaseId"], row["VoxelCount"]) for row in rows], [("ct_r4_1", "0"), ("ct_r4_1_timing", "")])
+
+    def test_labelValues(self):
+        """ The result does not depend on the value of the label """
+        widget, volume = self._createWidgetWithNodule()
+        distances = self._getDistances()
+        self._selectFeatures("Voxel Count", "Energy", "Mean Intensity")
+        self._selectStructures(spheres=(15,))
+        labels = np.where(self._getDistances((5, -3, 0)) <= 10, 2, 7) * (distances <= 8)
+        for labelmap in (self._createLabelmap(distances <= 8), self._createLabelmap(distances <= 8, label=3),
+                         self._createLabelmap(labels)):
+            widget.noduleLabelmapVolumeSelector.setCurrentNode(labelmap)
+            widget.runAnalysisButton.click()
+        self.assertEqual({kind for kind, text in self.messages}, {"infoDisplay"})
+        rows = [(row["VoxelCount"], row["Energy"], row["MeanIntensity"]) for row in self._readReports()]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[:2], rows[2:4])
+        self.assertEqual(rows[:2], rows[4:])
+        self.assertEqual(rows[0], (str(np.sum(distances <= 8)), str(np.sum(distances <= 8) * 900), "30.0"))
+
+    def test_reports(self):
+        """ The rows describe the analyzed nodule, and the message is displayed only if they were saved """
+        widget, volume = self._createWidgetWithNodule()
+        self._simulateSegmentation()
+        distances = self._getDistances()
+        self._selectFeatures("Voxel Count")
+        self._selectStructures(spheres=(15,))
+        widget.lesionTypeRadioButtonGroup.button(2).click()
+        widget.segmentButton.click()
+        self._finishSegmentation((8 - distances) / 4)
+        widget.distanceLevelSlider.value = 50
+        widget.distanceLevelSlider.sliderReleased()
+
+        widget.addNewNoduleButton.click()
+        self.assertEqual(widget.lesionType, "Unknown")
+        widget.lesionTypeRadioButtonGroup.button(1).click()
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(distances <= 8))
+        widget.nodulesComboBox.currentIndex = 0
+        self.assertEqual(widget.lesionType, "Tumor")
+
+        widget.analyzeAllNodulesCheckbox.setChecked(True)
+        widget.runAnalysisButton.click()
+        self.assertEqual([kind for kind, text in self.messages], ["infoDisplay"])
+        self.assertIn("2 of 2", self.messages[0][1])
+        self.assertEqual([(row["CaseId"], row["NoduleId"], row["SphereRadius"], row["Threshold"], row["LesionType"], row["SeedsLPS"])
+                          for row in self._readReports()],
+                         [("ct_1", "1", "", "0.5", "Tumor", "[[-5.0, 3.0, 10.0]]"),
+                          ("ct_r15_1", "1", "15", "0.5", "Tumor", "[[-5.0, 3.0, 10.0]]"),
+                          ("ct_2", "2", "", "", "Nodule", "[]"), ("ct_r15_2", "2", "15", "", "Nodule", "[]")])
+
+        # The rows can not be saved
+        widget.analyzeAllNodulesCheckbox.setChecked(False)
+        self.messages = []
+
+        def insertRows(rows):
+            raise CaseReportsStorageError("Disk full")
+        widget.reportsWidget.insertRows = insertRows
+        widget.runAnalysisButton.click()
+        del widget.reportsWidget.insertRows
+        self.assertEqual([kind for kind, text in self.messages], ["errorDisplay"])
+        self.assertIn("Disk full", self.messages[0][1])
+        self.assertEqual(len(self._readReports()), 4)
+
+        # The user cancels the process while the sphere is being analyzed. The nodule is saved
+        self.messages = []
+        runAnalysisSphere = widget.runAnalysisSphere
+
+        def cancel(*args):
+            raise StopIteration("Progress cancelled!!!")
+        widget.runAnalysisSphere = cancel
+        widget.runAnalysisButton.click()
+        widget.runAnalysisSphere = runAnalysisSphere
+        self.assertEqual([kind for kind, text in self.messages], ["warningDisplay"])
+        self.assertEqual([row["CaseId"] for row in self._readReports()[4:]], ["ct_1"])
+
+    def test_analysisValidation(self):
+        """ There is a message, and nothing is saved, if something is missing """
+        widget, volume = self._createWidgetWithNodule()
+        distances = self._getDistances()
+        self._selectFeatures("Voxel Count")
+        self._selectStructures()
+
+        def check(text):
+            self.messages = []
+            widget.runAnalysis(widget.currentVolume, widget.currentNoduleIndex)
+            self.assertEqual([kind for kind, message in self.messages], ["warningDisplay"], text)
+            self.assertIn(text, self.messages[0][1])
+            self.assertEqual(self._readReports(), [])
+        check("does not have a labelmap")
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(distances < 0, "empty"))
+        check("empty")
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(distances <= 8))
+        for radius in ("", "abc", "0", "-5", "12.5", "31"):
+            self._selectStructures(other=radius)
+            check("radius")
+        self._selectStructures(nodule=False)
+        check("structure")
+        self._selectStructures(spheres=(15,))
+        self._selectFeatures()
+        check("feature")
+        self._selectFeatures("Mild paraseptal emphysema")
+        check("emphysema labelmap")
+        widget.parenchymaLabelmapSelector.setCurrentNode(self._createLabelmap(distances >= 0, label=2 + 256 * 10))
+        check("regions and types")
+
+        # Valid labelmap for the parenchyma. There is another one with the same name
+        self._createLabelmap(distances >= 0, "parenchyma")
+        parenchyma = self._createLabelmap(distances >= 0, "parenchyma", label=10)
+        parenchyma.SetName("parenchyma")
+        widget.parenchymaLabelmapSelector.setCurrentNode(parenchyma)
+        self.assertTrue(widget.runAnalysis(volume, 1))
+        sphere = self._count(widget.logic.getNthSphereLabelmapNode(volume, 1, 15))
+        self.assertAlmostEqual(float(self._readReports()[-1]["Mildparaseptalemphysema"]), sphere / float(distances.size), 12)
+
+    ########## Storage
+    def test_seedsXML(self):
+        """ Save the seeds and the types of the lesions, and load them again """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        widget.loadSeedsFromXML()
+        self.assertEqual([kind for kind, text in self.messages], ["warningDisplay"])
+        self._addSeed(volume, 1, (1, 2, 3))
+        logic.setLesionType(volume, 1, "Tumor")
+        widget.addNewNoduleButton.click()
+        self._addSeed(volume, 2, (-4, 5, 6))
+        path = widget.saveCurrentSeedsToXML()
+        self.assertTrue(os.path.realpath(path).startswith(os.path.realpath(self.dataFolder)))
+        geometry = GeometryTopologyData.from_xml_file(path)
+        self.assertEqual([(point.description, [float(c) for c in point.coordinate]) for point in geometry.points],
+                         [("1-Tumor", [-5, 3, 10]), ("1-Tumor", [-1, -2, 3]), ("2-Unknown", [4, -5, 6])])
+        while widget.nodulesComboBox.count > 0:
+            widget.removeNoduleButton.click()
+        widget.loadSeedsFromXML()
+        self.assertEqual([(index, logic.getLesionType(volume, index), [coords for pointId, coords in
+                                                                       logic.getSeeds(logic.getNthFiducialsListNode(volume, index))])
+                          for index in logic.getAllNoduleKeys(volume)],
+                         [(1, "Tumor", [list(self.CENTER), [1, 2, 3]]), (2, "Unknown", [[-4, 5, 6]])])
+
+    def test_savedScene(self):
+        """ The nodules are restored with a scene, also if the nodes only have the names of the old versions """
+        widget, volume = self._createWidgetWithNodule()
+        self._simulateSegmentation()
+        distances = self._getDistances()
+        widget.segmentButton.click()
+        self._finishSegmentation((8 - distances) / 4)
+        widget.lesionTypeRadioButtonGroup.button(1).click()
+        widget.addNewNoduleButton.click()
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(distances <= 6, "mine"))
+        path = os.path.join(self.dataFolder, "scene.mrb")
+
+        for isOldScene in (False, True):
+            if isOldScene:
+                # Remove everything that the old versions did not save
+                node = widget.logic.getNthFiducialsListNode(volume, 1)
+                node.RemoveAttribute(widget.logic.REFERENCES_ATTRIBUTE)
+                node.RemoveNodeReferenceIDs(widget.logic.REFERENCE_PREFIX + widget.logic.ALGORITHM_SEGMENTATION)
+                node.RemoveNodeReferenceIDs(widget.logic.REFERENCE_PREFIX + widget.logic.NODULE_LABELMAP)
+                node.RemoveNodeReferenceIDs(widget.logic.REFERENCE_PREFIX + widget.logic.SEGMENTATION_LABELMAP)
+                node.RemoveNodeReferenceIDs(widget.logic.REFERENCE_PREFIX + widget.logic.NODULE_MODEL)
+                shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+                shNode.RemoveItemAttribute(widget.logic.getRootNodulesFolderSubjectHierarchyItem(volume),
+                                           widget.logic.NODULES_FOLDER_ATTRIBUTE)
+            self.assertTrue(slicer.util.saveScene(path))
+            slicer.mrmlScene.Clear(0)
+            self.assertEqual((widget.nodulesComboBox.count, widget.logic.thresholdFilters), (0, {}))
+            slicer.util.loadScene(path)
+            volume = slicer.util.getNode("ct")
+            widget.inputVolumeSelector.setCurrentNode(volume)
+            logic = widget.logic
+            self.assertEqual(logic.getAllNoduleKeys(volume), [1, 2])
+            self.assertEqual(widget.lesionType, "Nodule")
+            self.assertEqual([self._count(logic.getNthNoduleLabelmapNode(volume, i)) for i in (1, 2)],
+                             [np.sum(distances <= 8), np.sum(distances <= 6)])
+            # The threshold can still be modified
+            widget.distanceLevelSlider.value = 100
+            widget.distanceLevelSlider.sliderReleased()
+            self.assertEqual(self._count(logic.getNthNoduleLabelmapNode(volume, 1)), np.sum(distances <= 4))
+            widget.distanceLevelSlider.value = 0
+            widget.distanceLevelSlider.sliderReleased()
+
+    ########## User interface
+    def test_widget(self):
+        """ Enter, exit, scene close and volumes """
+        widget, volume = self._createWidgetWithNodule()
+        interactionNode = slicer.app.applicationLogic().GetInteractionNode()
+        widget.enter()
+        self.assertTrue(widget.noduleSegmentationCollapsibleButton.isVisibleTo(self.panel))
+        self.assertFalse(widget.radiomicsCollapsibleButton.isVisibleTo(self.panel))
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(self._getDistances() <= 8))
+        self.assertTrue(widget.radiomicsCollapsibleButton.isVisibleTo(self.panel))
+        self.assertEqual(widget.mipFrame.styleSheet, "")
+
+        # The placement of seeds and the MIP finish when the user goes to another module
+        slicer.modules.markups.logic().SetActiveList(widget.logic.getNthFiducialsListNode(volume, 1))
+        widget.addSeedButton.click()
+        self.assertEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+        if slicer.app.layoutManager() is not None:
+            widget.enhanceVisualizationCheckbox.setChecked(True)
+            self.assertTrue(widget.mipViewer.isActive)
+        widget.exit()
+        self.assertNotEqual(interactionNode.GetCurrentInteractionMode(), interactionNode.Place)
+        self.assertFalse(widget.mipViewer.isActive)
+        widget.enter()
+
+        # The nodules belong to a volume
+        volume2 = self._createVolume("ct2")
+        widget.inputVolumeSelector.setCurrentNode(volume2)
+        self.assertEqual((widget.nodulesComboBox.count, len(widget.seedCheckboxes)), (0, 0))
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        self.assertEqual((widget.nodulesComboBox.count, len(widget.seedCheckboxes)), (1, 1))
+        widget.inputVolumeSelector.setCurrentNode(None)
+        self.assertEqual((widget.nodulesComboBox.count, len(widget.seedCheckboxes)), (0, 0))
+        self.assertFalse(widget.noduleSegmentationCollapsibleButton.isVisibleTo(self.panel))
+
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        slicer.mrmlScene.Clear(0)
+        self.assertEqual((widget.nodulesComboBox.count, len(widget.seedCheckboxes), widget.currentVolume), (0, 0, None))
+        volume = self._createVolume()
+        widget.inputVolumeSelector.setCurrentNode(volume)
+        widget.addNewNoduleButton.click()
+        self._addSeed(volume, 1, self.CENTER)
+        self.assertEqual((widget.logic.getAllNoduleKeys(volume), len(widget.seedCheckboxes)), ([1], 1))
+
+        # After the cleanup the widget does not follow the scene
+        node = widget.logic.getNthFiducialsListNode(volume, 1)
+        widget.cleanup()
+        self.assertEqual(len(widget.Observations) if hasattr(widget, "Observations") else 0, 0)
+        node.AddControlPointWorld(vtk.vtkVector3d(1, 2, 3))
+        self.assertEqual(len(widget.seedCheckboxes), 1)
+        self.panel.deleteLater()
+        self.widget = None
