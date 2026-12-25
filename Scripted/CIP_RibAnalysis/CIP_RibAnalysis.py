@@ -159,11 +159,19 @@ class CIP_RibAnalysisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.ui.analyzeButton.setText("Analyzing...")
             slicer.app.processEvents()
             
-            self.logic.analyzeRibs(ribSegmentation, ctVolume, outputTable)
+            ribMetrics = self.logic.analyzeRibs(ribSegmentation, ctVolume, outputTable)
             
             self.updateResults()
 
-            slicer.util.infoDisplay("Analysis complete!")
+            message = f"Analysis complete! {len(ribMetrics)} of {len(RIB_STRUCTURE_NAMES)} ribs were measured."
+            singleLevels = self.logic.getSingleSideLevels(ribMetrics)
+            if singleLevels:
+                slicer.util.warningDisplay(
+                    f"{message}\n\nThese levels have only one side, so their values are not the mean of left and "
+                    f"right: {', '.join(singleLevels)}"
+                )
+            else:
+                slicer.util.infoDisplay(message)
             
         except Exception as e:
             slicer.util.errorDisplay(f"Analysis failed: {str(e)}")
@@ -194,6 +202,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         From each segment, volume and mass are extracted and then aggregated via the mean for the levels.
         Then density is computed as mass/volume for each rib level.
         Finally, aggregate metrics for the True/False/Floating rib regions and all ribs combined are computed and added to the results table.
+
+        :return: dictionary (side, level) -> dictionary with the metrics of the rib
         """
         logging.info("Starting rib analysis...")
 
@@ -249,6 +259,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         self._colorRibsByDensity3D(ribSegmentationNode, ribMetrics, ctVolumeNode.GetName())
         self._showRegionDensityChart(ribMetrics, ctVolumeNode.GetName())
         logging.info("Rib analysis complete")
+        return ribMetrics
 
     def _getRibSegmentIds(self, segmentation):
         """Return a dictionary (side, level) -> segment ID with the ribs of the segmentation.
@@ -294,6 +305,11 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
                 if 1 <= level <= 12:
                     return ("L" if sideMatch.group(1) == "left" else "R", level)
         return None
+
+    def getSingleSideLevels(self, ribMetrics):
+        """Return texts with the levels where only one of the sides was measured (ex: ["5 (right)"])"""
+        return [f"{level} ({'left' if side == 'L' else 'right'})" for side, level in sorted(ribMetrics, key=lambda k: k[1])
+                if (('R' if side == 'L' else 'L'), level) not in ribMetrics]
 
     def _ribLabelValue(self, side, level):
         # TotalSegmentator label values: rib left 1..12 -> 92..103, rib right 1..12 -> 104..115.
@@ -409,8 +425,10 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # Show the True Rib Region average density as a 3D corner annotation.
         trueDensities = [m['density'] for m in trueRibs.values()]
         avgDensity = sum(trueDensities) / len(trueDensities)
+        expectedCount = 2 * len(trueLevels)
         self.setAnnotation3D(
-            f"{caseName}\nTrue Rib Region Density: {avgDensity:.4f} g/cm³ (shown in blue)"
+            f"{caseName}\nTrue Rib Region, mean density of {len(trueDensities)} of {expectedCount} ribs: "
+            f"{avgDensity:.4f} g/cm³ (shown in blue)"
         )
 
     def setAnnotation3D(self, text):
@@ -627,13 +645,13 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         densityChartNode = self._buildRegionBarChart(
             regionNames, regionDensities,
             valueColumnName="Density (g/cm³)",
-            chartTitle=f"Rib Region Density - {caseName}",
+            chartTitle=f"Mean Density of the Ribs - {caseName}",
             role="regionDensity",
         )
         massChartNode = self._buildRegionBarChart(
             regionNames, regionMasses,
             valueColumnName="Mass (g)",
-            chartTitle=f"Rib Region Mass - {caseName}",
+            chartTitle=f"Mean Mass per Rib - {caseName}",
             role="regionMass",
         )
 
@@ -661,6 +679,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         """Populate the output table with one row per rib LEVEL (1-12), averaging
         Left and Right together, plus aggregate rows for the True/False/Floating
         rib regions and an ALL RIBS totals row.
+        The column "Values" tells if the volume and the mass of the row are the average of its ribs or their
+        total, and "Ribs" how many ribs were measured, of the ones that the row should have.
         """
         table = tableNode.GetTable()
         table.RemoveAllColumns()
@@ -670,6 +690,10 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         labelCol.SetName("TS Label")
         ribCol = vtk.vtkStringArray()
         ribCol.SetName("Rib")
+        valuesCol = vtk.vtkStringArray()
+        valuesCol.SetName("Values")
+        countCol = vtk.vtkStringArray()
+        countCol.SetName("Ribs")
         volCol = vtk.vtkFloatArray()
         volCol.SetName("Volume (cm³)")
         huCol = vtk.vtkFloatArray()
@@ -679,9 +703,11 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         massCol = vtk.vtkFloatArray()
         massCol.SetName("Mass (g)")
 
-        def addRow(label, rib, metrics):
-            labelCol.InsertNextValue(label)    
+        def addRow(label, rib, values, count, expectedCount, metrics):
+            labelCol.InsertNextValue(label)
             ribCol.InsertNextValue(rib)
+            valuesCol.InsertNextValue(values)
+            countCol.InsertNextValue(f"{count} of {expectedCount}")
             volCol.InsertNextValue(metrics['volume_cm3'])
             huCol.InsertNextValue(metrics['mean_hu'])
             densCol.InsertNextValue(metrics['density'])
@@ -690,7 +716,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         # Per-level rows: levels 1..12, averaging Left and Right together (simple,
         # unweighted mean of the two sides -- same approach as _aggregateSimpleAverage).
         # If only one side is present for a level, that side's value is used as-is
-        # (an "average" of one value is just that value).
+        # (an "average" of one value is just that value), and the row says which side it is.
         for level in range(1, 13):
             sidesPresent = [
                 ribMetrics[key] for key in (('L', level), ('R', level)) if key in ribMetrics
@@ -702,7 +728,11 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             # TS Label has no single value once both sides are merged; show both,
             # e.g. "95 / 107", so the row is still traceable to the TotalSegmentator IDs.
             tsLabels = "/".join(str(m['ts_label']) for m in sidesPresent)
-            addRow(tsLabels, f"Rib Level {level}", levelMetrics)
+            if len(sidesPresent) == 2:
+                values = "Mean of left and right"
+            else:
+                values = "Left only" if sidesPresent[0]['side'] == 'L' else "Right only"
+            addRow(tsLabels, f"Rib Level {level}", values, len(sidesPresent), 2, levelMetrics)
 
         # Regional aggregate rows (True/False/Floating). Each row averages across
         # every rib in that region -- all levels in the range, both left and right
@@ -714,13 +744,17 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             subset = [m for (side, level), m in ribMetrics.items() if level in levels]
             if not subset:
                 continue
-            addRow("", f"{regionName} (avg)", self._aggregateSimpleAverage(subset))
+            addRow("", f"{regionName} (avg)", "Mean per rib", len(subset), 2 * len(levels),
+                   self._aggregateSimpleAverage(subset))
 
-        # Grand totals row across all ribs.
-        addRow("", "ALL RIBS", self._aggregate(list(ribMetrics.values())))
+        # Grand totals row across all ribs, including the level 1, which is not in any region.
+        addRow("", "ALL RIBS (total)", "Total", len(ribMetrics), len(RIB_STRUCTURE_NAMES),
+               self._aggregate(list(ribMetrics.values())))
 
         table.AddColumn(labelCol)
         table.AddColumn(ribCol)
+        table.AddColumn(valuesCol)
+        table.AddColumn(countCol)
         table.AddColumn(huCol)
         table.AddColumn(massCol)
         table.AddColumn(volCol)
