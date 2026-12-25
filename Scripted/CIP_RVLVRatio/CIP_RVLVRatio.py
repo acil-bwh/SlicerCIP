@@ -378,6 +378,8 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         """
         # Get the default coordinates of the ruler
         rv1, rv2, pa1, pa2 = self.logic.getDefaultCoords(volumeId)
+        # The zoom always starts from the whole slice, so that it does not depend on the number of times that the button is clicked
+        slicer.app.layoutManager().sliceWidget('Red').sliceLogic().FitSliceToAll()
         # Set the display in the right slice
         self.moveRedWindowToSlice(rv1[2])
 
@@ -503,7 +505,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         self.rvTextBox.setText("")
         self.lvTextBox.setText("")
         self.ratioTextBox.setText("")
-        self.ratioTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
+        self.ratioTextBox.setStyleSheet("")
 
         volumeId = self.volumeSelector.currentNodeID
         # if volumeId not in self.logic.currentVolumesLoaded:
@@ -531,6 +533,10 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
                         self.ratioTextBox.setStyleSheet(st)
                 except Exception:
                     Util.print_last_exception()
+
+        # The numbers are longer than the boxes. Display the first digits
+        for textBox in (self.rvTextBox, self.lvTextBox, self.ratioTextBox):
+            textBox.setCursorPosition(0)
 
     def showUnselectedVolumeWarningMessage(self):
         slicer.util.warningDisplay('Please select a volume', windowTitle='Select a volume')

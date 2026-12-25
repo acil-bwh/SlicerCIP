@@ -159,7 +159,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         # Green Slice Button
         #
         self.greenViewButton = qt.QToolButton()
-        self.greenViewButton.toolTip = "Yellow slice only."
+        self.greenViewButton.toolTip = "Green slice only."
         self.greenViewButton.setToolButtonStyle(3)
         self.greenViewButton.enabled = True
         self.greenViewButton.setFixedSize(60, 43)
@@ -308,8 +308,8 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.activateShortcutButton.text = "Ctrl-X Shortcut"
         self.activateShortcutButton.toolTip = "Activate automatic rulers selection using the Ctrl-X shortcut " \
                                               "in this order: airway long, airway short, vessel long, vessel short. " \
-                                              "Once all rulers are placed, a new Ctrl-X will save results and remove " \
-                                              "the rulers. To deactivate the shortcut, press the button again."
+                                              "Once all rulers are placed, a new Ctrl-X will start a new set " \
+                                              "of rulers. To deactivate the shortcut, press the button again."
         self.activateShortcutButton.setIcon(qt.QIcon("{0}/shortcut.png".format(SlicerUtil.CIP_ICON_DIR)))
         self.activateShortcutButton.setIconSize(qt.QSize(20, 20))
         self.activateShortcutButton.setCheckable(True)
@@ -576,7 +576,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             self.showUnselectedVolumeWarningMessage()
             return
 
-        button.setStyleSheet("background-color: rgb(255,255,200); font-weight:bold")
+        button.setStyleSheet("background-color: rgb(255,255,200); color: black; font-weight:bold")
         self.activeRuler = rulerType
         self.__displayVolume__(volumeId)
         # Do not keep the rulers that were not finished
@@ -614,7 +614,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.airwayMeanTextBox.setText("")
         self.vesselMeanTextBox.setText("")
         self.ratioMeanTextBox.setText("")
-        self.ratioMeanTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
+        self.ratioMeanTextBox.setStyleSheet("")
 
         volumeId = self.volumeSelector.currentNodeID
 
@@ -772,10 +772,10 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
         self.refreshTextboxes()
 
     def resetAVButtonsColor(self):
-        self.placeLongAirwayRulerButton.setStyleSheet("background-color: white; font-weight:bold")
-        self.placeShortAirwayRulerButton.setStyleSheet("background-color: white; font-weight:bold")
-        self.placeLongVesselRulerButton.setStyleSheet("background-color: white; font-weight:bold")
-        self.placeShortVesselRulerButton.setStyleSheet("background-color: white; font-weight:bold")
+        self.placeLongAirwayRulerButton.setStyleSheet("font-weight:bold")
+        self.placeShortAirwayRulerButton.setStyleSheet("font-weight:bold")
+        self.placeLongVesselRulerButton.setStyleSheet("font-weight:bold")
+        self.placeShortVesselRulerButton.setStyleSheet("font-weight:bold")
 
     def onPlaceLongAirwayRulerClicked(self):
         self.startRulerPlacement('AL', self.placeLongAirwayRulerButton)

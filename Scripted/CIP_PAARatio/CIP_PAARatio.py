@@ -383,6 +383,8 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
         """
         # Get the default coordinates of the ruler
         aorta1, aorta2, pa1, pa2 = self.logic.getDefaultCoords(volumeId)
+        # The zoom always starts from the whole slice, so that it does not depend on the number of times that the button is clicked
+        slicer.app.layoutManager().sliceWidget('Red').sliceLogic().FitSliceToAll()
         # Set the display in the right slice
         self.moveRedWindowToSlice(aorta1[2])
 
@@ -508,7 +510,7 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
         self.aortaTextBox.setText("")
         self.paTextBox.setText("")
         self.ratioTextBox.setText("")
-        self.ratioTextBox.setStyleSheet(" QLineEdit { background-color: white; color: black}");
+        self.ratioTextBox.setStyleSheet("")
 
         volumeId = self.volumeSelector.currentNodeID
         # if volumeId not in self.logic.currentVolumesLoaded:
@@ -539,6 +541,10 @@ class CIP_PAARatioWidget(ScriptedLoadableModuleWidget):
                         self.logic.changeActiveRulersColor(volumeId, self.logic.defaultWarningColor)
                 except Exception:
                     Util.print_last_exception()
+
+        # The numbers are longer than the boxes. Display the first digits
+        for textBox in (self.aortaTextBox, self.paTextBox, self.ratioTextBox):
+            textBox.setCursorPosition(0)
 
     def showUnselectedVolumeWarningMessage(self):
         slicer.util.warningDisplay('Please select a volume', windowTitle='Select a volume')
