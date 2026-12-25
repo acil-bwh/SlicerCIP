@@ -52,6 +52,8 @@ class BodyCompositionParameters(object):
     DEFAULT_TOOL = 10  # Default Tool Effect (PaintEffect or RectangleEffect). The panel selects the equivalent tool of the Segment Editor
     DEFAULT_RADIUS = 11  # Default radius (mm) for the PaintEffect
 
+    # KNOWN ISSUE (see Docs/KnownIssues.md): the preprocessing (closing) of the subcutaneous fat is applied to the left side but not to
+    # the right one, so only the left side has a "(non lean)" row in the results
     allowedCombinations = \
         (("UNDEFINED", "UNDEFINEDTYPE", 0, 0, 0, -INF, INF, -INF, INF, 0, "PaintEffect", 8),
          ("ABDOMEN", "VISCERALFAT", 0.1, 0.39, 0.79, -250, 50, 1300, -550, 0, "PaintEffect", 8),
