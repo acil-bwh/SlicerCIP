@@ -2134,28 +2134,56 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             # Place it correctly in the hierarchy
             self.setNthAlgorithmSegmentationNode(inputVolume, noduleIndex, cliOutputScalarNode)
 
-        # The point that was being placed is not a seed
         fiducialsNode = self.getNthFiducialsListNode(inputVolume, noduleIndex)
-        for i in reversed(range(fiducialsNode.GetNumberOfControlPoints())):
-            if fiducialsNode.GetNthControlPointPositionStatus(i) != slicer.vtkMRMLMarkupsNode.PositionDefined:
-                fiducialsNode.RemoveNthControlPoint(i)
+        seedsNode = self.__createCLISeedsNode__(inputVolume, fiducialsNode)
 
         parameters = {}
         parameters["inputImage"] = inputVolumeID
         parameters["outputLevelSet"] = cliOutputScalarNode
-        parameters["seedsFiducials"] = fiducialsNode
+        parameters["seedsFiducials"] = seedsNode
         parameters["maximumRadius"] = maximumRadius
         parameters["fullSizeOutput"] = True
         parameters["partSolid"] = partSolid
 
         result = slicer.cli.run(module, None, parameters)
         self.__cliNode__ = result
+        # The program can read the seeds until it finishes, even if it was cancelled
+        result.AddObserver("ModifiedEvent", lambda caller, event: self.__removeCLISeedsNode__(caller, seedsNode))
         # Observe the state of the process
         self.__cliObserver__ = result.AddObserver("ModifiedEvent",
                                                   lambda caller, event: self.__onNoduleSegmentationCLIStateUpdated__(
                                                       caller, inputVolume, noduleIndex, fiducialsNode,
                                                       onCLISegmentationFinishedCallback, onCLISegmentationFailedCallback))
         return result
+
+    def __createCLISeedsNode__(self, vtkMRMLScalarVolumeNode, fiducialsNode):
+        """ Create a temporary list with the seeds of a nodule in the coordinate system of the volume, because the program does not
+        know the transform of the volume. The point that the user is placing is not included
+        @param fiducialsNode: seeds of the nodule
+        @return: vtkMRMLMarkupsFiducialNode
+        """
+        seedsNode = slicer.mrmlScene.CreateNodeByClass("vtkMRMLMarkupsFiducialNode")
+        seedsNode.UnRegister(None)
+        seedsNode.SetName(fiducialsNode.GetName())
+        seedsNode.SetHideFromEditors(True)
+        seedsNode.SetSaveWithScene(False)
+        # Slicer activates the lists that are added to the scene, but the next seed has to be placed in the list of the user
+        selectionNode = slicer.app.applicationLogic().GetSelectionNode()
+        activeID, activeClassName = selectionNode.GetActivePlaceNodeID(), selectionNode.GetActivePlaceNodeClassName()
+        slicer.mrmlScene.AddNode(seedsNode)
+        selectionNode.SetReferenceActivePlaceNodeClassName(activeClassName)
+        selectionNode.SetReferenceActivePlaceNodeID(activeID)
+        for pointId, coords in self.getSeeds(fiducialsNode):
+            position = [0.0, 0.0, 0.0]
+            vtkMRMLScalarVolumeNode.TransformPointFromWorld(coords, position)
+            seedsNode.AddControlPoint(position)
+        return seedsNode
+
+    def __removeCLISeedsNode__(self, cliNode, seedsNode):
+        """ Remove the temporary list of seeds when the program has finished """
+        if cliNode.GetStatus() in (cliNode.Completed, cliNode.CompletedWithErrors, cliNode.Cancelled) \
+                and seedsNode.GetScene() is not None:
+            seedsNode.GetScene().RemoveNode(seedsNode)
 
     def stopSegmentation(self):
         """ Cancel the segmentation that is running, if any. Its result will be ignored """
@@ -2320,6 +2348,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         # Exclude the nodule
         array[labelmapArray != 0] = 0
         slicer.util.arrayFromVolumeModified(newSphereLabelmap)
+        # The labelmap selected by the user could not have the transform of the volume
+        newSphereLabelmap.SetAndObserveTransformNodeID(vtkMRMLScalarVolumeNode.GetTransformNodeID())
         # Save the result
         self.setNthSphereLabelmapNode(vtkMRMLScalarVolumeNode, noduleIndex, newSphereLabelmap, radius)
         return array
@@ -2518,6 +2548,9 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             self.setNthNoduleModelNode(vtkMRMLScalarVolumeNode, noduleIndex, model)
         else:
             model.SetPolyDataConnection(self.modelTransformFilters[key].GetOutputPort())
+        # The voxels are the ones of the volume, so they are also moved by its transform
+        for node in (cliOutputScalarNode, labelmap, model):
+            node.SetAndObserveTransformNodeID(vtkMRMLScalarVolumeNode.GetTransformNodeID())
         return labelmap, model
 
     def __invalidateDistances__(self, vtkMRMLScalarVolumeNode, noduleIndex):
@@ -2663,6 +2696,11 @@ class CIP_LesionModelTest(ScriptedLoadableModuleTest):
             return cliNode
         self._replace(slicer.cli, "run", run)
         self.widget.refreshGUI()
+
+    def _getCLISeeds(self, parameters):
+        """ Coordinates that the program receives. They are the ones of the node, without its transform """
+        node = parameters["seedsFiducials"]
+        return [tuple(round(x, 3) for x in node.GetNthControlPointPosition(i)) for i in range(node.GetNumberOfControlPoints())]
 
     def _finishSegmentation(self, levelSet, matrix=None, status=slicer.vtkMRMLCommandLineModuleNode.Completed):
         """ Finish the last execution of the program
@@ -2889,8 +2927,9 @@ class CIP_LesionModelTest(ScriptedLoadableModuleTest):
         module, parameters, cliNode = self.cliCalls[-1]
         self.assertEqual((module, parameters["inputImage"], parameters["maximumRadius"], parameters["partSolid"],
                           parameters["fullSizeOutput"]), (logic.SEGMENTATION_CLI, volume.GetID(), 25, True, True))
-        self.assertIs(parameters["seedsFiducials"], logic.getNthFiducialsListNode(volume, 1))
+        self.assertEqual(self._getCLISeeds(parameters), [self.CENTER])
         self._finishSegmentation((8 - distances) / 4)
+        self.assertIsNone(parameters["seedsFiducials"].GetScene())
         labelmap = logic.getNthNoduleLabelmapNode(volume, 1)
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), distances <= 8)
         self.assertIs(widget.noduleLabelmapVolumeSelector.currentNode(), labelmap)
@@ -2989,6 +3028,69 @@ class CIP_LesionModelTest(ScriptedLoadableModuleTest):
         widget.runAnalysisButton.click()
         self.assertEqual([kind for kind, text in self.messages], ["warningDisplay"])
         self.assertEqual(len(self._readReports()), 1)
+
+    def test_transformedVolume(self):
+        """ The program reads the volume without its transform (Slicer adds one to the CTs with variable slice spacing), so it needs the
+        seeds in the same coordinates. The results are displayed over the volume """
+        widget, volume = self._createWidgetWithNodule()
+        logic = widget.logic
+        distances = self._getDistances()
+        self._simulateSegmentation()
+        self._selectFeatures("Voxel Count", "Mean Intensity")
+        self._selectStructures(spheres=(15,))
+        linear = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        matrix = vtk.vtkMatrix4x4()
+        for i, value in enumerate((25, -10, 15)):
+            matrix.SetElement(i, 3, value)
+        linear.SetMatrixTransformToParent(matrix)
+        # Displacement of 25 mm in S for the whole volume
+        image = vtk.vtkImageData()
+        image.SetDimensions(5, 5, 5)
+        image.SetSpacing(100, 100, 100)
+        image.SetOrigin(-200, -200, -200)
+        image.AllocateScalars(vtk.VTK_DOUBLE, 3)
+        for component, value in enumerate((0, 0, 25)):
+            image.GetPointData().GetScalars().FillComponent(component, value)
+        displacement = slicer.vtkOrientedGridTransform()
+        displacement.SetDisplacementGridData(image)
+        grid = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLGridTransformNode")
+        grid.SetAndObserveTransformToParent(displacement)
+
+        numberOfLists = len(slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode"))
+        fiducialsNode = logic.getNthFiducialsListNode(volume, 1)
+        for transform, center in ((linear, (30, -13, 25)), (grid, (5, -3, 35)), (None, self.CENTER)):
+            volume.SetAndObserveTransformNodeID(transform.GetID() if transform is not None else None)
+            fiducialsNode.SetNthControlPointPositionWorld(0, vtk.vtkVector3d(*center))
+            widget.segmentButton.click()
+            np.testing.assert_allclose(self._getCLISeeds(self.cliCalls[-1][1]), [self.CENTER], atol=0.01)
+            self._finishSegmentation((8 - distances) / 4)
+            # The list of the user is the only one that remains, and it was not modified
+            self.assertEqual(len(slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode")), numberOfLists)
+            np.testing.assert_allclose(logic.getSeeds(fiducialsNode)[0][1], center, atol=0.01)
+            # The next seed will be placed in that list
+            self.assertEqual(slicer.app.applicationLogic().GetSelectionNode().GetActivePlaceNodeID(), fiducialsNode.GetID())
+            bounds = [0.0] * 6
+            logic.getNthNoduleModelNode(volume, 1).GetRASBounds(bounds)
+            np.testing.assert_allclose(bounds, [x + d for x in center for d in (-8, 8)], atol=0.05)
+            widget.runAnalysisButton.click()
+            row = self._readReports()[-2]
+            self.assertEqual((int(row["VoxelCount"]), float(row["MeanIntensity"])), (np.sum(distances <= 8), 30))
+            for node in (logic.getNthAlgorithmSegmentationNode(volume, 1), logic.getNthNoduleLabelmapNode(volume, 1),
+                         logic.getNthSphereLabelmapNode(volume, 1, 15)):
+                self.assertIs(node.GetParentTransformNode(), transform)
+
+        # The sphere of a labelmap that does not have the transform
+        volume.SetAndObserveTransformNodeID(linear.GetID())
+        widget.noduleLabelmapVolumeSelector.setCurrentNode(self._createLabelmap(distances <= 8))
+        widget.runAnalysisButton.click()
+        self.assertIs(logic.getNthSphereLabelmapNode(volume, 1, 15).GetParentTransformNode(), linear)
+
+        # The temporary seeds are also removed when the process is cancelled
+        widget.segmentButton.click()
+        cliNode = self.cliCalls[-1][2]
+        logic.stopSegmentation()
+        cliNode.SetStatus(cliNode.Cancelled)
+        self.assertEqual(len(slicer.util.getNodesByClass("vtkMRMLMarkupsFiducialNode")), numberOfLists)
 
     ########## Analysis
     def test_spheres(self):
