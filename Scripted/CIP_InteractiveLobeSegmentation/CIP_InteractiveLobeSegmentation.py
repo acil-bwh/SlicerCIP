@@ -82,7 +82,6 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
         #
         self.CTSelector = slicer.qMRMLNodeComboBox()
         self.CTSelector.nodeTypes = (("vtkMRMLScalarVolumeNode"), "")
-        self.CTSelector.addAttribute("vtkMRMLScalarVolumeNode", "LabelMap", 0)
         self.CTSelector.selectNodeUponCreation = False
         self.CTSelector.addEnabled = False
         self.CTSelector.removeEnabled = False
