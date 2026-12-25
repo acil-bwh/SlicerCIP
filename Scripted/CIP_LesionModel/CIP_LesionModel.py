@@ -236,7 +236,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addNewNoduleButton = ctk.ctkPushButton()
         self.addNewNoduleButton.text = "New nodule"
         self.addNewNoduleButton.toolTip = "Add a new nodule"
-        self.addNewNoduleButton.setIcon(SlicerUtil.getIcon("Plus.png"))
+        self.addNewNoduleButton.setIcon(SlicerUtil.getIcon("plus.png"))
         self.addNewNoduleButton.setIconSize(qt.QSize(16, 16))
         self.addNewNoduleButton.setStyleSheet("font-weight:bold; font-size:12px; color: white; background-color:#274EE2;")
         self.noduleSegmentationLayout.addWidget(self.addNewNoduleButton, row, 2)
