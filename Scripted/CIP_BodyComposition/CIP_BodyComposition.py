@@ -77,6 +77,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.closedStates = {}          # State of the segmentations that are not being edited, to know if they are modified in another module
         self.labelmapStates = {}        # Labelmap of each segmentation and its modification time when both had the same contents
         self.isExporting = False        # The labelmap is being modified by this module
+        self.isSceneBeingAdded = False  # A scene is being added to the current one
+        self.segmentationBeforeImport = None    # Segmentation that was being edited when the scene started to be added
         self.labelMapSlices = {}  # Dict. with the slices that contain data for each label in a label map volume
 
         # Create the appropiate color maps for each type of segmentation
@@ -271,6 +273,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         # Timers to handle all the changes that are done together only once
         self.checkTimer = self.__createTimer__(0, self.__onCheckTimer__)
         self.labelmapTimer = self.__createTimer__(1000, self.updateLabelmap)
+        self.importTimer = self.__createTimer__(0, self.__onSceneAdded__)
+        self.selectionLostTimer = self.__createTimer__(0, self.__onSelectionLost__)
 
         # Connections
         # Recall: we are not connecting here typeComboBox because its items will be loaded dynamically in "__loadTypesComboBox__" method
@@ -286,6 +290,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         self.reportsWidget.addObservable(self.reportsWidget.EVENT_SAVE_BUTTON_CLICKED, self.onSaveReport)
 
         self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndCloseEvent, self.__onSceneClosed__)
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.StartImportEvent, self.__onStartImport__)
+        self.addObserver(slicer.mrmlScene, slicer.vtkMRMLScene.EndImportEvent, self.__onEndImport__)
 
         self.__linkViews__()
         self.refreshGUI()
@@ -316,6 +322,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         """Method that is invoked when we switch to the module in slicer user interface"""
         if self.isActive:
             return
+        if self.importTimer.isActive():
+            self.__onSceneAdded__()
         self.isActive = True
         self.editor.enter()
         # Listen for new volumes and for changes in the volume that the user is watching
@@ -335,6 +343,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
         """Method that is invoked when the user leaves the module"""
         if not self.isActive:
             return
+        if self.importTimer.isActive():
+            self.__onSceneAdded__()
         self.isActive = False
         self.checkTimer.stop()
         self.removeObserver(slicer.mrmlScene, slicer.vtkMRMLScene.NodeAddedEvent, self.__onNodeAdded__)
@@ -347,8 +357,8 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
     def cleanup(self):
         """The module will not be used any more"""
         self.exit()
-        self.checkTimer.stop()
-        self.labelmapTimer.stop()
+        for timer in (self.checkTimer, self.labelmapTimer, self.importTimer, self.selectionLostTimer):
+            timer.stop()
         self.volumeSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onVolumeSelected)
         self.labelmapSelector.disconnect("currentNodeChanged(vtkMRMLNode*)", self.onLabelmapSelected)
         self.removeObservers()
@@ -1040,8 +1050,39 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             self.checkTimer.start()
 
     def __onCheckTimer__(self):
-        if self.isActive and not slicer.mrmlScene.IsBatchProcessing():
+        # When a scene is being added, it will be called again at the end
+        if self.isActive and not slicer.mrmlScene.IsBatchProcessing() and not self.isSceneBeingAdded:
             self.checkVolumes()
+
+    def __onStartImport__(self, caller, event):
+        """A scene is going to be added to the current one"""
+        self.isSceneBeingAdded = True
+        self.segmentationBeforeImport = self.getCurrentSegmentationNode()
+
+    def __onEndImport__(self, caller, event):
+        """The scene was added, but the selectors and the editor may be updating their lists of nodes. Continue when they finish"""
+        self.importTimer.start()
+
+    def __onSceneAdded__(self):
+        """A scene was added to the current one. The selectors and the editor lose their nodes, so continue with the same ones"""
+        if slicer.mrmlScene.IsImporting():
+            # It will be called again
+            return
+        self.importTimer.stop()
+        self.isSceneBeingAdded = False
+        segmentationNode, self.segmentationBeforeImport = self.segmentationBeforeImport, None
+        volumeNode = self.getCurrentGrayscaleNode()
+        if volumeNode is not None:
+            if segmentationNode is not None and segmentationNode.GetScene() is not None and self.editor.segmentationNode != segmentationNode:
+                self.editor.editSegmentation(segmentationNode)
+                self.__setStructureProperties__()
+            if self.isActive and SlicerUtil.getFirstActiveVolumeId() is None:
+                # The views lose the volume too
+                SlicerUtil.displayBackgroundVolume(volumeNode.GetID())
+        if self.isActive:
+            self.checkVolumes()
+        else:
+            self.refreshGUI()
 
     def __onSegmentationModified__(self, caller, event):
         """The user painted something. The labelmap will be updated when there are no more changes during a while"""
@@ -1061,12 +1102,23 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
 
     def onVolumeSelected(self, node):
         """Event when a CT volume is selected"""
-        if not self.updatingGUI and not slicer.mrmlScene.IsClosing():
+        if self.updatingGUI or self.isSceneBeingAdded or slicer.mrmlScene.IsClosing():
+            return
+        if node is None:
+            # The selector may be updating its list of nodes. Slicer crashes if a node is removed before it finishes, so do it later
+            self.selectionLostTimer.start()
+        else:
             self.setCurrentGrayscaleNode(node)
+
+    def __onSelectionLost__(self):
+        """There was not any CT volume selected"""
+        if self.volumeSelector.currentNode() is None and not self.isSceneBeingAdded:
+            self.setCurrentGrayscaleNode(None)
 
     def onLabelmapSelected(self, node):
         """Event when a labelmap is selected"""
-        if not self.updatingGUI and not slicer.mrmlScene.IsClosing() and self.getCurrentSegmentationNode() is not None \
+        if not self.updatingGUI and not self.isSceneBeingAdded and not slicer.mrmlScene.IsClosing() \
+                and self.getCurrentSegmentationNode() is not None \
                 and node != self.getCurrentLabelMapNode():
             self.setCurrentLabelMapNode(node)
 
@@ -2369,3 +2421,78 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         labelmap = self.widget.updateLabelmap()
         self.assertEqual(labelmap, slicer.util.getNode("ct_interactiveBodyComposition"))
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.PARAVERTEBRAL_MUSCLE)
+
+    def test_addScene(self):
+        """ Add a scene to the current one. Slicer does not crash, and the user continues with the same volume and the same structures """
+        if not self._openModule():
+            return
+        self._showVolume(self._createCT("other"))
+        scene = os.path.join(self.folder, "scene.mrb")
+        slicer.util.selectModule("Data")
+        self.assertTrue(slicer.util.saveScene(scene))
+        slicer.mrmlScene.Clear(0)
+        slicer.app.processEvents()
+
+        # The first volume of the list is not the one that is being edited
+        self._createCT("first")
+        ct = self._createCT()
+        self._showVolume(ct)
+        slicer.util.selectModule("CIP_BodyComposition")
+        editor, mask = self.widget.editor, np.zeros((5, 40, 40), bool)
+
+        def addScene():
+            segmentation = editor.segmentationNode
+            slicer.util.loadScene(scene)
+            slicer.app.processEvents()
+            self.assertEqual((self.widget.volumeSelector.currentNode(), self.widget.getCurrentGrayscaleNode()), (ct, ct))
+            self.assertEqual(self.widget.getCurrentSegmentationNode(), segmentation)
+            self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLSegmentationNode"), 1)
+            self.assertEqual(slicer.app.layoutManager().sliceWidget("Red").mrmlSliceCompositeNode().GetBackgroundVolumeID(), ct.GetID())
+
+        # Nothing has been painted
+        for i in range(2):
+            addScene()
+        self.assertFalse(self.widget.isLabelmapOutdated)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLLabelMapVolumeNode"), 0)
+
+        # There are structures that have not been copied to the labelmap yet
+        self._selectStructure("LEFT", "PECTORALISMAJOR")
+        mask[1, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        for i in range(3):
+            addScene()
+            self.assertEqual((editor.currentLabel, editor.widget.activeEffect().name), (self.LEFT_PECTORALIS_MAJOR, "Paint"))
+        self.widget.analysisButton.click()
+        labelmap = self.widget.getCurrentLabelMapNode()
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LEFT_PECTORALIS_MAJOR)
+
+        # The structures are in the labelmap. The results are still valid
+        for i in range(2):
+            addScene()
+            self.assertEqual((self.widget.getCurrentLabelMapNode(), self.widget.labelmapSelector.currentNode()), (labelmap, labelmap))
+            self.assertIsNotNone(self.widget.lastAnalysisResults)
+        mask[2, 10:15, 10:15] = True
+        self._addToSegment(mask)
+        self.assertIsNone(self.widget.lastAnalysisResults)
+        self.assertEqual(self.widget.updateLabelmap(), labelmap)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LEFT_PECTORALIS_MAJOR)
+
+        # The user is in another module
+        segmentation = editor.segmentationNode
+        slicer.util.selectModule("Data")
+        slicer.util.loadScene(scene)
+        slicer.app.processEvents()
+        self._showVolume(ct)
+        slicer.util.selectModule("CIP_BodyComposition")
+        self.assertEqual((self.widget.getCurrentGrayscaleNode(), self.widget.getCurrentSegmentationNode()), (ct, segmentation))
+        self.assertEqual(self.widget.updateLabelmap(), labelmap)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LEFT_PECTORALIS_MAJOR)
+
+        # The user can still select another volume, or none
+        self.widget.volumeSelector.setCurrentNode(slicer.util.getNode("first"))
+        slicer.app.processEvents()
+        self.assertEqual(self.widget.getCurrentGrayscaleNode(), slicer.util.getNode("first"))
+        self.widget.volumeSelector.setCurrentNode(None)
+        slicer.app.processEvents()
+        self.assertIsNone(self.widget.getCurrentGrayscaleNode())
+        self.assertFalse(self.widget.analysisButton.enabled)
