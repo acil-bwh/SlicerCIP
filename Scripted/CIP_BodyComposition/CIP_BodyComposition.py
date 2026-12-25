@@ -441,7 +441,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             return None
         name = volumeNode.GetName() + self.labelmapNodeNameExtension
         nodes = [node for node in slicer.util.getNodesByClass("vtkMRMLLabelMapVolumeNode") if node.GetName() == name]
-        if len(nodes) != 1 or slicer.modules.volumes.logic().CheckForLabelVolumeValidity(volumeNode, nodes[0]):
+        if len(nodes) != 1 or LabelmapSegmentEditor.checkLabelmapGeometry(volumeNode, nodes[0]):
             return None
         return nodes[0]
 
@@ -460,8 +460,7 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
             if segmentationNode is None:
                 self.setCurrentLabelMapNode(self.__findLabelmap__(node))
             else:
-                self.editor.widget.setSegmentationNode(segmentationNode)
-                self.editor.widget.setSourceVolumeNode(node)
+                self.editor.editSegmentation(segmentationNode)
                 self.__initSegmentation__()
                 # It could have been modified in another module
                 self.isLabelmapOutdated = True
@@ -521,14 +520,14 @@ class CIP_BodyCompositionWidget(ScriptedLoadableModuleWidget, VTKObservationMixi
                 segmentationNode.GetDisplayNode().SetVisibility(False)
 
     def updateLabelmap(self):
-        """Copy the segmentation to the labelmap if it was modified
+        """Copy the segmentation to the labelmap if it was modified, or if the volume was moved
         :return: labelmap node (None if nothing has been painted)"""
         self.labelmapTimer.stop()
         segmentationNode = self.getCurrentSegmentationNode()
         if segmentationNode is None:
             return None
         labelmapNode = self.getCurrentLabelMapNode()
-        if self.isLabelmapOutdated:
+        if self.isLabelmapOutdated or (labelmapNode is not None and not self.editor.hasVolumeGeometry(labelmapNode)):
             try:
                 exportedNode = self.editor.exportLabelmap(labelmapNode)
             except ValueError as ex:
@@ -1705,6 +1704,53 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         self._selectStructure("UNDEFINED", "UNDEFINEDTYPE")
         self.assertIsNone(editor.widget.activeEffect())
         self.assertIsNone(editor.currentLabel)
+
+    def _createTransform(self):
+        """ Transform that moves the CT completely out of its original position """
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        node.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(
+            np.array([[0, -1, 0, 500], [1, 0, 0, 20], [0, 0, 1, 7], [0, 0, 0, 1]], float)))
+        return node
+
+    def test_transformedVolume(self):
+        """ The structures and the results are the same when the CT has a transform, or when it is added after painting """
+        if not self._openModule():
+            return
+        mask = np.zeros((5, 40, 40), bool)
+        mask[1:3, 10:15, 10:15] = True
+        for isTransformedBefore in (False, True):
+            slicer.mrmlScene.Clear(0)
+            slicer.app.processEvents()
+            ct, transform = self._createCT(), self._createTransform()
+            if isTransformedBefore:
+                ct.SetAndObserveTransformNodeID(transform.GetID())
+            self._showVolume(ct)
+            self._selectStructure("LEFT", "PECTORALISMAJOR")
+            self._addToSegment(mask)
+            labelmap = self.widget.updateLabelmap()
+            ct.SetAndObserveTransformNodeID(transform.GetID())
+            for transformID in (transform.GetID(), None):
+                self.widget.analysisButton.click()
+                self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+                self.assertEqual(labelmap.GetTransformNodeID(), transformID)
+                np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LEFT_PECTORALIS_MAJOR)
+                self._checkStat(self._getStats(self.widget.lastAnalysisResults, self.LEFT_PECTORALIS_MAJOR)[0],
+                                50, 15, 40, 40, 40, 0, 40, 2)
+                ct.HardenTransform()
+
+        # The labelmap of the CT is found although the CT has a transform, because the files do not have it
+        path = os.path.join(self.folder, "ct_interactiveBodyComposition.nrrd")
+        labelmap = self._createVolume((mask * self.LIVER).astype(np.int16), "saved", "vtkMRMLLabelMapVolumeNode")
+        slicer.util.saveNode(labelmap, path)
+        slicer.mrmlScene.Clear(0)
+        ct = self._createCT()
+        ct.SetAndObserveTransformNodeID(self._createTransform().GetID())
+        self._showVolume(ct)
+        labelmap = slicer.util.loadLabelVolume(path)
+        slicer.app.processEvents()
+        self.assertEqual(self.widget.getCurrentLabelMapNode(), labelmap)
+        self.assertEqual(self.widget.updateLabelmap().GetTransformNodeID(), ct.GetTransformNodeID())
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmap), mask * self.LIVER)
 
     def test_updateLabelmapAfterPainting(self):
         """ The labelmap is updated without pressing any button, so it can be saved at any moment """
