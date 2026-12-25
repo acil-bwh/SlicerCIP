@@ -1,6 +1,6 @@
 from collections import OrderedDict
-import unittest
 import vtk, qt, ctk, slicer
+import numpy as np
 import SimpleITK as sitk
 import sitkUtils
 
@@ -630,29 +630,279 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
             self.updateStatus()
 
 
-class CIP_CalciumScoringTest(unittest.TestCase):
-    """
-    This is the test case for your scripted module.
-    """
-
-    def delayDisplay(self, message, msec=1000):
-        """This utility method displays a small dialog and waits.
-        This does two things: 1) it lets the event loop catch up
-        to the state of the test so that rendering and widget updates
-        have all taken place before the test continues and 2) it
-        shows the user/developer/tester the state of the test
-        so that we'll know when it breaks.
-        """
-        print(message)
-        self.info = qt.QDialog()
-        self.infoLayout = qt.QVBoxLayout()
-        self.info.setLayout(self.infoLayout)
-        self.label = qt.QLabel(message, self.info)
-        self.infoLayout.addWidget(self.label)
-        qt.QTimer.singleShot(msec, self.info.close)
-        self.info.exec_()
+class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
+    """ Tests with synthetic volumes. The expected values were computed by hand with the formulas of this module, which are NOT the
+    standard ones (see SCORE_NOTICE) """
+    SPACING = (0.5, 0.5, 3.0)       # A voxel has 0.25 mm^2 and 0.75 mm^3
 
     def setUp(self):
-        """ Do whatever is needed to reset the state - typically a scene clear will be enough.
-        """
         slicer.mrmlScene.Clear(0)
+        self.widget = slicer.modules.cip_calciumscoring.createNewWidgetRepresentation().self()
+
+    def tearDown(self):
+        self.widget.cleanup()
+        slicer.mrmlScene.Clear(0)
+
+    ########## Tools
+    def createVolume(self, name, lesions=(), spacing=SPACING):
+        """ Create a volume of 100x100x40 voxels with a value of 40 HU
+        :param lesions: list of (slice k, slice j, slice i, HU)
+        """
+        array = np.full((40, 100, 100), 40, np.int16)
+        for k, j, i, value in lesions:
+            array[k, j, i] = value
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", name)
+        node.SetSpacing(spacing)
+        slicer.util.updateVolumeFromArray(node, array)
+        node.CreateDefaultDisplayNodes()
+        return node
+
+    def createVolumeWith4Lesions(self, name):
+        return self.createVolume(name, [
+            (slice(18, 19), slice(42, 46), slice(42, 46), 180),     # 16 voxels, weight 1
+            (slice(20, 22), slice(50, 55), slice(50, 55), 350),     # 50 voxels, weight 3
+            (slice(24, 25), slice(45, 48), slice(55, 58), 950),     # 9 voxels, weight 4
+            (slice(26, 27), slice(42, 44), slice(42, 44), 250),     # 8 voxels, weight 2: two squares that share only a corner
+            (slice(26, 27), slice(44, 46), slice(44, 46), 250)])
+
+    def update(self, volume, radius=(12, 12, 54)):
+        """ Select a volume, place the ROI in the center and press the button """
+        self.widget.inputSelector.setCurrentNode(volume)
+        self.widget.roiNode.SetRadiusXYZ(radius)
+        self.widget.updateButton.click()
+
+    def getRows(self):
+        table = self.widget.selectLabels
+        return [[float(table.item(row, column).text()) for column in range(1, 6)] for row in range(table.rowCount)]
+
+    def getTotals(self):
+        return [float(self.widget.scoreField[name].text) for name in ("Agatston Score", "Mass Score", "Volume")]
+
+    def check(self, row, checked=True):
+        self.widget.selectLabels.item(row, 0).setCheckState(qt.Qt.Checked if checked else qt.Qt.Unchecked)
+
+    def getSavedRows(self):
+        logic = self.widget.reportsWidget.logic
+        logic.refresh()
+        return logic.tableNode.GetNumberOfRows()
+
+    ########## Tests
+    def test_scores(self):
+        """ Values of each lesion, total of the ones that are checked, and saved results """
+        self.update(self.createVolumeWith4Lesions("case1"))
+        # Agatston (area * weight), mass (mean * volume), volume, mean, maximum. Sorted by size
+        self.assertEqual(self.getRows(), [[37.5, 13125, 37.5, 350, 350],
+                                          [4, 2160, 12, 180, 180],
+                                          [9, 6412.5, 6.75, 950, 950],
+                                          [4, 1500, 6, 250, 250]])
+        self.assertEqual(self.getTotals(), [0, 0, 0])
+        self.assertEqual(len(self.widget.modelNodes), 4)
+        # The first model is around the biggest lesion
+        bounds = [0] * 6
+        self.widget.modelNodes[0].GetRASBounds(bounds)
+        for value, expected in zip(bounds, (24.75, 27.25, 24.75, 27.25, 58.5, 64.5)):
+            self.assertAlmostEqual(value, expected, delta=0.01)
+
+        self.check(0)
+        self.check(2)
+        self.assertEqual(self.getTotals(), [46.5, 19537.5, 44.25])
+        self.assertEqual(self.widget.modelNodes[0].GetDisplayNode().GetColor(), (1, 0, 0))
+        # A click in a cell without a check box does not modify the selection
+        self.widget.selectLabels.itemClicked(self.widget.selectLabels.item(0, 1))
+        self.assertEqual(self.getTotals(), [46.5, 19537.5, 44.25])
+        self.check(1)
+        self.check(3)
+        self.assertEqual(self.getTotals(), [54.5, 23197.5, 62.25])
+        self.check(3, False)
+        self.assertEqual(self.getTotals(), [50.5, 21697.5, 56.25])
+
+        saved = self.getSavedRows()
+        self.widget.reportsWidget.saveButton.click()
+        self.assertEqual(self.getSavedRows(), saved + 1)
+        row = self.widget.reportsWidget.logic.getLastRow()
+        self.assertEqual(row["CaseID"], "case1")
+        self.assertEqual([float(row[key]) for key in ("AgatstonScore", "MassScore", "Volume")], [50.5, 21697.5, 56.25])
+
+    def test_backgroundIsNotALesion(self):
+        """ The tissue around a lesion is not listed, even if the ROI is so small that its size is the one of a lesion """
+        volume = self.createVolume("small", [(slice(20, 21), slice(45, 48), slice(45, 48), 250)])
+        self.widget.inputSelector.setCurrentNode(volume)
+        # The center of the lesion is the voxel (46, 46, 20)
+        self.widget.roiNode.SetXYZ(23, 23, 60)
+        self.update(volume, (3, 3, 4.5))
+        self.assertEqual(self.getRows(), [[4.5, 1687.5, 6.75, 250, 250]])
+        # Without any lesion
+        self.widget.ThresholdRange.setMinimumValue(300)
+        self.widget.updateButton.click()
+        self.assertEqual(self.getRows(), [])
+        self.assertEqual(self.getTotals(), [0, 0, 0])
+
+    def test_lesionSize(self):
+        """ The regions outside of the size limits are not listed, and the user knows it """
+        self.update(self.createVolume("sizes", [
+            (slice(15, 25), slice(40, 60), slice(40, 60), 500),     # 3000 mm^3
+            (slice(30, 31), slice(45, 48), slice(45, 48), 250),
+            (slice(33, 34), slice(45, 46), slice(45, 46), 250)]))    # 0.75 mm^3
+        self.assertEqual(self.getRows(), [[4.5, 1687.5, 6.75, 250, 250]])
+        self.assertIn("1 regions larger than 500 mm^3", self.widget.statusLabel.text)
+
+    def test_volumeChange(self):
+        """ The scores of a volume are never displayed or saved as the scores of another one """
+        volume1 = self.createVolumeWith4Lesions("patient1")
+        volume2 = self.createVolume("patient2", [(slice(20, 21), slice(45, 48), slice(45, 48), 250)])
+        self.update(volume1)
+        self.check(0)
+        saved = self.getSavedRows()
+        self.widget.inputSelector.setCurrentNode(volume2)
+        self.assertEqual(self.getTotals(), [0, 0, 0])
+        self.assertEqual(self.getRows(), [])
+        self.assertEqual(self.widget.modelNodes, [])
+        self.widget.reportsWidget.saveButton.click()
+        self.assertEqual(self.getSavedRows(), saved)
+
+        self.update(volume2)
+        self.assertEqual(self.getRows(), [[4.5, 1687.5, 6.75, 250, 250]])
+        self.check(0)
+        self.widget.reportsWidget.saveButton.click()
+        self.assertEqual(self.getSavedRows(), saved + 1)
+        row = self.widget.reportsWidget.logic.getLastRow()
+        self.assertEqual((row["CaseID"], float(row["AgatstonScore"])), ("patient2", 4.5))
+
+        # A volume without calcium after one with calcium
+        self.update(self.createVolume("patient3"))
+        self.assertEqual((self.getRows(), self.getTotals()), ([], [0, 0, 0]))
+        slicer.mrmlScene.RemoveNode(self.widget.volumeNode)
+        slicer.app.processEvents()
+        self.assertEqual((self.getRows(), self.getTotals()), ([], [0, 0, 0]))
+
+    def test_dataModified(self):
+        """ The scores cannot be saved if the data are not the ones that were used to compute them """
+        volume = self.createVolume("modified", [(slice(20, 21), slice(45, 48), slice(45, 48), 250)])
+        saved = self.getSavedRows()
+
+        def modifySpacing():
+            volume.SetSpacing(1, 1, 3)
+            self.widget.roiNode.SetXYZ(50, 50, 60)
+
+        def modifyVoxels():
+            slicer.util.arrayFromVolume(volume)[20, 45, 45] = 420
+            slicer.util.arrayFromVolumeModified(volume)
+
+        # Lesion of 9 voxels with a volume of 6.75 mm^3 (or 27, when the spacing is changed)
+        for modify, expected in (
+                (lambda: self.widget.ThresholdRange.setMinimumValue(200), [4.5, 1687.5, 6.75, 250, 250]),
+                (lambda: self.widget.roiNode.SetRadiusXYZ(10, 10, 54), [4.5, 1687.5, 6.75, 250, 250]),
+                (modifySpacing, [18, 6750, 27, 250, 250]),
+                # Mean: (8 * 250 + 420) / 9
+                (modifyVoxels, [36, 7260, 27, 268.89, 420])):
+            self.update(volume)
+            self.check(0)
+            modify()
+            self.assertIn("have changed", self.widget.statusLabel.text)
+            self.widget.reportsWidget.saveButton.click()
+            self.assertEqual(self.getSavedRows(), saved)
+            self.widget.updateButton.click()
+            self.assertEqual(self.getRows(), [expected])
+            self.assertEqual(self.getTotals(), [0, 0, 0])
+
+    def test_roi(self):
+        """ There is a ROI for each volume, it is saved in the scene, and it is hidden when the user leaves the module """
+        volume1 = self.createVolume("roi1", [(slice(20, 21), slice(45, 48), slice(45, 48), 250)])
+        volume2 = self.createVolume("roi2")
+        self.widget.inputSelector.setCurrentNode(volume1)
+        roi1 = self.widget.roiNode
+        # 20% of the size of the volume, in the center
+        self.assertEqual([round(x, 3) for x in roi1.GetSize()], [20, 20, 48])
+        self.assertEqual([round(x, 3) for x in roi1.GetCenter()], [24.75, 24.75, 58.5])
+        roi1.SetXYZ(10, 10, 10)
+        self.widget.updateButton.click()
+        self.assertEqual(self.getRows(), [])
+        self.widget.inputSelector.setCurrentNode(volume2)
+        self.assertIsNot(self.widget.roiNode, roi1)
+        self.assertFalse(roi1.GetDisplayVisibility())
+        self.assertTrue(self.widget.roiNode.GetDisplayVisibility())
+        self.widget.exit()
+        self.assertFalse(self.widget.roiNode.GetDisplayVisibility())
+        self.widget.enter()
+        self.assertTrue(self.widget.roiNode.GetDisplayVisibility())
+
+        # A ROI outside of the volume
+        self.widget.roiNode.SetXYZ(1000, 0, 0)
+        self.widget.updateButton.click()
+        self.assertEqual(self.getRows(), [])
+        self.assertIsNone(self.widget.resultsState)
+
+        # The ROI of a volume that is removed is also removed
+        slicer.mrmlScene.RemoveNode(volume2)
+        slicer.app.processEvents()
+        self.assertIs(self.widget.volumeNode, volume1)
+        self.assertIs(self.widget.roiNode, roi1)
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLMarkupsROINode"), 1)
+
+        # Load the scene again
+        slicer.mrmlScene.SetSaveToXMLString(1)
+        slicer.mrmlScene.Commit()
+        xml = slicer.mrmlScene.GetSceneXMLString()
+        slicer.mrmlScene.Clear(0)
+        slicer.mrmlScene.SetLoadFromXMLString(1)
+        slicer.mrmlScene.SetSceneXMLString(xml)
+        try:
+            slicer.mrmlScene.Import()
+        finally:
+            slicer.mrmlScene.SetLoadFromXMLString(0)
+            slicer.mrmlScene.SetSaveToXMLString(0)
+        slicer.app.processEvents()
+        self.assertEqual(self.widget.volumeNode.GetName(), "roi1")
+        self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLMarkupsROINode"), 1)
+        self.assertEqual(self.widget.roiNode.GetNodeReferenceID(self.widget.ROI_VOLUME_REFERENCE_ROLE), self.widget.volumeNode.GetID())
+
+    def test_transformedVolume(self):
+        """ The position of the volume does not modify the scores, and the models are displayed over the volume """
+        volume = self.createVolumeWith4Lesions("moved")
+        self.update(volume)
+        rows = self.getRows()
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        matrix = vtk.vtkMatrix4x4()
+        matrix.SetElement(0, 3, 100)
+        transform.SetMatrixTransformToParent(matrix)
+        volume.SetAndObserveTransformNodeID(transform.GetID())
+        self.assertIn("have changed", self.widget.statusLabel.text)
+        self.widget.roiNode.SetXYZ(124.75, 24.75, 58.5)
+        self.widget.updateButton.click()
+        self.assertEqual(self.getRows(), rows)
+        bounds = [0] * 6
+        self.widget.modelNodes[0].GetRASBounds(bounds)
+        self.assertAlmostEqual(bounds[0], 124.75, delta=0.01)
+
+    def test_sceneCloseAndCleanup(self):
+        """ The module works after closing the scene, and it does not leave temporary nodes or observers """
+        self.update(self.createVolumeWith4Lesions("first"))
+        self.check(0)
+        slicer.mrmlScene.Clear(0)
+        self.assertEqual((self.getRows(), self.getTotals()), ([], [0, 0, 0]))
+        self.widget.updateButton.click()
+        volume = self.createVolumeWith4Lesions("second")
+        self.update(volume)
+        self.assertEqual(len(self.getRows()), 4)
+        # The user removes a model
+        slicer.mrmlScene.RemoveNode(self.widget.modelNodes[1])
+        self.check(1)
+        self.assertEqual(self.getTotals(), [4, 2160, 12])
+
+        self.widget.cleanup()
+        for className, number in (("vtkMRMLScalarVolumeNode", 1), ("vtkMRMLLabelMapVolumeNode", 0)):
+            self.assertEqual(len(slicer.util.getNodesByClass(className)), number, className)
+        self.assertEqual([m.GetName() for m in slicer.util.getNodesByClass("vtkMRMLModelNode") if "Calcium" in m.GetName()], [])
+        self.assertEqual(self.widget.Observations, [])
+        # The new panel, like after reloading the module, uses the same ROI
+        roi = slicer.util.getNodesByClass("vtkMRMLMarkupsROINode")
+        self.widget = slicer.modules.cip_calciumscoring.createNewWidgetRepresentation().self()
+        self.widget.inputSelector.setCurrentNode(volume)
+        self.assertEqual([self.widget.roiNode], roi)
+
+    def test_notice(self):
+        """ The user always knows that it is not the standard score """
+        self.assertIn("not the standard Agatston score", self.widget.noticeLabel.text)
+        self.assertIn("not the standard Agatston score", slicer.modules.cip_calciumscoring.helpText)
+        self.assertIn("non-standard", self.widget.reportsWidget.logic.columnsDict["AgatstonScore"])
+        self.assertIn("not calibrated", self.widget.reportsWidget.logic.columnsDict["MassScore"])
