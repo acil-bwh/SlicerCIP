@@ -3,8 +3,10 @@ import logging
 import re
 from shutil import copyfile
 import time
+import xml.etree.ElementTree as et
 from collections import OrderedDict
 
+import numpy as np
 import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 from slicer.util import VTKObservationMixin
@@ -203,75 +205,103 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
 
     def saveResultsCurrentNode(self):
         """ Get current active node and save the xml fiducials file
+        :return: True if the file was saved. Otherwise, the user has already been informed
         """
-        try:
-            d = self.saveResultsDirectoryButton.directory
-            if not os.path.isdir(d):
-                # Ask the user if he wants to create the folder
-                if qt.QMessageBox.question(slicer.util.mainWindow(), "Create directory?",
-                    "The directory '{0}' does not exist. Do you want to create it?".format(d),
-                                           qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
-                    try:
-                        os.makedirs(d)
-                        # Make sure that everybody has write permissions (sometimes there are problems because of umask)
-                        os.chmod(d, 0o777)
-                    except:
-                        qt.QMessageBox.warning(slicer.util.mainWindow(), 'Directory incorrect',
-                            'The folder "{0}" could not be created. Please select a valid directory'.format(d))
-                        return
-                else:
-                    # Abort process
-                    SlicerUtil.logDevelop("Saving results process aborted", includePythonConsole=True)
-                    return
-                    # self.logic.saveCurrentFiducials(d, self.caseNavigatorWidget, self.uploadFileResult)
-                    # qt.QMessageBox.information(slicer.util.mainWindow(), 'Results saved',
-                    #                            "The results have been saved succesfully")
-            # else:
-            if SlicerUtil.isSlicerACILLoaded():
-                question = qt.QMessageBox.question(slicer.util.mainWindow(), "Save results remotely?",
-                        "Your results will be saved locally. Do you also want to save your results in your remote server? (MAD, etc.)",
-                        qt.QMessageBox.Yes | qt.QMessageBox.No | qt.QMessageBox.Cancel)
-                if question == qt.QMessageBox.Cancel:
-                    return
-                saveInRemoteRepo = question == qt.QMessageBox.Yes
-            else:
-                saveInRemoteRepo = False
+        if self.currentVolumeLoaded is None:
+            slicer.util.warningDisplay("Please load a volume first")
+            return False
+        d = self.saveResultsDirectoryButton.directory
+        if not os.path.isdir(d):
+            # Ask the user if he wants to create the folder
+            if not slicer.util.confirmYesNoDisplay("The directory '{0}' does not exist. Do you want to create it?".format(d),
+                                                   windowTitle="Create directory?"):
+                # Abort process
+                SlicerUtil.logDevelop("Saving results process aborted", includePythonConsole=True)
+                return False
+            try:
+                os.makedirs(d)
+                # Make sure that everybody has write permissions (sometimes there are problems because of umask)
+                os.chmod(d, 0o777)
+            except OSError as ex:
+                slicer.util.errorDisplay("The results were not saved.\nThe folder '{0}' could not be created: {1}.\n"
+                                         "Please select a valid directory".format(d, ex), windowTitle="Directory incorrect")
+                return False
 
+        if SlicerUtil.isSlicerACILLoaded():
+            question = qt.QMessageBox.question(slicer.util.mainWindow(), "Save results remotely?",
+                    "Your results will be saved locally. Do you also want to save your results in your remote server? (MAD, etc.)",
+                    qt.QMessageBox.Yes | qt.QMessageBox.No | qt.QMessageBox.Cancel)
+            if question == qt.QMessageBox.Cancel:
+                return False
+            saveInRemoteRepo = question == qt.QMessageBox.Yes
+        else:
+            saveInRemoteRepo = False
+
+        try:
             if not self.customFileName:
                 fileName = self.currentVolumeLoaded.GetName() + Util.file_conventions_extensions[self.logic._xmlFileExtensionKey_]
             else:
                 fileName = self.customFileName
 
             localFilePath = os.path.join(d, fileName)
+            try:
+                isSameVolume = self.logic.isGeometryCompatible(self.currentVolumeLoaded, localFilePath)
+            except (et.ParseError, ValueError, AttributeError):
+                # It is not a valid file of fiducials
+                isSameVolume = False
+            if not isSameVolume and not slicer.util.confirmYesNoDisplay(
+                    "The file '{0}' already exists, and it was not saved for this volume (it has another size or position, or it cannot "
+                    "be read). Do you want to replace it?\n(A copy of the current file will be kept in the same folder)"
+                    .format(localFilePath)):
+                return False
             self.logic.saveCurrentFiducials(localFilePath, caseNavigatorWidget=self.caseNavigatorWidget,
                                             callbackFunction=self.uploadFileResult, saveInRemoteRepo=saveInRemoteRepo,
                                             volumeNode=self.currentVolumeLoaded)
-            qt.QMessageBox.information(slicer.util.mainWindow(), 'Results saved',
-                "The results have been saved succesfully")
-        except:
+        except Exception as ex:
             Util.print_last_exception()
-            qt.QMessageBox.critical(slicer.util.mainWindow(), "Error when saving the results",
-                                    "Error when saving the results. Please review the console for additional info")
+            slicer.util.errorDisplay("The results were not saved: {0}".format(ex), windowTitle="Error when saving the results")
+            return False
+        slicer.util.infoDisplay("The results have been saved in '{0}'".format(localFilePath), windowTitle="Results saved")
+        return True
 
     def uploadFileResult(self, result):
         """Callback method that will be invoked by the CaseNavigator after uploading a file remotely"""
         if result != Util.OK:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), "Error when uploading fiducials",
+            slicer.util.warningDisplay(
                 "There was an error when uploading the fiducials file. This doesn't mean that your file wasn't saved locally!\n" +
-                "Please review the console for more information")
+                "Please review the console for more information", windowTitle="Error when uploading fiducials")
 
     def openFiducialsFile(self):
-        volumeNode = self.volumeSelector.currentNode()
+        volumeNode = self.currentVolumeLoaded
         if volumeNode is None:
-            qt.QMessageBox.warning(slicer.util.mainWindow(), 'Select a volume', 'Please load a volume first')
+            slicer.util.warningDisplay('Please load a volume first', windowTitle='Select a volume')
             return
 
-        f = qt.QFileDialog.getOpenFileName()
+        f = qt.QFileDialog.getOpenFileName(slicer.util.mainWindow(), "Load fiducials file",
+                                           self.saveResultsDirectoryButton.directory, "Fiducials files (*.xml);;All files (*)")
         if f:
+            self.loadFiducialsFile(volumeNode, f)
+
+    def loadFiducialsFile(self, volumeNode, f):
+        """ Load the fiducials of a volume from a file
+        :param volumeNode: volume node
+        :param f: full path of the xml file
+        :return: True if the file was loaded. Otherwise, the user has already been informed
+        """
+        try:
+            if not self.logic.isGeometryCompatible(volumeNode, f) and not slicer.util.confirmYesNoDisplay(
+                    "The file '{0}' was saved for a volume with another size or position. Do you want to load it for the volume '{1}'?"
+                    .format(f, volumeNode.GetName())):
+                return False
             self.logic.loadFiducialsXml(volumeNode, f)
-            self.activateSelectedTypes()
-            self.saveResultsDirectoryButton.directory = os.path.dirname(f)
-            qt.QMessageBox.information(slicer.util.mainWindow(), "File loaded", "File loaded successfully")
+        except Exception as ex:
+            Util.print_last_exception()
+            slicer.util.errorDisplay("The file '{0}' could not be loaded: {1}".format(f, ex))
+            return False
+        self.activateSelectedTypes()
+        self.saveResultsDirectoryButton.directory = os.path.dirname(f)
+        slicer.util.infoDisplay("File loaded successfully", windowTitle="File loaded")
+        return True
 
     ## PROTECTED/PRIVATE METHODS
     def _setCurrentVolume_(self, volumeNode):
@@ -301,10 +331,9 @@ class CIP_PointsLabellingWidget(ScriptedLoadableModuleWidget):
             volume = self.currentVolumeLoaded
             if volume is not None and newVolumeNode is not None and not self.logic.isVolumeSaved(volume):
                 # Ask the user if he wants to save the previously loaded volume
-                if qt.QMessageBox.question(slicer.util.mainWindow(), "Save results?",
+                if slicer.util.confirmYesNoDisplay(
                         "The fiducials for the volume '{0}' have not been saved. Do you want to save them?"
-                        .format(volume.GetName()),
-                        qt.QMessageBox.Yes|qt.QMessageBox.No) == qt.QMessageBox.Yes:
+                        .format(volume.GetName()), windowTitle="Save results?"):
                     self.saveResultsCurrentNode()
             self._setCurrentVolume_(newVolumeNode)
         finally:
@@ -434,7 +463,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
 
         self.currentVolumeId = None
         self.currentTypesList = None
-        self.savedVolumes = {}                  # Volume id: True if there are not any changes
+        self.savedPoints = {}                   # Volume id: points that are in the last file saved or loaded (see _getPoints_)
         self.geometryTopologyDataObjects = {}   # Volume id: last GeometryTopologyData object that was loaded or saved
         self.addedPoints = []                   # (Volume id, list id, point id) in the order in which the user added the points
 
@@ -506,8 +535,6 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
             self.markupsLogic.SetActiveList(slicer.mrmlScene.GetNodeByID(activeListID))
             self.linkFiducialsListNode(fiducialsNode, volumeNode, listKey)
             self._observeFiducialsListNode_(fiducialsNode)
-            # Add the volume to the list of "managed" cases
-            self.savedVolumes[volumeNode.GetID()] = False
         return fiducialsNode
 
     def linkFiducialsListNode(self, fiducialsNode, volumeNode, listKey):
@@ -596,8 +623,6 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         :param event:
         """
         self._labelNewPoints_(markupListNode)
-        # Markup added. Mark the volume as state modified
-        self.savedVolumes[markupListNode.GetNodeReferenceID(self.VOLUME_REFERENCE_ROLE)] = False
 
     def setActiveFiducialsListNode(self, volumeNode, typesList, createIfNotExists=True):
         """
@@ -688,11 +713,7 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         """
         volume = volumeNode if volumeNode is not None else slicer.mrmlScene.GetNodeByID(self.currentVolumeId)
         #fileName = volume.GetName() + Util.file_conventions_extensions[self._xmlFileExtensionKey_]
-        # If there is already a xml file in the results directory, make a copy.
         #localFilePath = os.path.join(directory, fileName)
-        if os.path.isfile(localFilePath):
-            # Make a copy of the file for history purposes
-            copyfile(localFilePath, localFilePath + "." + time.strftime("%Y%m%d.%H%M%S"))
 
         # Iterate over all the fiducials list nodes
         pos = [0,0,0]
@@ -725,9 +746,13 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
                 fidListNode.GetNthControlPointPosition(i, pos)
                 # Get the type from the description (region will always be 0)
                 desc = fidListNode.GetNthControlPointDescription(i)
+                try:
+                    pointMetadata = self.getPointMetadataFromFiducialDescription(desc)
+                except (ValueError, IndexError):
+                    raise ValueError("The types of the point '{}' of the list '{}' are not valid ('{}'). Please remove it and add it again"
+                                     .format(fidListNode.GetNthControlPointLabel(i), fidListNode.GetName(), desc))
                 # Switch coordinates from RAS to LPS
                 lps_coords = Util.ras_to_lps(list(pos))
-                pointMetadata = self.getPointMetadataFromFiducialDescription(desc)
                 p = gtd.Point(pointMetadata[0], pointMetadata[1], pointMetadata[2], lps_coords, description=pointMetadata[3])
                 key = p.get_hash()
                 if key in hashTable:
@@ -738,22 +763,27 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
                     geometryTopologyData.add_point(p, fill_auto_fields=True)
                     p.timestamp = timestamp
 
-        # Get the xml content file
-        xml = geometryTopologyData.to_xml()
-        # Save the file
-        with open(localFilePath, 'w') as f:
-            f.write(xml)
+        # Save the file. The previous one is replaced only when the new one is complete
+        temporaryFilePath = localFilePath + ".tmp"
+        try:
+            geometryTopologyData.to_xml_file(temporaryFilePath)
+            # If there is already a xml file in the results directory, make a copy for history purposes
+            if os.path.isfile(localFilePath):
+                copyfile(localFilePath, localFilePath + "." + time.strftime("%Y%m%d.%H%M%S"))
+            os.replace(temporaryFilePath, localFilePath)
+        finally:
+            if os.path.exists(temporaryFilePath):
+                os.remove(temporaryFilePath)
 
         # Use the new object as the current GeometryTopologyData
         self.geometryTopologyDataObjects[volume.GetID()] = geometryTopologyData
 
+        # Mark the current volume as saved
+        self.savedPoints[volume.GetID()] = self._getPoints_(volume)
+
         # Upload to MAD if we are using the ACIL case navigator
         if saveInRemoteRepo:
              caseNavigatorWidget.uploadFile(localFilePath, callbackFunction=callbackFunction)
-
-        # Mark the current volume as saved
-        self.savedVolumes[volume.GetID()] = True
-
 
     def removeLastFiducial(self):
         """ Remove the last markup that was added to the current volume, whatever its types are.
@@ -780,7 +810,6 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
                 return False
             index = defined[-1]
         fiducialsList.RemoveNthControlPoint(index)
-        self.savedVolumes[self.currentVolumeId] = False
         return True
 
     def isVolumeSaved(self, volumeNode):
@@ -788,7 +817,36 @@ class CIP_PointsLabellingLogic(ScriptedLoadableModuleLogic, VTKObservationMixin)
         :param volumeNode: volume node
         :return:
         """
-        return self.savedVolumes.get(volumeNode.GetID(), True)
+        return self._getPoints_(volumeNode) == self.savedPoints.get(volumeNode.GetID(), [])
+
+    def _getPoints_(self, volumeNode):
+        """ Contents of all the points of a volume, to know if there are changes: points added, moved, removed or with other types
+        :param volumeNode: volume node
+        :return: sorted list of (description, x, y, z)
+        """
+        points = []
+        for fidListNode in self.getFiducialsListNodes(volumeNode):
+            for i in range(fidListNode.GetNumberOfControlPoints()):
+                if self.isPointDefined(fidListNode, i):
+                    points.append((fidListNode.GetNthControlPointDescription(i),) + tuple(fidListNode.GetNthControlPointPosition(i)))
+        return sorted(points)
+
+    def isGeometryCompatible(self, volumeNode, fileName):
+        """ Check if a file of fiducials could have been saved for a volume, comparing the size and the position of the image.
+        :param volumeNode: volume node
+        :param fileName: full path of the xml file
+        :return: False only if the file belongs to another volume. True if it does not exist or if it does not have this information
+        """
+        if not os.path.isfile(fileName):
+            return True
+        data = gtd.GeometryTopologyData.from_xml_file(fileName)
+        if data.dimensions is not None and list(data.dimensions) != list(volumeNode.GetImageData().GetDimensions()):
+            return False
+        if data.lps_to_ijk_transformation_matrix is None:
+            return True
+        matrix = Util.convert_vtk_matrix_to_list(Util.get_lps_to_ijk_transformation_matrix(volumeNode))
+        # The values of the file have 6 significant digits
+        return np.allclose(data.lps_to_ijk_transformation_matrix, matrix, rtol=1e-5, atol=1e-5)
 
 
 class CIP_PointsLabellingTest(ScriptedLoadableModuleTest):
