@@ -51,6 +51,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
     # Reference from a ROI to its volume. It is saved with the scene
     ROI_VOLUME_REFERENCE_ROLE = "CIP.CalciumScoring.Volume"
     ROI_ATTRIBUTE = "CIP.CalciumScoring.ROI"
+    # Center and radius that the ROI had when it was created
+    ROI_DEFAULT_ATTRIBUTE = "CIP.CalciumScoring.DefaultROI"
 
     def __init__(self, parent=None):
         ScriptedLoadableModuleWidget.__init__(self, parent)
@@ -354,6 +356,8 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
         if self.roiNode is None:
             # The volume was empty when it was selected
             self.updateROI()
+        elif self.resultsState is None:
+            self.centerROI(self.roiNode)
         self.updateStatus()
 
     def hasVoxels(self):
@@ -373,19 +377,40 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
                 currentROI = node
 
         if currentROI is None and self.hasVoxels():
-            xyz = [0,0,0]
-            c=[0,0,0]
-            slicer.vtkMRMLSliceLogic.GetVolumeRASBox(self.volumeNode,xyz,c)
-            xyz[:]=[x*0.2 for x in xyz]
             currentROI = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Calcium ROI")
             currentROI.SetAttribute(self.ROI_ATTRIBUTE, "1")
             currentROI.SetNodeReferenceID(self.ROI_VOLUME_REFERENCE_ROLE, self.volumeNode.GetID())
-            currentROI.SetXYZ(c)
-            currentROI.SetRadiusXYZ(xyz)
             # Do not cover the lesions
             currentROI.CreateDefaultDisplayNodes()
             currentROI.GetDisplayNode().SetFillVisibility(False)
+        self.centerROI(currentROI)
         self.setROINode(currentROI)
+
+    def centerROI(self, roiNode):
+        """ Place a ROI in the center of the current volume, unless the user has modified it. The geometry of the volume could have
+        been set after creating the ROI
+        :param roiNode: vtkMRMLMarkupsROINode or None
+        """
+        if roiNode is None or not self.hasVoxels():
+            return
+        lastDefault = roiNode.GetAttribute(self.ROI_DEFAULT_ATTRIBUTE)
+        if lastDefault is not None:
+            current = list(roiNode.GetCenter()) + [x / 2.0 for x in roiNode.GetSize()]
+            if roiNode.GetParentTransformNode() is not None or \
+                    any(abs(float(x) - y) > 0.001 for x, y in zip(lastDefault.split(), current)):
+                return
+        elif roiNode.GetNumberOfControlPoints() > 0:
+            # It is not known if it was modified
+            return
+        xyz = [0,0,0]
+        c=[0,0,0]
+        slicer.vtkMRMLSliceLogic.GetVolumeRASBox(self.volumeNode,xyz,c)
+        xyz[:]=[x*0.2 for x in xyz]
+        default = " ".join(repr(float(x)) for x in c + xyz)
+        if default != lastDefault:
+            roiNode.SetAttribute(self.ROI_DEFAULT_ATTRIBUTE, default)
+            roiNode.SetXYZ(c)
+            roiNode.SetRadiusXYZ(xyz)
 
     def removeUnusedROIs(self, caller=None, event=None):
         """ Remove the ROIs of the volumes that were removed from the scene """
@@ -549,6 +574,7 @@ class CIP_CalciumScoringWidget(ScriptedLoadableModuleWidget, VTKObservationMixin
 
     def createModels(self):
         self.clearResults()
+        self.centerROI(self.roiNode)
         if self.volumeNode and self.volumeNode.GetImageData() and self.roiNode:
             node = self.getNodeWithNonLinearTransform()
             if node is not None:
@@ -887,6 +913,33 @@ class CIP_CalciumScoringTest(ScriptedLoadableModuleTest):
         self.assertEqual(self.widget.volumeNode.GetName(), "roi1")
         self.assertEqual(slicer.mrmlScene.GetNumberOfNodesByClass("vtkMRMLMarkupsROINode"), 1)
         self.assertEqual(self.widget.roiNode.GetNodeReferenceID(self.widget.ROI_VOLUME_REFERENCE_ROLE), self.widget.volumeNode.GetID())
+
+    def test_defaultROI(self):
+        """ The ROI is in the center of the volume, also if its geometry is set after selecting it. The ROI of the user is not moved """
+        def getROI():
+            return [round(x, 3) for x in list(self.widget.roiNode.GetCenter()) + list(self.widget.roiNode.GetSize())]
+        volume = self.createVolumeWith4Lesions("late")
+        volume.SetSpacing(1, 1, 1)
+        self.widget.inputSelector.setCurrentNode(volume)
+        self.assertEqual(getROI(), [49.5, 49.5, 19.5, 40, 40, 16])
+        volume.SetSpacing(self.SPACING)
+        self.assertEqual(getROI(), [24.75, 24.75, 58.5, 20, 20, 48])
+        self.widget.updateButton.click()
+        rows = self.getRows()
+        self.assertEqual(len(rows), 4)
+        # It is not moved while there are lesions displayed, but they are not valid until the user presses the button
+        volume.SetOrigin(100, 0, 0)
+        self.assertEqual(getROI()[0], 24.75)
+        self.assertIn("have changed", self.widget.statusLabel.text)
+        self.widget.updateButton.click()
+        self.assertEqual((getROI()[0], self.getRows()), (124.75, rows))
+
+        # The user moves the ROI
+        self.widget.roiNode.SetXYZ(120, 24, 58)
+        for origin in ((0, 0, 0), (100, 0, 0)):
+            volume.SetOrigin(origin)
+            self.widget.updateButton.click()
+            self.assertEqual(getROI(), [120, 24, 58, 20, 20, 48])
 
     def test_savedScene(self):
         """ The lesions are temporary: they would be displayed next to the new ones, and they would not be in the list """
