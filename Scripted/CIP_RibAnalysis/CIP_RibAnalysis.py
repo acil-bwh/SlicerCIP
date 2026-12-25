@@ -53,6 +53,9 @@ WORKFLOW:
 3. Select the CT volume and rib segmentation
 4. Click "Analyze" to get metrics table
 """
+        # The scenes that are saved after an analysis need the layout when they are loaded, also if the
+        # module has not been opened
+        slicer.app.connect("startupCompleted()", CIP_RibAnalysisLogic.registerRegionDensityLayout)
 
 
 #
@@ -466,7 +469,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
     # Custom layout ID for "2 stacked Plot views (replacing axial) + Coronal + Sagittal + 3D".
     REGION_DENSITY_LAYOUT_ID = 50601
 
-    def _ensureRegionDensityLayout(self):
+    @staticmethod
+    def registerRegionDensityLayout():
         """Register (once) a custom four-up layout where the axial (Red) slice
         slot is replaced by TWO stacked Plot views (density on top, mass below),
         keeping Coronal (Green), Sagittal (Yellow), and the 3D view as in the
@@ -480,9 +484,9 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
 
         # If this custom layout description was already registered (e.g. a previous
         # analysis run in this session), don't re-register it.
-        existingDescription = layoutNode.GetLayoutDescription(self.REGION_DENSITY_LAYOUT_ID)
-        if existingDescription:
-            return self.REGION_DENSITY_LAYOUT_ID
+        layoutId = CIP_RibAnalysisLogic.REGION_DENSITY_LAYOUT_ID
+        if layoutNode.IsLayoutDescription(layoutId):
+            return layoutId
 
         customLayout = (
             "<layout type=\"vertical\" split=\"true\">"
@@ -513,8 +517,8 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
             " </layout></item>"
             "</layout>"
         )
-        layoutNode.AddLayoutDescription(self.REGION_DENSITY_LAYOUT_ID, customLayout)
-        return self.REGION_DENSITY_LAYOUT_ID
+        layoutNode.AddLayoutDescription(layoutId, customLayout)
+        return layoutId
 
     def _getOwnNode(self, className, role):
         """Get the node that this module uses for something (ex: the table of a chart), or create it.
@@ -637,7 +641,7 @@ class CIP_RibAnalysisLogic(ScriptedLoadableModuleLogic):
         layoutManager = slicer.app.layoutManager()
         if layoutManager is None:
             return
-        layoutId = self._ensureRegionDensityLayout()
+        layoutId = self.registerRegionDensityLayout()
         if layoutId is None:
             return
         layoutManager.setLayout(layoutId)
