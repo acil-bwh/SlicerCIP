@@ -1084,6 +1084,7 @@ class CIP_LesionModelWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Spacing, Origin, Dimensions
         geom.spacing = self.currentVolume.GetSpacing()
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the origin is written in RAS, but the coordinate system of the file is LPS
         geom.origin = self.currentVolume.GetOrigin()
         geom.dimensions = self.currentVolume.GetImageData().GetDimensions()
 
@@ -1587,6 +1588,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         # self.cliOutputScalarNode = None  # Scalar volume that the CLI returns. This will be a cropped volume
 
         #self.currentModelNodeId = None  # 3D model volume id
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the threshold documented for the segmentation algorithm is -0.5. It was not verified which
+        # one is right, because the program was not available
         self.defaultThreshold = 0  # Default threshold for the map distance used in the nodule segmentation
         # self.onCLISegmentationFinishedCallback = None
         self.__cliNode__ = None     # Segmentation that is running
@@ -1710,6 +1713,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         @param vtkMRMLScalarVolumeNode:
         @return: self.WORKING_MODE_HUMAN or self.WORKING_MODE_SMALL_ANIMAL
         """
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the volumes with a field of view under 100 mm (ex: a crop of a human CT) use the radius
+        # of the small animals, without any warning
         size = vtkMRMLScalarVolumeNode.GetSpacing()[0] * vtkMRMLScalarVolumeNode.GetImageData().GetDimensions()[0]
         return self.WORKING_MODE_HUMAN if size >= 100 else self.WORKING_MODE_SMALL_ANIMAL
 
@@ -2270,6 +2275,8 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
             input = np.ones(dims, np.int32)
             sitkImage = sitk.GetImageFromArray(input)
             sitkImage.SetSpacing(vtkMRMLScalarVolumeNode.GetSpacing())
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the fast marching method overestimates the distances, so the spheres have between a 12% and
+            # a 19% less volume than the theoretical ones
             fastMarchingFilter = sitk.FastMarchingImageFilter()
             fastMarchingFilter.SetStoppingValue(self.MAX_TUMOR_RADIUS)
             # Reverse the coordinate of the centroid
@@ -2383,6 +2390,7 @@ class CIP_LesionModelLogic(ScriptedLoadableModuleLogic):
         if len(endpoints) < 3 or None in endpoints:
             # There are no axis, or the user removed some of the points
             return ""
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the brackets of the result are not balanced. The format is kept because it is stored in the reports
         s = "["
         for i, (pos1, pos2) in enumerate(endpoints):
             s += "[W{}1:{},{},{}],".format(i, pos1[0], pos1[1], pos1[2])

@@ -47,6 +47,8 @@ class FirstOrderStatistics:
         return (numpy.sum(parameterArray ** 2))
 
     def entropyValue(self, bins):
+        # KNOWN ISSUE (see Docs/KnownIssues.md): it uses the number of voxels of each gray level, and not the probabilities, and it does
+        # not have the negative sign, so it depends on the size of the lesion
         return (numpy.sum(bins * numpy.where(bins != 0, numpy.log2(bins), 0)))
 
     def minIntensity(self, parameterArray):
@@ -132,6 +134,8 @@ class FirstOrderStatistics:
         return (numpy.std(parameterArray) ** 2)
 
     def uniformityValue(self, bins):
+        # KNOWN ISSUE (see Docs/KnownIssues.md): it uses the number of voxels of each gray level, and not the probabilities, so it depends
+        # on the size of the lesion
         return (numpy.sum(bins ** 2))
 
     def EvaluateFeatures(self, printTiming=False, checkStopProcessFunction=None):

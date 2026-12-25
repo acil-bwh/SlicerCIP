@@ -66,6 +66,8 @@ class RenyiDimensions:
         
         # Initialize N(s) value at the finest/voxel-level scale
         if (q==1):
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the intensities are used as probabilities. If the lesion has positive and negative HU the
+            # information dimension can be nan
             n[p] = numpy.sum(c[matrixCoordinatesPadded] * numpy.log(1/(c[matrixCoordinatesPadded] + eps)))
         else:
             n[p] = numpy.sum(c[matrixCoordinatesPadded]**q)
@@ -77,6 +79,8 @@ class RenyiDimensions:
                 for j in range(0, maxDim-siz+1, siz):
                     for k in range(0, maxDim-siz+1, siz):
                         box = numpy.array([ c[i,j,k], c[i+siz2,j,k], c[i,j+siz2,k], c[i+siz2,j+siz2,k], c[i,j,k+siz2], c[i+siz2,j,k+siz2], c[i,j+siz2,k+siz2], c[i+siz2,j+siz2,k+siz2] ])
+                        # KNOWN ISSUE (see Docs/KnownIssues.md): the correlation dimension (q=2) squares again in each scale the values that were already
+                        # squared in the previous one
                         c[i,j,k] =    numpy.any(box != 0) if (q==0) else numpy.sum(box)**q
                     if self.checkStopProcessFunction is not None:
                         self.checkStopProcessFunction()

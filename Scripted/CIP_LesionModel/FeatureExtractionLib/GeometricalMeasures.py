@@ -49,6 +49,7 @@ class GeometricalMeasures:
         # vectorize
         for i, j, k, l_slice in zip(*extrudedMatrixCoordinates):
             for l in range(l_slice.start, l_slice.stop):
+                # KNOWN ISSUE (see Docs/KnownIssues.md): the areas of the faces in x and y are swapped, like in MorphologyStatistics
                 fxy = numpy.array([extrudedMatrix[i + 1, j, k, l], extrudedMatrix[i - 1, j, k, l]]) == 0
                 fyz = numpy.array([extrudedMatrix[i, j + 1, k, l], extrudedMatrix[i, j - 1, k, l]]) == 0
                 fxz = numpy.array([extrudedMatrix[i, j, k + 1, l], extrudedMatrix[i, j, k - 1, l]]) == 0
@@ -74,6 +75,8 @@ class GeometricalMeasures:
         # extrude 3D image into a binary 4D array with the intensity or parameter value as the 4th Dimension
         # need to normalize CT images with a shift of 120 Hounsfield units
 
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the intensities are not shifted, so -900 HU and 900 HU are extruded in the same way. The
+        # matrix has a 4th dimension with the biggest intensity, so a sphere of 25 mm needs more than 1 GB of memory
         parameterValues = numpy.abs(parameterValues)
 
         # maximum intensity/parameter value appended as shape of 4th dimension

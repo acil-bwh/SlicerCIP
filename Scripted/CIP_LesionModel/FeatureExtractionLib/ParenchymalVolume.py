@@ -28,6 +28,7 @@ class ParenchymalVolume:
         """ All emphysema types and values
         :return: dictionary of Type(string)-[numeric_code, description]
         """
+        # KNOWN ISSUE (see Docs/KnownIssues.md): in the CIP conventions the type 5 is ground glass, and the type 4 is emphysema
         return {
             "Emphysema": 5,
             "Mild paraseptal emphysema": 10,

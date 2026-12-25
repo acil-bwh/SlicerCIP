@@ -82,6 +82,9 @@ class TextureGLCM:
         self.kValuesSum = numpy.arange(2, (self.Ng * 2) + 1)  # shape = (2*self.Ng-1)
         self.kValuesDiff = numpy.arange(0, self.Ng)  # shape = (self.Ng-1)
 
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the matrices are not normalized (the number of pairs is used as probability), and u, ux, uy,
+        # sigx and sigy are the mean and the deviation of the values of the matrices, and not of the gray levels. So most of the features
+        # depend on the size of the lesion, and the correlation is not in the range [-1, 1]
         # shape = (distances.size, directions)
         self.u = self.P_glcm.mean(0).mean(0)
         # marginal row probabilities #shape = (self.Ng, distances.size, directions)

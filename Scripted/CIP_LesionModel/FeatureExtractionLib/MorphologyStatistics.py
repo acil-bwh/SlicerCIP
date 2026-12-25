@@ -61,6 +61,8 @@ class MorphologyStatistics:
         surfaceArea = 0
         for voxel in range(0, matrixSAValues.size):
             i, j, k = matrixSACoordinates[0][voxel], matrixSACoordinates[1][voxel], matrixSACoordinates[2][voxel]
+            # KNOWN ISSUE (see Docs/KnownIssues.md): the voxels of the lesion with an intensity of 0 HU are considered background, and the areas
+            # of the faces in x and y are swapped, which matters only if the spacing in x and y is different
             fxy = (numpy.array([a[i + 1, j, k], a[i - 1, j, k]]) == 0)  # evaluate to 1 if true, 0 if false
             fyz = (numpy.array([a[i, j + 1, k], a[i, j - 1, k]]) == 0)  # evaluate to 1 if true, 0 if false
             fxz = (numpy.array([a[i, j, k + 1], a[i, j, k - 1]]) == 0)  # evaluate to 1 if true, 0 if false
@@ -72,6 +74,8 @@ class MorphologyStatistics:
         return (surfaceArea / volumeMM3)
 
     def compactness1(self, surfaceArea, volumeMM3):
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the exponent in the usual definition is 3/2, that does not have units. With 2/3 it depends
+        # on the size of the lesion
         return ((volumeMM3) / ((surfaceArea) ** (2 / 3.0) * math.sqrt(math.pi)))
 
     def compactness2(self, surfaceArea, volumeMM3):
@@ -103,6 +107,8 @@ class MorphologyStatistics:
         return (maxDiameter)
 
     def sphericalDisproportion(self, surfaceArea, volumeMM3):
+        # KNOWN ISSUE (see Docs/KnownIssues.md): the cubic root is applied only to pi, and not to the whole expression, so R is not the radius
+        # of the sphere with the same volume. The usual value is 1 / sphericity
         R = ((0.75 * (volumeMM3)) / (math.pi) ** (1 / 3.0))
         return ((surfaceArea) / (4 * math.pi * (R ** 2)))
 

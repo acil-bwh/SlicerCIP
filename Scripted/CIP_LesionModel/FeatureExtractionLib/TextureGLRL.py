@@ -287,6 +287,8 @@ class TextureGLRL:
 
                 # a or pos[:-1] = run start #b or pos[1:] = run stop #diagonal[a] is matrix value       
                 # adjust condition for pos[:-1] != padVal = 0 to != padVal = eps or NaN or whatever pad value
+                # KNOWN ISSUE (see Docs/KnownIssues.md): the runs of the background are removed from the gray levels, but not from the lengths, so the
+                # lengths can belong to a different run. The equal runs of a line are counted only once, and the lines with only one voxel are ignored
                 rle = list(zip([n for n in diagonal[pos[:-1]] if n != padVal], pos[1:] - pos[:-1]))
                 rle = [[numpy.where(grayLevels == x)[0][0], y - 1] for x, y in
                        rle]  # rle = map(lambda (x,y): [voxelToIndexDict[x],y-1], rle)
