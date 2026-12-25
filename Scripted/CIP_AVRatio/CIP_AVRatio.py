@@ -911,6 +911,8 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                 slicer.util.warningDisplay('There is nothing to save. Please place the long and short rulers of an airway or a vessel',
                                            windowTitle='Data not saved')
                 return
+            # KNOWN ISSUE (see Docs/KnownIssues.md): each time that the data are saved, all the sets of the volume are stored again, so
+            # there can be repeated rows, that are also displayed in the PDF report
             # If the data cannot be saved, the error is displayed by the reports widget
             self.reportsWidget.insertRows(rows)
             message = 'The data were saved successfully'

@@ -694,6 +694,7 @@ class CIP_PAARatioLogic(ScriptedLoadableModuleLogic):
     BOTH = 3
     SLICEFACTOR = 0.6
 
+    # KNOWN ISSUE (see Docs/KnownIssues.md): these are voxel indices for a matrix of 512x512, so the rulers can be outside of smaller images
     # Default XY coordinates for Aorta and PA (the Z will be estimated depending on the number of slices)
     defaultAorta1 = [220, 170, 0]
     defaultAorta2 = [275, 175, 0]

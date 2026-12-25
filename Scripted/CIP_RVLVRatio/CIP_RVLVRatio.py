@@ -686,6 +686,7 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
     BOTH = 3
     SLICEFACTOR = 0.33
 
+    # KNOWN ISSUE (see Docs/KnownIssues.md): these are voxel indices for a matrix of 512x512, so the rulers can be outside of smaller images
     # TODO: MODIFY THIS
     # Default XY coordinates for RV and LV (the Z will be estimated depending on the number of slices)
     defaultRV1 = [250, 170, 0]
