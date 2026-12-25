@@ -392,16 +392,7 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
                if not CTNode:
                    self.applyButton.enabled = True
                    return False
-               if self.preProcessingWidget.filterOnRadioButton.checked:
-                   volumesLogic = slicer.modules.volumes.logic()
-                   clonedCTNode = volumesLogic.CloneVolume(slicer.mrmlScene, CTNode, 'Cloned Volume')
-                   self.filterInputCT(clonedCTNode)
-                   self.createLungLabelMap(clonedCTNode,labelNode)
-                   slicer.mrmlScene.RemoveNode(clonedCTNode)
-                   for color in ['Red', 'Yellow', 'Green']:
-                       slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetBackgroundVolumeID(CTNode.GetID())
-               else:
-                   self.createLungLabelMap(CTNode,labelNode)
+               self.createLungLabelMap(CTNode,labelNode)
                
            else:
                qt.QMessageBox.warning(slicer.util.mainWindow(),
@@ -452,22 +443,20 @@ class CIP_InteractiveLobeSegmentationWidget(ScriptedLoadableModuleWidget):
             slicer.app.layoutManager().sliceWidget(color).sliceLogic().GetSliceCompositeNode().SetLabelVolumeID(
                 self.outputSelector.currentNode().GetID())
         
-    def filterInputCT(self, input_node):
-        # self.applyButton.enabled = False
-        self.applyButton.text = "Filtering..."
-        self.applyButton.repaint()
-        slicer.app.processEvents()
-
-        self.preProcessingWidget.filterInputCT(input_node)
-        
     def createLungLabelMap(self, input_node, label_node):
-        """Create the lung label map
+        """Create the lung label map from the CT, or from the filtered CT if the user turned on the filter. The CT is not modified
         """
+        if self.preProcessingWidget.isFilterEnabled:
+            self.applyButton.text = "Filtering..."
+            self.applyButton.repaint()
+            slicer.app.processEvents()
+        volume = self.preProcessingWidget.getVolumeForLabelMap(input_node)
+
         self.applyButton.text = "Creating Label Map..."
         self.applyButton.repaint()
         slicer.app.processEvents()
 
-        self.preProcessingWidget.createPartialLM(input_node, label_node)
+        self.preProcessingWidget.createPartialLM(volume, label_node)
 
         SlicerUtil.changeLabelmapOpacity(0.5)
         self.labelSelector.setCurrentNode(label_node)
