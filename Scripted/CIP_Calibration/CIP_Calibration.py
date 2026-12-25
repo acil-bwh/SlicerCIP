@@ -180,8 +180,8 @@ class CIP_CalibrationWidget(ScriptedLoadableModuleWidget,VTKObservationMixin):
                 self._createSegmentation_()
                 slicer.app.applicationLogic().FitSliceToAll()
 
-        if self.outputSegmentation is not None and slicer.app.layoutManager() is not None:
-            # Set paint effect (Slicer crashes if there are no slice views)
+        if self.outputSegmentation is not None:
+            # Set paint effect
             self.editor.setActiveEffect("Paint")
             effect = self.editor.widget.activeEffect()
             if effect:
@@ -594,6 +594,30 @@ class CIP_CalibrationTest(ScriptedLoadableModuleTest):
         self.assertNotEqual(widget.inputVolume, ct)
         self.assertEqual(widget.inputVolume, widget.volumeSelector.currentNode())
         self.assertIsNotNone(widget.outputSegmentation)
+
+    def test_transformedVolume(self):
+        """ The marks stay in the same voxels when the volume has a transform, or it is added after marking """
+        widget = self._createWidget()
+        widget.enter()
+        transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+        transform.SetMatrixTransformToParent(slicer.util.vtkMatrixFromArray(
+            np.array([[0, -1, 0, 500], [1, 0, 0, 20], [0, 0, 1, 7], [0, 0, 0, 1]], float)))
+        ct = self._createVolume("ct", self._getArray())
+        self._paint(widget)
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        widget.calibrateButton.click()
+        ct.HardenTransform()
+        widget.calibrateButton.click()
+        # Start with the transform
+        ct.SetAndObserveTransformNodeID(transform.GetID())
+        widget.resetButton.click()
+        self._paint(widget)
+        widget.calibrateButton.click()
+        calibrated = self._getCalibratedVolumes()
+        self.assertEqual(len(calibrated), 3)
+        for node in calibrated:
+            np.testing.assert_array_equal(slicer.util.arrayFromVolume(node), self._getExpectedArray())
+        self.assertEqual([node.GetTransformNodeID() for node in calibrated], [transform.GetID(), None, transform.GetID()])
 
     def test_closeScene(self):
         """ Close the scene while the user is in the module, and in another module """
