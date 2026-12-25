@@ -6,7 +6,7 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 
 from CIP.logic.SlicerUtil import SlicerUtil
-from CIP.logic import Util
+from CIP.logic import Util, VolumeRulers
 from CIP.ui import CaseReportsWidget
 
 #
@@ -246,11 +246,6 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
 
     def enter(self):
         """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
-        # activeVolumeId = SlicerUtil.getActiveVolumeIdInRedSlice()
-        # if activeVolumeId is not None:
-        #     self.volumeSelector.setCurrentNodeID(activeVolumeId)
-        #     if activeVolumeId not in self.logic.currentVolumesLoaded:
-        #         self.placeDefaultRulers(activeVolumeId)
         # Save state
         self.saveStateBeforeEnteringModule()
 
@@ -262,6 +257,8 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
             SlicerUtil.displayBackgroundVolume(volumeId)
             # Show the current rulers (if existing)
             self.logic.rulersVisible(volumeId, visible=True)
+        self.logic.observeRulers(volumeId, self.onRulerUpdated)
+        self.refreshTextboxes()
 
         # This module always works in Axial
         SlicerUtil.changeLayoutToAxial()
@@ -272,6 +269,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         """This is invoked every time that we switch to another module (not only when Slicer is closed)."""
         # Stop listening to Scene events
         self.__removeSceneObservables()
+        self.logic.rulers.removeObservers()
 
         # Hide rulers
         if self.currentVolumeId:
@@ -283,6 +281,7 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
     def cleanup(self):
         """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
         self.__removeSceneObservables()
+        self.logic.rulers.removeObservers()
         self.reportsWidget.cleanup()
         self.reportsWidget = None
 
@@ -388,40 +387,6 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         # Refresh the data in the viewer
         redSliceNode.UpdateMatrices()
 
-    def placeDefaultRulers(self, volumeId):
-        """ Set the Aorta and PA rulers to a default estimated position and jump to that slice
-        :param volumeId:
-        """
-        if not volumeId:
-            return
-        # Hide all the actual ruler nodes
-        self.logic.hideAllRulers()
-        # Remove the current rulers for this volume
-        self.logic.removeRulers(volumeId)
-        # Create the default rulers
-        self.logic.createDefaultRulers(volumeId, self.onRulerUpdated)
-        # Activate both structures
-        self.structuresButtonGroup.buttons()[0].setChecked(True)
-        # Jump to the slice where the rulers are
-        self.jumpToTemptativeSlice(volumeId)
-        # Place the rulers in the current slice
-        self.placeRuler()
-        # Add the current volume to the list of loaded volumes
-        #self.logic.currentVolumesLoaded.add(volumeId)
-
-        # Modify the zoom of the Red slice
-        redSliceNode = slicer.util.getFirstNodeByClassByName("vtkMRMLSliceNode", "Red")
-        factor = 0.5
-        newFOVx = redSliceNode.GetFieldOfView()[0] * factor
-        newFOVy = redSliceNode.GetFieldOfView()[1] * factor
-        newFOVz = redSliceNode.GetFieldOfView()[2]
-        redSliceNode.SetFieldOfView( newFOVx, newFOVy, newFOVz )
-        # Move the camera up to fix the view
-        redSliceNode.SetXYZOrigin(0, 50, 0)
-        # Refresh the data in the viewer
-        redSliceNode.UpdateMatrices()
-
-
     def placeRuler(self):
         """ Place one or the two rulers in the current visible slice in Red node
         """
@@ -439,7 +404,6 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         # Get the current slice
         currentSlice = self.getCurrentRedWindowSlice()
 
-        print(("Selected: ", selectedStructure))
         if selectedStructure == self.logic.BOTH:
             structures = [self.logic.LV, self.logic.RV]
         else:
@@ -524,15 +488,11 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         rv = None
         lv = None
         if not reset:
-            rulerRV, newRV = self.logic.getRulerNodeForVolumeAndStructure(self.volumeSelector.currentNodeID,
-                                                                                self.logic.RV, createIfNotExist=False)
-            rulerLV, newLV = self.logic.getRulerNodeForVolumeAndStructure(self.volumeSelector.currentNodeID,
-                                                                          self.logic.LV, createIfNotExist=False)
-            if rulerRV:
-                rv = rulerRV.GetDistanceMeasurement()
+            rv = self.logic.getRulerLength(volumeId, self.logic.RV)
+            lv = self.logic.getRulerLength(volumeId, self.logic.LV)
+            if rv is not None:
                 self.rvTextBox.setText(str(rv))
-            if rulerLV:
-                lv = rulerLV.GetDistanceMeasurement()
+            if lv is not None:
                 self.lvTextBox.setText(str(lv))
             if lv is not None and rv is not None and rv != 0:
                 try:
@@ -578,39 +538,19 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
     #########
     # EVENTS
     def onVolumeSelectorChanged(self, node):
-        #if node is not None and node.GetID() not in self.currentVolumesLoaded:
-        # if node is not None:
-        #     # New node. Load default rulers
-        #     if node.GetID() not in self.logic.currentVolumesLoaded:
-        #         self.placeDefaultRulers(node.GetID())
         logging.info("Volume selector node changed: {0}".format(
             '(None)' if node is None else node.GetName()
         ))
         # Preferred contrast (TODO: set right level)
         SlicerUtil.changeContrastWindow(1144, 447)
+        self.logic.observeRulers(self.volumeSelector.currentNodeID, self.onRulerUpdated)
         self.refreshTextboxes()
-
-    def onStructureClicked(self, button):
-        fiducialsNode = self.getFiducialsNode(self.volumeSelector.currentNodeID)
-        if fiducialsNode is not None:
-            self.__addRuler__(button.text, self.volumeSelector.currentNodeID)
-
-            markupsLogic = slicer.modules.markups.logic()
-            markupsLogic.SetActiveListID(fiducialsNode)
-
-            applicationLogic = slicer.app.applicationLogic()
-            selectionNode = applicationLogic.GetSelectionNode()
-
-            selectionNode.SetReferenceActivePlaceNodeClassName("vtkMRMLAnnotationRulerNode")
-            interactionNode = applicationLogic.GetInteractionNode()
-            interactionNode.SwitchToSinglePlaceMode()
 
     def onJumpToTemptativeSliceButtonClicked(self):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId == '':
             self.showUnselectedVolumeWarningMessage()
             return
-        #self.placeDefaultRulers(volumeId)
         self.jumpToTemptativeSlice(volumeId)
 
     def onRulerUpdated(self, node, event):
@@ -639,23 +579,15 @@ class CIP_RVLVRatioWidget(ScriptedLoadableModuleWidget):
         volumeId = self.volumeSelector.currentNodeID
         if volumeId:
             caseName = slicer.mrmlScene.GetNodeByID(volumeId).GetName()
-            coords = [0, 0, 0, 0]
             pa1 = pa2 = a1 = a2 = None
             # RV
-            rulerNode, newNode = self.logic.getRulerNodeForVolumeAndStructure(volumeId, self.logic.RV, createIfNotExist=False)
-            if rulerNode:
-                # Get current RAS coords
-                rulerNode.GetPositionWorldCoordinates1(coords)
-                rv1 = list(coords)
-                rulerNode.GetPositionWorldCoordinates2(coords)
-                rv2 = list(coords)
+            endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.RV)
+            if endpoints is not None:
+                rv1, rv2 = endpoints
             # LV
-            rulerNode, newNode = self.logic.getRulerNodeForVolumeAndStructure(volumeId, self.logic.LV, createIfNotExist=False)
-            if rulerNode:
-                rulerNode.GetPositionWorldCoordinates1(coords)
-                lv1 = list(coords)
-                rulerNode.GetPositionWorldCoordinates2(coords)
-                lv2 = list(coords)
+            endpoints = self.logic.getRulerEndpoints(volumeId, self.logic.LV)
+            if endpoints is not None:
+                lv1, lv2 = endpoints
             self.reportsWidget.insertRow(
                 caseId=caseName,
                 rvDiameterMm=self.rvTextBox.text,
@@ -713,133 +645,50 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
     defaultColor = [0.5, 0.5, 1.0]
     defaultWarningColor = [1.0, 0.0, 0.0]
 
+    # Role of the ruler of each structure. They are saved with the scene, so they should not be changed
+    ROLES = {RV: "RV", LV: "LV"}
+
     def __init__(self):
         self.currentActiveVolumeId = None
-        # self.currentVolumesLoaded = set()
+        self.rulers = VolumeRulers("CIP_RVLVRatio", "RV/LV ratio rulers")
 
-    def getRootAnnotationsNode(self):
-        """ Get the root annotations node global to the scene, creating it if necessary
-        :return: "All Annotations" vtkMRMLAnnotationHierarchyNode
-        """
-        return SlicerUtil.getRootAnnotationsNode()
-
-    def getRulersListNode(self, volumeId, createIfNotExist=True):
-        """ Get the rulers node for this volume, creating it if it doesn't exist yet
-        :param volumeId:
-        :return: "volumeId_paaRulersNode" vtkMRMLAnnotationHierarchyNode
-        """
-        # Search for the current volume hierarchy node (each volume has its own hierarchy)
-        nodeName = volumeId + '_rvlvRulersNode'
-        rulersNode = SlicerUtil.getNode(nodeName)
-
-        if rulersNode is None and createIfNotExist:
-            # Create the node
-            annotationsLogic = slicer.modules.annotations.logic()
-            rootHierarchyNode = self.getRootAnnotationsNode()
-            annotationsLogic.SetActiveHierarchyNodeID(rootHierarchyNode.GetID())
-            annotationsLogic.AddHierarchy()
-            n = rootHierarchyNode.GetNumberOfChildrenNodes()
-            rulersNode = rootHierarchyNode.GetNthChildNode(n-1)
-            # Rename the node
-            rulersNode.SetName(nodeName)
-            logging.debug("Created node " + nodeName + " (general rulers node for this volume")
-        # Return the node
-        return rulersNode
-
-    def getRulerNodeForVolumeAndStructure(self, volumeId, structureId, createIfNotExist=True, callbackWhenRulerModified=None):
-        """ Search for the right ruler node to be created based on the volume and the selected
-        structure (RV or LV).
-        It also creates the necessary node hierarchy if it doesn't exist.
+    def getRuler(self, volumeId, structureId):
+        """ Search for the ruler of a structure in a volume
         :param volumeId:
         :param structureId: RV (1), LV (2)
-        :param createIfNotExist: create the ruler node if it doesn't exist yet
-        :param callbackWhenRulerModified: function to call when the ruler node is modified
-        :return: node and a boolean indicating if the node has been created now
+        :return: vtkMRMLMarkupsLineNode or None
         """
-        isNewNode = False
-        if structureId == 0: # none
-            return None, isNewNode
-        if structureId == self.RV:
-             #nodeName = volumeId + '_paaRulers_rv'
-            nodeName = "RV"
-        elif structureId == self.LV:   # 'Pulmonary Arterial':
-        #     nodeName = volumeId + '_paaRulers_pa'
-            nodeName = "LV"
-        # Get the node that contains all the rulers for this volume
-        rulersListNode = self.getRulersListNode(volumeId, createIfNotExist=createIfNotExist)
-        node = None
-        if rulersListNode:
-            # Search for the node
-            for i in range(rulersListNode.GetNumberOfChildrenNodes()):
-                nodeWrapper = rulersListNode.GetNthChildNode(i)
-                # nodeWrapper is also a HierarchyNode. We need to look for its only child that will be the rulerNode
-                col = vtk.vtkCollection()
-                nodeWrapper.GetChildrenDisplayableNodes(col)
-                rulerNode = col.GetItemAsObject(0)
+        return self.rulers.find(volumeId, self.ROLES[structureId])
 
-                if rulerNode.GetName() == nodeName:
-                    node = rulerNode
-                    break
+    def getRulerLength(self, volumeId, structureId):
+        """ Get the length of the ruler of a structure in mm, or None if there is not a complete ruler """
+        return self.rulers.getLength(self.getRuler(volumeId, structureId))
 
-            if node is None and createIfNotExist:
-                # Create the node
-                # Set the active node, so that the new ruler is a child node
-                annotationsLogic = slicer.modules.annotations.logic()
-                annotationsLogic.SetActiveHierarchyNodeID(rulersListNode.GetID())
-                node = slicer.mrmlScene.CreateNodeByClass('vtkMRMLAnnotationRulerNode')
-                node.SetName(nodeName)
-                slicer.mrmlScene.AddNode(node)
-                isNewNode = True
-                node.AddObserver(vtk.vtkCommand.ModifiedEvent, callbackWhenRulerModified)
-                logging.debug("Created node " + nodeName + " for volume " + volumeId)
+    def getRulerEndpoints(self, volumeId, structureId):
+        """ Get the RAS coordinates of the two ends of the ruler of a structure, or None if there is not a complete ruler """
+        return self.rulers.getEndpoints(self.getRuler(volumeId, structureId))
 
-        return node, isNewNode
+    def observeRulers(self, volumeId, callback):
+        """ Call a function every time that any of the rulers of the volume is modified
+        :param volumeId:
+        :param callback: function(node, event)
+        """
+        self.rulers.removeObservers()
+        if volumeId:
+            for node in self.rulers.findAll(volumeId):
+                self.rulers.addObserver(node, callback)
 
     def hideAllRulers(self):
         """
-        Hide all the current rulers in the scene
+        Hide the rulers of this module in all the volumes
         :return:
         """
-        nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLAnnotationRulerNode")
-        for i in range(nodes.GetNumberOfItems()):
-            nodes.GetItemAsObject(i).SetDisplayVisibility(False)
+        self.rulers.hideAll()
 
     def rulersVisible(self, volumeId, visible):
         """ Show or hide all the ruler nodes
         """
-        if volumeId is not None:
-            rulersListNode = self.getRulersListNode(volumeId, False)
-            if rulersListNode:
-                for i in range(rulersListNode.GetNumberOfChildrenNodes()):
-                    nodeWrapper = rulersListNode.GetNthChildNode(i)
-                    # nodeWrapper is also a HierarchyNode. We need to look for its only child that will be the rulerNode
-                    col = vtk.vtkCollection()
-                    nodeWrapper.GetChildrenDisplayableNodes(col)
-                    rulerNode = col.GetItemAsObject(0)
-                    rulerNode.SetDisplayVisibility(visible)
-
-    def createDefaultRulers(self, volumeId, callbackWhenRulerModified):
-        """ Set the RV and LV rulers to their default position.
-        The X and Y will be configured in "defaultRV1, defaultRV2, defaultLV1, defaultLV2" properties
-        The Z will be estimated based on the number of slices of the volume
-        :param volumeId: volume id
-        :param callbackWhenRulerModified: function to invoke when the ruler is modified
-        :return: a tuple of 4 vales. For each node, return the node and a boolean indicating if the node was
-        created now
-        """
-        rv1, rv2, lv1, lv2 = self.getDefaultCoords(volumeId)
-
-        rulerNodeRV, newNodeRV = self.getRulerNodeForVolumeAndStructure(volumeId, self.RV,
-                                                                              createIfNotExist=True, callbackWhenRulerModified=callbackWhenRulerModified)
-        rulerNodeRV.SetPositionWorldCoordinates1(rv1)
-        rulerNodeRV.SetPositionWorldCoordinates2(rv2)
-
-        rulerNodeLV, newNodeLV = self.getRulerNodeForVolumeAndStructure(volumeId, self.LV,
-                                                                        createIfNotExist=True, callbackWhenRulerModified=callbackWhenRulerModified)
-        rulerNodeLV.SetPositionWorldCoordinates1(lv1)
-        rulerNodeLV.SetPositionWorldCoordinates2(lv2)
-
-        return rulerNodeRV, newNodeRV, rulerNodeLV, newNodeLV
+        self.rulers.setVisible(volumeId, visible)
 
     def stepSlice(self, volumeId, structureId, sliceStep):
         """ Move the selected ruler up or down one slice.
@@ -849,14 +698,11 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
         :return: new slice in RAS format
         """
         # Calculate the RAS coords of the slice where we should jump to
-        rulerNode, newNode = self.getRulerNodeForVolumeAndStructure(volumeId, structureId, createIfNotExist=False)
-        if not rulerNode:
+        endpoints = self.getRulerEndpoints(volumeId, structureId)
+        if endpoints is None:
             # The ruler has not been created. This op doesn't make sense
             return False
-
-        coords = [0, 0, 0, 0]
-        # Get current RAS coords
-        rulerNode.GetPositionWorldCoordinates1(coords)
+        coords = endpoints[0] + [1]
 
         # Get the transformation matrixes
         rastoijk=vtk.vtkMatrix4x4()
@@ -873,7 +719,7 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
         # Convert back to RAS, just replacing the Z
         newSlice = ijktoras.MultiplyPoint(ijkCoords)[2]
 
-        self._placeRulerInSlice_(rulerNode, structureId, volumeId, newSlice)
+        self._placeRulerInSlice_(self.getRuler(volumeId, structureId), structureId, volumeId, newSlice)
 
         return newSlice
 
@@ -883,51 +729,30 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
         :param volumeId:
         :param structureId:
         :param newSlice: slice in RAS format
-        :return: tuple with ruler node and a boolean indicating if the node was just created
         """
-        # Get the correct ruler
-        rulerNode, newNode = self.getRulerNodeForVolumeAndStructure(volumeId, structureId,
-                                    createIfNotExist=True, callbackWhenRulerModified=callbackWhenUpdated)
-
-        # Add the volume to the list of volumes that have some ruler
-        # self.currentVolumesLoaded.add(volumeId)
+        role = self.ROLES[structureId]
+        rulerNode, newNode = self.rulers.getOrCreate(volumeId, role, role)
+        if callbackWhenUpdated is not None:
+            self.rulers.addObserver(rulerNode, callbackWhenUpdated)
 
         # Move the ruler
         self._placeRulerInSlice_(rulerNode, structureId, volumeId, newSlice)
 
-        #return rulerNode, newNode
-
     def _placeRulerInSlice_(self, rulerNode, structureId, volumeId, newSlice):
         """ Move the ruler to the specified slice (in RAS format)
-        :param rulerNode: node of type vtkMRMLAnnotationRulerNode
+        :param rulerNode: node of type vtkMRMLMarkupsLineNode
         :param newSlice: slice in RAS format
-        :return: True if the operation was succesful
         """
-        coords1 = [0, 0, 0, 0]
-        coords2 = [0, 0, 0, 0]
-        # Get RAS coords of the ruler node
-        rulerNode.GetPositionWorldCoordinates1(coords1)
-        rulerNode.GetPositionWorldCoordinates2(coords2)
+        endpoints = self.rulers.getEndpoints(rulerNode)
+        if endpoints is None:
+            # New node, get default coordinates depending on the structure
+            defaultCoords = self.getDefaultCoords(volumeId)
+            endpoints = defaultCoords[0:2] if structureId == self.RV else defaultCoords[2:4]
+        coords1, coords2 = endpoints
 
         # Set the slice of the coordinate
         coords1[2] = coords2[2] = newSlice
-
-        if coords1[0] == 0 and coords1[1] == 0:
-            # New node, get default coordinates depending on the structure
-            defaultCoords = self.getDefaultCoords(volumeId)
-            if structureId == self.RV:
-                coords1[0] = defaultCoords[0][0]
-                coords1[1] = defaultCoords[0][1]
-                coords2[0] = defaultCoords[1][0]
-                coords2[1] = defaultCoords[1][1]
-            elif structureId == self.LV:
-                coords1[0] = defaultCoords[2][0]
-                coords1[1] = defaultCoords[2][1]
-                coords2[0] = defaultCoords[3][0]
-                coords2[1] = defaultCoords[3][1]
-
-        rulerNode.SetPositionWorldCoordinates1(coords1)
-        rulerNode.SetPositionWorldCoordinates2(coords2)
+        self.rulers.setEndpoints(rulerNode, coords1, coords2)
 
     def getDefaultCoords(self, volumeId):
         """ Get the default coords for rv and PA in this volume (RAS format)
@@ -962,14 +787,8 @@ class CIP_RVLVRatioLogic(ScriptedLoadableModuleLogic):
     def removeRulers(self, volumeId):
         """ Remove all the rulers for the selected volume
         :param volumeId:
-        :param structureId:
         """
-        #rulerNode, newNode = self.getRulerNodeForVolumeAndStructure(volumeId, structureId)
-        rulersListNode = self.getRulersListNode(volumeId, createIfNotExist=False)
-        if rulersListNode:
-            rulersListNode.RemoveAllChildrenNodes()
-            slicer.mrmlScene.RemoveNode(rulersListNode)
-
+        self.rulers.removeAll(volumeId)
 
     def RAStoIJK(self, volumeNode, rasCoords):
         """ Transform a list of RAS coords in IJK for a volume
