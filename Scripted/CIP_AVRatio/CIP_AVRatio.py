@@ -637,13 +637,9 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
             meanVesselDiameter = self.logic.getMeanDiameter(volumeId, self.logic.VESSEL, currentSet)
             if meanVesselDiameter is not None:
                 self.vesselMeanTextBox.setText(str(meanVesselDiameter))
-            if meanAirwayDiameter is not None and meanVesselDiameter is not None and meanVesselDiameter != 0:
-                try:
-                    ratio = meanAirwayDiameter / meanVesselDiameter
-                    ratio = round(ratio, 2)
-                    self.ratioMeanTextBox.setText(str(ratio))
-                except Exception:
-                    Util.print_last_exception()
+            ratio = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter)
+            if ratio is not None:
+                self.ratioMeanTextBox.setText(str(ratio))
 
     def showUnselectedVolumeWarningMessage(self):
         slicer.util.warningDisplay('Please select a volume', windowTitle='Select a volume')
@@ -860,6 +856,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     avRatioLong = round(airwayLongMm / vesselLongMm, 2)
                 if airwayShortMm != 0 and vesselShortMm != 0:
                     avRatioShort = round(airwayShortMm / vesselShortMm, 2)
+                avRatioMean = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter)
 
                 self.reportsWidget.insertRow(
                     caseId=caseName,
@@ -871,7 +868,7 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
                     avRatioShortMm=str(avRatioShort),
                     airwayMeanDiameterMm=str(meanAirwayDiameter),
                     vesselMeanDiameterMm=str(meanVesselDiameter),
-                    AVRationMeanMm=self.ratioMeanTextBox.text,
+                    AVRationMeanMm=str(avRatioMean) if avRatioMean is not None else '0',
                     a1_long_r=round(a1_long[0], 2) if a1_long is not None else '',
                     a1_long_a=round(a1_long[1], 2) if a1_long is not None else '',
                     a1_long_s=round(a1_long[2], 2) if a1_long is not None else '',
@@ -943,8 +940,8 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
                     meanAirwayDiameter = float(tableNode.GetCellText(rr, 7))
                     meanVesselDiameter = float(tableNode.GetCellText(rr, 8))
-                    meanRatio = float(tableNode.GetCellText(rr, 9))
-                    # ratio = airwayDiameter / vesselDiameter
+                    # Old versions stored the ratio of another set of rulers, but the mean diameters are right
+                    meanRatio = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter) or 0
 
                     pdfRows += """<tr>
                       <td align="center">{} </td>
@@ -1184,6 +1181,13 @@ class CIP_AVRatioLogic(ScriptedLoadableModuleLogic):
         if longDiameter is None or shortDiameter is None:
             return None
         return round((longDiameter + shortDiameter) / 2.0, 2)
+
+    @staticmethod
+    def getMeanRatio(meanAirwayDiameter, meanVesselDiameter):
+        """ Ratio between the mean diameters of the airway and the vessel, or None if any of them was not measured """
+        if not meanAirwayDiameter or not meanVesselDiameter:
+            return None
+        return round(meanAirwayDiameter / meanVesselDiameter, 2)
 
     def observeRulers(self, volumeId, callback):
         """ Call a function every time that any of the rulers of the volume is modified
