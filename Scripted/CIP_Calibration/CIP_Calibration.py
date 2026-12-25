@@ -451,8 +451,8 @@ class CIP_CalibrationLogic(ScriptedLoadableModuleLogic):
         @param blood_output: value expected for blood
         @return: error message if something goes wrong, or None if everything works fine
         """
-        s = slicer.util.array(scalarNode.GetName())
-        lm = slicer.util.array(labelmapNode.GetName())
+        s = slicer.util.arrayFromVolume(scalarNode)
+        lm = slicer.util.arrayFromVolume(labelmapNode)
 
         mask = lm == 1
         if not np.any(mask):
