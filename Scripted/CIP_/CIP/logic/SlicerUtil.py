@@ -737,14 +737,15 @@ class SlicerUtil:
     @staticmethod
     def changeContrastWindow(window, level):
         """ Adjust the window contrast level in the range min-max.
-        Note: it takes the first visible node in 2D windows
+        Note: it takes the first visible node in 2D windows (the volumes without a display node are skipped)
         :param window: size of the window
         :param level: center of the window
         """
         for compNode in SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode"):
             v = compNode.GetBackgroundVolumeID()
-            if v is not None and v != "":
-                displayNode = slicer.mrmlScene.GetNodeByID(v).GetDisplayNode()
+            volumeNode = slicer.mrmlScene.GetNodeByID(v) if v else None
+            displayNode = volumeNode.GetDisplayNode() if volumeNode is not None else None
+            if displayNode is not None:
                 displayNode.AutoWindowLevelOff()
                 displayNode.SetWindow(window)
                 displayNode.SetLevel(level)

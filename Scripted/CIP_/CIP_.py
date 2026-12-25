@@ -369,6 +369,32 @@ class CIP_Test(ScriptedLoadableModuleTest):
         slicer.util.arrayFromVolume(clone)[:] = 0
         self.assertEqual(slicer.util.arrayFromVolume(ct).max(), 23)
 
+    def test_changeContrastWindow(self):
+        """ The volumes that do not have a display node (ex: a scene is being loaded) are skipped """
+        nodes = SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode")
+        created = []
+        while len(nodes) < 2:
+            node = slicer.vtkMRMLSliceCompositeNode()
+            node.SetLayoutName("Test{}".format(len(nodes)))
+            created.append(slicer.mrmlScene.AddNode(node))
+            nodes = SlicerUtil.getNodesByClass("vtkMRMLSliceCompositeNode")
+        ct, other = self._createVolume(np.zeros((2, 3, 4)), "ct"), self._createVolume(np.zeros((2, 3, 4)), "other")
+        displayNode = ct.GetDisplayNode()
+        for i, volumeID in enumerate(("vtkMRMLScalarVolumeNodeNotLoadedYet", other.GetID())):
+            for node in nodes:
+                node.SetBackgroundVolumeID(None)
+            nodes[0].SetBackgroundVolumeID(volumeID)
+            # If there are views, they always create the display node of a volume that is displayed
+            slicer.mrmlScene.RemoveNode(other.GetDisplayNode())
+            if other.GetDisplayNode() is not None:
+                break
+            SlicerUtil.changeContrastWindow(350 + i, 40)
+            nodes[1].SetBackgroundVolumeID(ct.GetID())
+            SlicerUtil.changeContrastWindow(350 + i, 40)
+            self.assertEqual((displayNode.GetWindow(), displayNode.GetLevel()), (350 + i, 40))
+        for node in created:
+            slicer.mrmlScene.RemoveNode(node)
+
     def test_findChild(self):
         parent = qt.QWidget()
         parent.setLayout(qt.QVBoxLayout())
@@ -622,6 +648,8 @@ class CIP_Test(ScriptedLoadableModuleTest):
         self.assertEqual((rulers.find(volumes[1], "PA"), rulers.find(volumes[1], "A"), rulers.find(None, "PA")), (b, None, None))
         self.assertEqual((rulers.getVolume(b), rulers.getRole(b)), (volumes[1], "PA"))
         self.assertEqual((rulers.findAll(), rulers.findAll(volumes[0]), other.findAll()), ([a, b], [a], [c]))
+        # There is not any volume selected
+        self.assertEqual((rulers.findAll(""), rulers.getRoles(""), rulers.find("", "PA")), ([], [], None))
         self.assertEqual(a.GetDisplayNode().GetSelectedColor(), (0.5, 0.5, 1))
         with self.assertRaises(ValueError):
             rulers.getOrCreate("missing", "PA")

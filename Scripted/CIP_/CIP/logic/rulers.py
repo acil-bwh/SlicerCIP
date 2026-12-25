@@ -45,8 +45,10 @@ class VolumeRulers(object):
 
     def findAll(self, volume=None):
         """ Get a list with all the rulers of this module
-        :param volume: volume node or id. If it is None, get the rulers of all the volumes
+        :param volume: volume node or id. If it is None, get the rulers of all the volumes. An empty id is no volume, so it has no rulers
         """
+        if isinstance(volume, str) and not volume:
+            return []
         volumeID = self.__getVolumeID__(volume)
         nodes = []
         for node in slicer.util.getNodesByClass(self.LINE_CLASS):
