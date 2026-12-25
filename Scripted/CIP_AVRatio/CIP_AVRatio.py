@@ -948,32 +948,34 @@ class CIP_AVRatioWidget(ScriptedLoadableModuleWidget):
 
             pdfRows = """"""
             for rr in range(tableNode.GetNumberOfRows()):
-                if tableNode.GetCellText(rr, 0) == caseName:
-                    dateCol = tableNode.GetNumberOfColumns() - 2
-                    date = tableNode.GetCellText(rr, dateCol).split(' ')[0]
-                    rasLocationAL = [float(tableNode.GetCellText(rr, 10)), float(tableNode.GetCellText(rr, 11)),
-                                     float(tableNode.GetCellText(rr, 12))]
-                    rasLocationAS = [float(tableNode.GetCellText(rr, 13)), float(tableNode.GetCellText(rr, 14)),
-                                     float(tableNode.GetCellText(rr, 15))]
-
-                    rasLocation = (np.asarray(rasLocationAL) + np.asarray(rasLocationAS)) / 2.0
-                    rasLocation = rasLocation.tolist()
-
-                    ijkCoords = self.RAStoIJK(scalarVolumeNode, rasLocation)
-                    ijkLocation = str([int(ijkCoords[0]), int(ijkCoords[1]), int(ijkCoords[2])])
-
-                    meanAirwayDiameter = float(tableNode.GetCellText(rr, 7))
-                    meanVesselDiameter = float(tableNode.GetCellText(rr, 8))
+                # Values of the row by column. The ones that were not measured are empty (0 in old versions)
+                row = dict((description, tableNode.GetCellText(rr, i))
+                           for i, description in enumerate(reportsWidgetLogic.columnsDict.values()))
+                if row["caseId"] == caseName:
+                    date = row[reportsWidgetLogic.TIMESTAMP_COLUMN_KEY].split(' ')[0]
+                    meanAirwayDiameter = float(row["airwayMeanDiameterMm"] or 0)
+                    meanVesselDiameter = float(row["vesselMeanDiameterMm"] or 0)
                     # Old versions stored the ratio of another set of rulers, but the mean diameters are right
-                    meanRatio = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter) or 0
+                    meanRatio = self.logic.getMeanRatio(meanAirwayDiameter, meanVesselDiameter)
+
+                    ijkLocation = "-"
+                    if meanAirwayDiameter:
+                        # Center of the long ruler of the airway
+                        rasLocation = np.mean([[float(row["{}_long_{}".format(point, axis)]) for axis in "ras"]
+                                               for point in ("a1", "a2")], axis=0)
+                        rasLocation = rasLocation.tolist()
+
+                        ijkCoords = self.RAStoIJK(scalarVolumeNode, rasLocation)
+                        ijkLocation = str([int(ijkCoords[0]), int(ijkCoords[1]), int(ijkCoords[2])])
 
                     pdfRows += """<tr>
                       <td align="center">{} </td>
                       <td align="center">{} </td>
-                      <td align="center">{:.2f} </td>
-                      <td align="center">{:.2f} </td>
-                      <td align="center">{:.2f} </td>
-                    </tr>""".format(date, ijkLocation, meanAirwayDiameter, meanVesselDiameter, meanRatio)
+                      <td align="center">{} </td>
+                      <td align="center">{} </td>
+                      <td align="center">{} </td>
+                    </tr>""".format(date, ijkLocation, *["{:.2f}".format(value) if value else "-"
+                                                         for value in (meanAirwayDiameter, meanVesselDiameter, meanRatio)])
 
             values["@@TABLE_ROWS@@"] = pdfRows
 
