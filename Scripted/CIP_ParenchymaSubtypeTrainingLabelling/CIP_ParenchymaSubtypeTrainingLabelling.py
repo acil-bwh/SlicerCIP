@@ -5,6 +5,7 @@ First version: Jorge Onieva (ACIL, jonieva@bwh.harvard.edu). 11/2014'''
 import os, sys
 import shutil
 import tempfile
+import unittest.mock
 
 import numpy as np
 import qt, vtk, ctk, slicer
@@ -259,7 +260,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         :param volumeNode: volume node or None
         """
         if self.currentVolumeLoaded is not None and volumeNode != self.currentVolumeLoaded:
-            self.updateLabelmap()
+            self._updateLabelmapBeforeLeaving_()
         self.currentVolumeLoaded = volumeNode
         for node in self.logic.getSegmentations():
             node.SetDisplayVisibility(self.logic.isLinked(node, volumeNode))
@@ -284,42 +285,18 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.logic.linkSegmentation(segmentationNode, volumeNode)
             labelmapNode = self.logic.findLabelmap(volumeNode)
             try:
-                self._loadInEditor_(labelmapNode, segmentationNode)
+                self.editor.loadLabelmap(labelmapNode, segmentationNode)
                 if labelmapNode is not None:
                     self.logic.linkLabelmap(labelmapNode, volumeNode)
             except ValueError as ex:
                 slicer.util.errorDisplay("The labelmap will not be used. {}".format(ex))
-                self._loadInEditor_(None, segmentationNode)
+                self.editor.loadLabelmap(None, segmentationNode)
         else:
-            self.logic.followVolumeTransform(segmentationNode, volumeNode)
-            self.editor.widget.setSegmentationNode(segmentationNode)
-            self.editor.widget.setSourceVolumeNode(volumeNode)
-
-    def _loadInEditor_(self, labelmapNode, segmentationNode):
-        """ Start editing a labelmap of the current volume. The voxels must be the same, without taking the transforms into account:
-        the files do not have them, and Slicer always reports a mismatch when the volumes have one, although it is the same.
-        If the labelmap is not valid it raises a ValueError, and nothing is modified
-        :param labelmapNode: labelmap node, or None to start with an empty segmentation
-        :param segmentationNode: segmentation of the current volume
-        """
-        transformID = self.currentVolumeLoaded.GetTransformNodeID()
-        labelmapTransformID = None if labelmapNode is None else labelmapNode.GetTransformNodeID()
-        if labelmapTransformID not in (None, transformID):
-            raise ValueError("The transform of the labelmap {} is not the one of the volume {}".format(
-                labelmapNode.GetName(), self.currentVolumeLoaded.GetName()))
-        self.currentVolumeLoaded.SetAndObserveTransformNodeID(None)
-        if labelmapNode is not None:
-            labelmapNode.SetAndObserveTransformNodeID(None)
-        try:
-            self.editor.loadLabelmap(labelmapNode, segmentationNode)
-            labelmapTransformID = transformID
-        finally:
-            self.currentVolumeLoaded.SetAndObserveTransformNodeID(transformID)
-            if labelmapNode is not None:
-                labelmapNode.SetAndObserveTransformNodeID(labelmapTransformID)
+            self.editor.editSegmentation(segmentationNode)
 
     def updateLabelmap(self):
-        """ Copy the segmentation to the labelmap node of the current volume, if there are changes
+        """ Copy the segmentation to the labelmap node of the current volume, if there are changes or the volume was moved.
+        A ValueError is raised if it is not possible
         :return: labelmap node
         """
         segmentationNode, volumeNode = self.editor.segmentationNode, self.currentVolumeLoaded
@@ -327,7 +304,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             # The volume was removed
             return None
         labelmapNode = self.logic.getLabelmap(volumeNode)
-        if labelmapNode is None or self.logic.isModified(segmentationNode):
+        if labelmapNode is None or self.logic.isModified(segmentationNode) or not self.editor.hasVolumeGeometry(labelmapNode):
             isNew = labelmapNode is None
             slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
             try:
@@ -342,6 +319,13 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
             self.logic.setModified(segmentationNode, False)
         return labelmapNode
 
+    def _updateLabelmapBeforeLeaving_(self):
+        """ Update the labelmap when the user goes to another volume or module. If there is an error, the segmentation is kept """
+        try:
+            self.updateLabelmap()
+        except ValueError as ex:
+            slicer.util.errorDisplay("The labelmap was not updated. {}".format(ex))
+
     def loadLabelmap(self, labelmapNode):
         """ Replace the segmentation of the current volume with the contents of a labelmap
         :param labelmapNode: labelmap node. It becomes the labelmap of the volume
@@ -350,7 +334,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         previousLabelmapNode = self.logic.getLabelmap(self.currentVolumeLoaded)
         self.isLoadingLabels = True
         try:
-            self._loadInEditor_(labelmapNode, self.editor.segmentationNode)
+            self.editor.loadLabelmap(labelmapNode, self.editor.segmentationNode)
         except ValueError as ex:
             slicer.util.errorDisplay(str(ex))
             return False
@@ -415,8 +399,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
         if self.currentVolumeLoaded is None:
             return
         self.editor.selectLabel(self.getSelectedLabel())
-        if self.isEntered and slicer.app.layoutManager() is not None:
-            # The effects of Slicer need the slice views
+        if self.isEntered:
             self.editor.setActiveEffect("Paint")
 
     def saveResults(self):
@@ -519,7 +502,7 @@ class CIP_ParenchymaSubtypeTrainingLabellingWidget(ScriptedLoadableModuleWidget)
     def exit(self):
         self.isEntered = False
         # The other modules can use the labelmap
-        self.updateLabelmap()
+        self._updateLabelmapBeforeLeaving_()
         self.editor.exit()
 
     def cleanup(self):
@@ -640,21 +623,6 @@ class CIP_ParenchymaSubtypeTrainingLabellingLogic(ScriptedLoadableModuleLogic, V
         """ Make a segmentation the one of a volume """
         segmentationNode.SetName("{}_parenchymaTraining".format(volumeNode.GetName()))
         segmentationNode.SetNodeReferenceID(self.VOLUME_REFERENCE_ROLE, volumeNode.GetID())
-        self.followVolumeTransform(segmentationNode, volumeNode)
-
-    def followVolumeTransform(self, segmentationNode, volumeNode):
-        """ Apply always the transform of a volume to its segmentation (ex: Slicer adds one to the CTs with a variable distance
-        between slices). Otherwise, the labels would be in other voxels, or out of the volume """
-        if segmentationNode.GetTransformNodeID() != volumeNode.GetTransformNodeID():
-            segmentationNode.SetAndObserveTransformNodeID(volumeNode.GetTransformNodeID())
-            self.setModified(segmentationNode, True)
-        if not self.hasObserver(volumeNode, volumeNode.TransformModifiedEvent, self._onVolumeTransformModified_):
-            self.addObserver(volumeNode, volumeNode.TransformModifiedEvent, self._onVolumeTransformModified_)
-
-    def _onVolumeTransformModified_(self, volumeNode, event):
-        segmentationNode = self.getSegmentation(volumeNode)
-        if segmentationNode is not None:
-            self.followVolumeTransform(segmentationNode, volumeNode)
 
     def getLabelmapName(self, volumeNode):
         """ Name of the labelmap node and of the file for a volume """
@@ -1039,6 +1007,15 @@ class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
         widget.logic.setModified(widget.editor.segmentationNode, True)
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.updateLabelmap()), expected)
 
+        # The labels are kept, and the user is told, when they do not match the volume any more
+        slicer.util.updateVolumeFromArray(volumeNode, np.zeros((7, 8, 10), np.int16))
+        self.assertFalse(widget.saveResults())
+        with unittest.mock.patch("slicer.util.errorDisplay") as errorDisplay:
+            widget.volumeSelector.setCurrentNode(self._createVolume("case2"))
+            self.assertEqual(errorDisplay.call_count, 1)
+        self.assertEqual(widget.currentVolumeLoaded.GetName(), "case2")
+        self.assertTrue(widget.logic.hasLabels(widget.logic.getSegmentation(volumeNode)))
+
     def test_mouse(self):
         """ Paint and erase with the mouse in the axial view """
         if not self._hasViews("test_mouse"):
@@ -1052,9 +1029,10 @@ class CIP_ParenchymaSubtypeTrainingLabellingTest(ScriptedLoadableModuleTest):
         self._select(widget, typeId=4)
         self._select(widget, subtypeId=16, regionId=8)
         interactor = slicer.app.layoutManager().sliceWidget("Red").sliceView().interactor()
-        width, height = interactor.GetSize()
 
         def click():
+            # Always in the center: the size of the view can change if the main window has just been resized
+            width, height = interactor.GetSize()
             interactor.SetEventInformation(width // 2, height // 2)
             for event in ("MouseMoveEvent", "LeftButtonPressEvent", "LeftButtonReleaseEvent"):
                 interactor.InvokeEvent(event)
