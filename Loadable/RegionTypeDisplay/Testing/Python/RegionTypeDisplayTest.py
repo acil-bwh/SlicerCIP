@@ -173,6 +173,54 @@ class RegionTypeDisplayTest(unittest.TestCase):
         self.assertEqual(self.displayedColor(nodes[0], 515), color)
         self.assertEqual(self.displayedColor(nodes[0], 2)[3], 0)
 
+    def test_visibleLabelsAreKept(self):
+        """ Showing an output again does not change its visible regions and types, or their colors """
+        slider = slicer.util.findChild(self.widget, "RegionTypeSlider")
+        a = self.createLabelMap([2, 515], "A")
+        b = self.createLabelMap([2, 515], "B")
+        outputA = self.selectInput(a)
+        self.regions.setCurrentText("LeftLung")
+        self.types.setCurrentText("Airway")
+        slider.setValue(40)
+        colors = [self.displayedColor(outputA, value) for value in (2, 515)]
+        self.assertEqual([color[3] for color in colors], [0, 255])
+
+        def check(output):
+            self.assertEqual([self.displayedColor(output, value) for value in (2, 515)], colors)
+            self.assertEqual((self.regions.currentText, self.types.currentText), ("LeftLung", "Airway"))
+            self.assertEqual(slicer.util.findChild(self.widget, "RegionTypeSlider").value, 40)
+
+        # A new output shows everything
+        outputB = self.selectInput(b)
+        self.assertEqual((self.regions.currentText, self.types.currentText), ("ALL REGIONS", "ALL TYPES"))
+        self.assertEqual([self.displayedColor(outputB, value)[3] for value in (2, 515)], [255, 255])
+        self.selectInput(a)
+        check(outputA)
+        self.outputSelector.setCurrentNode(outputB)
+        self.outputSelector.setCurrentNode(outputA)
+        check(outputA)
+
+        # The panel is opened after the scene is loaded
+        slicer.mrmlScene.RemoveNode(outputB)
+        slicer.mrmlScene.RemoveNode(b)
+        path = os.path.join(self.folder, "scene.mrb")
+        self.assertTrue(slicer.util.saveScene(path))
+        self.widget.setMRMLScene(None)
+        slicer.mrmlScene.Clear(0)
+        slicer.util.loadScene(path)
+        self.createWidget()
+        output = slicer.util.getNode("A_RegionType")
+        self.assertEqual(self.outputSelector.currentNode(), output)
+        output.GetDisplayNode().Modified()  # See test_scene
+        check(output)
+
+        # Everything is shown if the image does not have the selected region any more
+        vtk_to_numpy(output.GetImageData().GetPointData().GetScalars())[:] = 1
+        output.GetImageData().Modified()
+        self.selectInput(slicer.util.getNode("A"))
+        self.assertEqual((self.regions.currentText, self.types.currentText), ("ALL REGIONS", "ALL TYPES"))
+        self.assertEqual(self.displayedColor(output, 1)[3], 255)
+
     def test_changesOfOutputAreKept(self):
         """ Showing an output again does not replace the changes that were made in it """
         labelMap = self.createLabelMap([2, 515], "A", (0.703125, 0.703125, 1.2345678), (-123.456789, 98.7654321, 3.3))

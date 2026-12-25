@@ -61,16 +61,17 @@ private:
   Q_DECLARE_PRIVATE(qSlicerRegionTypeModuleWidget);
   Q_DISABLE_COPY(qSlicerRegionTypeModuleWidget);
 
-  /// Fill the lists of regions and types of the output
-  void updateRegionAndTypeLists();
+  /// Fill the lists of regions and types of the output.
+  /// If showAll is false, select what the output shows and do not change its display.
+  void updateRegionAndTypeLists(bool showAll);
   /// Get the output that belongs to a labelmap, or NULL if there is not any
   vtkMRMLRegionTypeNode* findRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
   /// Link the labelmap to the output, and copy to it the image, the geometry and the transform of the labelmap.
   /// If the output has an image, only what has changed in the labelmap since the last copy is copied,
-  /// to keep the changes that were made in the output.
-  void copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
-  /// Set the output, show it in the widgets and make it the active labelmap.
-  void setRegionTypeNode(vtkMRMLRegionTypeNode* node);
+  /// to keep the changes that were made in the output. Return true if the image is copied.
+  bool copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap);
+  /// Set the output, show it in the widgets and make it the active labelmap. See updateRegionAndTypeLists()
+  void setRegionTypeNode(vtkMRMLRegionTypeNode* node, bool showAll);
 
   vtkWeakPointer<vtkMRMLRegionTypeNode> regionTypeNode;
 };

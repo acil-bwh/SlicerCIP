@@ -186,16 +186,18 @@ void qSlicerRegionTypeModuleWidget::setup()
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerRegionTypeModuleWidget::updateRegionAndTypeLists()
+void qSlicerRegionTypeModuleWidget::updateRegionAndTypeLists(bool showAll)
 {
   Q_D(qSlicerRegionTypeModuleWidget);
+  vtkMRMLRegionTypeDisplayNode* displayNode = this->regionTypeNode ? this->regionTypeNode->GetRegionTypeDisplayNode() : 0;
   {
   // updateDisplay() needs both lists
   QSignalBlocker blockRegions(d->RegionLabelsComboBox);
   QSignalBlocker blockTypes(d->TypeLabelsComboBox);
+  QSignalBlocker blockSlider(d->RegionTypeSlider);
   d->RegionLabelsComboBox->clear();
   d->TypeLabelsComboBox->clear();
-  if (this->regionTypeNode && this->regionTypeNode->GetRegionTypeDisplayNode())
+  if (displayNode)
     {
     // The data of each item are the value of the region or the type, or -1 for all of them
     d->RegionLabelsComboBox->addItem("ALL REGIONS", -1);
@@ -210,9 +212,28 @@ void qSlicerRegionTypeModuleWidget::updateRegionAndTypeLists()
       {
       d->TypeLabelsComboBox->addItem(QString::fromStdString(types[i]), int(this->regionTypeNode->GetAvailableTypes()[i]));
       }
+    if (!showAll)
+      {
+      const int regionIndex = d->RegionLabelsComboBox->findData(displayNode->GetShownRegion());
+      const int typeIndex = d->TypeLabelsComboBox->findData(displayNode->GetShownType());
+      d->RegionTypeSlider->setValue(qRound(displayNode->GetShownColorBlend() * 100));
+      if (regionIndex >= 0 && typeIndex >= 0)
+        {
+        d->RegionLabelsComboBox->setCurrentIndex(regionIndex);
+        d->TypeLabelsComboBox->setCurrentIndex(typeIndex);
+        }
+      else
+        {
+        // The output does not have the selected region or type any more
+        showAll = true;
+        }
+      }
     }
   }
-  this->updateDisplay();
+  if (showAll)
+    {
+    this->updateDisplay();
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -241,8 +262,8 @@ void qSlicerRegionTypeModuleWidget::onInputVolumeChanged(vtkMRMLNode* node)
     outputNode = vtkMRMLRegionTypeNode::SafeDownCast(labelMap->GetScene()->AddNode(newNode.GetPointer()));
     }
   this->regionTypeNode = outputNode;
-  this->copyInputToRegionTypeNode(labelMap);
-  this->setRegionTypeNode(outputNode);
+  const bool copied = this->copyInputToRegionTypeNode(labelMap);
+  this->setRegionTypeNode(outputNode, copied);
 }
 
 //-----------------------------------------------------------------------------
@@ -262,12 +283,13 @@ void qSlicerRegionTypeModuleWidget::onOutputVolumeChanged(vtkMRMLNode* node)
   Q_D(qSlicerRegionTypeModuleWidget);
   vtkMRMLRegionTypeNode* outputNode = vtkMRMLRegionTypeNode::SafeDownCast(node);
   this->regionTypeNode = outputNode;
+  bool copied = false;
   if (outputNode && !outputNode->GetImageData())
     {
     // New node
-    this->copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()));
+    copied = this->copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode::SafeDownCast(d->InputVolumeComboBox->currentNode()));
     }
-  this->setRegionTypeNode(outputNode);
+  this->setRegionTypeNode(outputNode, copied);
 }
 
 //-----------------------------------------------------------------------------
@@ -323,11 +345,11 @@ vtkMRMLRegionTypeNode* qSlicerRegionTypeModuleWidget::findRegionTypeNode(vtkMRML
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerRegionTypeModuleWidget::copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap)
+bool qSlicerRegionTypeModuleWidget::copyInputToRegionTypeNode(vtkMRMLLabelMapVolumeNode* labelMap)
 {
   if (!labelMap || !labelMap->GetImageData() || !this->regionTypeNode || this->regionTypeNode == labelMap)
     {
-    return;
+    return false;
     }
   const std::string imageText = GetImageText(labelMap->GetImageData());
   vtkNew<vtkMatrix4x4> ijkToRAS;
@@ -360,10 +382,11 @@ void qSlicerRegionTypeModuleWidget::copyInputToRegionTypeNode(vtkMRMLLabelMapVol
     }
   // It must not have the display and storage nodes of the input: saving it would replace the file of the input
   this->regionTypeNode->CreateDefaultDisplayNodes();
+  return copyImage;
 }
 
 //-----------------------------------------------------------------------------
-void qSlicerRegionTypeModuleWidget::setRegionTypeNode(vtkMRMLRegionTypeNode* node)
+void qSlicerRegionTypeModuleWidget::setRegionTypeNode(vtkMRMLRegionTypeNode* node, bool showAll)
 {
   Q_D(qSlicerRegionTypeModuleWidget);
   this->regionTypeNode = node;
@@ -371,7 +394,7 @@ void qSlicerRegionTypeModuleWidget::setRegionTypeNode(vtkMRMLRegionTypeNode* nod
   QSignalBlocker blockOutput(d->OutputVolumeComboBox);
   d->OutputVolumeComboBox->setCurrentNode(node);
   }
-  this->updateRegionAndTypeLists();
+  this->updateRegionAndTypeLists(showAll);
   if (!node || !node->GetScene())
     {
     return;

@@ -69,6 +69,14 @@ class VTK_SLICER_REGIONTYPE_MODULE_MRML_EXPORT vtkMRMLRegionTypeDisplayNode   : 
   virtual void ShowSelectedRegionType(vtkMRMLRegionTypeNode* node,
                                       unsigned char region, unsigned char type,
                                       double regionTypeColorBlend);
+
+  ///
+  /// Region, type and color blend of the last call to one of the previous Show methods. They are saved in the scene.
+  /// The region or the type is -1 if all of them are shown. The blend is 0 if it was not set.
+  int GetShownRegion();
+  int GetShownType();
+  double GetShownColorBlend();
+
   ///
   /// Make the color table large enough for all the region/type values in ImageData, and name the colors.
   /// The colors and the visibility of the existing values are not changed.

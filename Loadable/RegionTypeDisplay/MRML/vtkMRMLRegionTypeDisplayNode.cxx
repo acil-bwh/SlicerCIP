@@ -28,8 +28,32 @@ Version:   $Revision: 1.2 $
 #include <vtkObjectFactory.h>
 
 // STD includes
+#include <sstream>
 #include <string>
 #include <vector>
+
+namespace
+{
+const char* const ShownRegionAttribute = "RegionType.ShownRegion";
+const char* const ShownTypeAttribute = "RegionType.ShownType";
+const char* const ShownColorBlendAttribute = "RegionType.ShownColorBlend";
+
+//----------------------------------------------------------------------------
+template <class T> void SetValue(vtkMRMLNode* node, const char* attribute, T value)
+{
+  std::ostringstream text;
+  text << value;
+  node->SetAttribute(attribute, text.str().c_str());
+}
+
+//----------------------------------------------------------------------------
+template <class T> T GetValue(vtkMRMLNode* node, const char* attribute, T defaultValue)
+{
+  const char* text = node->GetAttribute(attribute);
+  T value;
+  return (text && std::istringstream(text) >> value) ? value : defaultValue;
+}
+}
 
 //----------------------------------------------------------------------------
 vtkMRMLNodeNewMacro(vtkMRMLRegionTypeDisplayNode);
@@ -109,6 +133,10 @@ void vtkMRMLRegionTypeDisplayNode::ShowRegionTypes(vtkMRMLRegionTypeNode* node, 
   {
     return;
   }
+  SetValue(this, ShownRegionAttribute, region);
+  SetValue(this, ShownTypeAttribute, type);
+  SetValue(this, ShownColorBlendAttribute, regionTypeColorBlend);
+
   // Notify all the changes of the table at once
   MRMLNodeModifyBlocker blocker(colorNode);
   const std::vector<unsigned char>& regions = node->GetAvailableRegions();
@@ -121,6 +149,24 @@ void vtkMRMLRegionTypeDisplayNode::ShowRegionTypes(vtkMRMLRegionTypeNode* node, 
       this->SetRegionTypeVisibility(regions[r], types[t], visible, regionTypeColorBlend);
     }
   }
+}
+
+//-------------------------------------------
+int vtkMRMLRegionTypeDisplayNode::GetShownRegion()
+{
+  return GetValue(this, ShownRegionAttribute, -1);
+}
+
+//-------------------------------------------
+int vtkMRMLRegionTypeDisplayNode::GetShownType()
+{
+  return GetValue(this, ShownTypeAttribute, -1);
+}
+
+//-------------------------------------------
+double vtkMRMLRegionTypeDisplayNode::GetShownColorBlend()
+{
+  return GetValue(this, ShownColorBlendAttribute, 0.0);
 }
 
 //-------------------------------------------
