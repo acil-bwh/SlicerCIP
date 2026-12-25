@@ -55,8 +55,18 @@ class CIP_MIPViewerWidget(ScriptedLoadableModuleWidget, object):
         # self.viewer.activateEnhacedVisualization(True)
         self.layout.addStretch(1)
 
+    def enter(self):
+        """This is invoked every time that we select this module as the active module in Slicer (not only the first time)"""
+        self.viewer.enter()
+
+    def exit(self):
+        """This is invoked every time that we switch to another module (not only when Slicer is closed).
+        The views are restored, and the projection is applied again when the user comes back"""
+        self.viewer.exit()
+
     def cleanup(self):
-        pass
+        """This is invoked as a destructor of the GUI when the module is no longer going to be used"""
+        self.viewer.cleanup()
 
 
 class CIP_MIPViewerTest(ScriptedLoadableModuleTest):
