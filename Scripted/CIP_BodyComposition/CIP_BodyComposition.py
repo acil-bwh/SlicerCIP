@@ -1223,7 +1223,7 @@ class CIP_BodyCompositionLogic(ScriptedLoadableModuleLogic):
 
                     # Add to the matrix of numpy arrays
                     label_compound[i, :, :] = lArray[0, :, :]
-                    i = + 1
+                    i += 1
 
                 # Extract the corresponding slices from the grayscale image
                 slicedGrayscaleArray = grayScaleArray[slices, :, :]
@@ -1609,6 +1609,22 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
 
         # The rest of the structures are empty
         self.assertEqual(sum(stat.Count > 0 for stat in stats), 5)
+
+    def test_closingOfSeveralSlices(self):
+        """ All the slices are included, and each one is measured with its own intensities """
+        intensities = np.zeros((6, 20, 20), np.int16)
+        labels = np.zeros((6, 20, 20), np.int16)
+        # The same square of 5 x 5 pixels in 5 slices, with a hole of 1 pixel. The intensity is 10, 20, 30, 40, 50 (0 in the holes)
+        labels[1:, 5:10, 5:10] = self.LEFT_PECTORALIS_MAJOR
+        labels[1:, 7, 7] = 0
+        for k in range(1, 6):
+            intensities[k] = (labels[k] > 0) * 10 * k
+        stats = CIP_BodyCompositionLogic().calculateStatistics(
+            self._createVolume(intensities, "ct"), self._createVolume(labels, "lm", "vtkMRMLLabelMapVolumeNode"))
+        lean, closed = self._getStats(stats, self.LEFT_PECTORALIS_MAJOR)
+        # Sum = 24 * (10 + 20 + 30 + 40 + 50) = 3600. Sum of the squares = 24 * (100 + 400 + 900 + 1600 + 2500) = 132000
+        self._checkStat(lean, 120, 36, 10, 50, 30, np.sqrt(132000 / 120.0 - 30 ** 2), 30, 5)
+        self._checkStat(closed, 125, 37.5, 0, 50, 28.8, np.sqrt(132000 / 125.0 - 28.8 ** 2), 30, 5)
 
     ########## Panel
     def test_editStructures(self):
