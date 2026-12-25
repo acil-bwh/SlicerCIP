@@ -1212,6 +1212,8 @@ class CIP_BodyCompositionLogic(ScriptedLoadableModuleLogic):
                     # Configure the slicing values
                     mm.SetElement(2, 3, slice)
                     # Update the closing filter for this slice. It will execute the close just in this slice
+                    # The filter does not detect that its input has changed, and it would return the first slice again
+                    closeFilter.Modified()
                     closeFilter.Update()
                     # Get the labelmapImageData object for this slice
                     imData = closeFilter.GetOutput()
@@ -1625,6 +1627,24 @@ class CIP_BodyCompositionTest(ScriptedLoadableModuleTest):
         # Sum = 24 * (10 + 20 + 30 + 40 + 50) = 3600. Sum of the squares = 24 * (100 + 400 + 900 + 1600 + 2500) = 132000
         self._checkStat(lean, 120, 36, 10, 50, 30, np.sqrt(132000 / 120.0 - 30 ** 2), 30, 5)
         self._checkStat(closed, 125, 37.5, 0, 50, 28.8, np.sqrt(132000 / 125.0 - 28.8 ** 2), 30, 5)
+
+    def test_closingOfDifferentSlices(self):
+        """ The closing is applied to the structure of each slice """
+        intensities = np.full((8, 20, 20), 1000, np.int16)
+        labels = np.zeros((8, 20, 20), np.int16)
+        # In the slice k, a square of k x k pixels (from 3 to 7) with a hole of 1 pixel. The intensity is 10k, and 0 in the hole
+        for k in range(3, 8):
+            labels[k, 5:5 + k, 5:5 + k] = self.LEFT_PECTORALIS_MAJOR
+            intensities[k, 5:5 + k, 5:5 + k] = 10 * k
+            labels[k, 6, 6] = intensities[k, 6, 6] = 0
+        stats = CIP_BodyCompositionLogic().calculateStatistics(
+            self._createVolume(intensities, "ct"), self._createVolume(labels, "lm", "vtkMRMLLabelMapVolumeNode"))
+        lean, closed = self._getStats(stats, self.LEFT_PECTORALIS_MAJOR)
+        # Pixels = 9 + 16 + 25 + 36 + 49 = 135, and 5 of them are holes
+        # Sum = 8 * 30 + 15 * 40 + 24 * 50 + 35 * 60 + 48 * 70 = 7500
+        # Sum of the squares = 8 * 900 + 15 * 1600 + 24 * 2500 + 35 * 3600 + 48 * 4900 = 452400
+        self._checkStat(lean, 130, 39, 30, 70, 7500 / 130.0, np.sqrt(452400 / 130.0 - (7500 / 130.0) ** 2), 60, 5)
+        self._checkStat(closed, 135, 40.5, 0, 70, 7500 / 135.0, np.sqrt(452400 / 135.0 - (7500 / 135.0) ** 2), 60, 5)
 
     ########## Panel
     def test_editStructures(self):
