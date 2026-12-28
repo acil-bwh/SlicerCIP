@@ -25,14 +25,14 @@ Let `5.12` diverge only if `develop` has to drop something that Slicer 5.12 need
 
 ## First release for Slicer 5.12
 
-Pushing `develop` is what publishes, so the order matters.
+Pushing `develop` is what publishes, so the order matters. State on 2026-12-28: steps 1 and 2 are done, and step 3 waits for the Slicer maintainers.
 
-1. **Push the work branch** `slicer-5.12-migration`. Slicer does not build it, so nothing is published. Review it there.
-2. **Create `5.12` at the current `develop`** (`47c90af`). It does not compile, so stable users keep what they have now.
-3. **Open a pull request in `Slicer/ExtensionsIndex` against its branch `5.12`** that changes `"scm_revision": "develop"` to `"5.12"`. Its automatic checks need two things:
-   - The GitHub topic `3d-slicer-extension` in this repository. Only an administrator can add it.
-   - A CMake project called `Chest_Imaging_Platform`. The new code has it and the old one does not, so this check fails until step 6. Say so in the pull request.
-4. **When it is merged, move `develop` forward** to the work branch. The next day, [CDash](https://slicer.cdash.org/index.php?project=SlicerPreview) shows the first complete build for Preview on Linux, macOS and Windows.
+1. **Done. Push the work branch** `slicer-5.12-migration`. Slicer does not build it, so nothing is published. Review it there.
+2. **Done. Create `5.12` at `47c90af`**, which was `develop` at that moment. It does not build, so stable users keep what they have now.
+3. **Open, not merged. A pull request in `Slicer/ExtensionsIndex` against its branch `5.12`** ([number 2483](https://github.com/Slicer/ExtensionsIndex/pull/2483)) that changes `"scm_revision": "develop"` to `"5.12"`. Its automatic checks need two things:
+   - The GitHub topic `3d-slicer-extension` in this repository. Added. Only the account that owns the repository, `acil-bwh`, can edit the topics.
+   - A CMake project called `Chest_Imaging_Platform`. The new code has it and the old one does not, so this check fails until step 6. The pull request says so.
+4. **When the index pull request is merged, and not before, merge the work branch into `develop`** with a merge commit, not with a squash or a rebase. The next day, [CDash](https://slicer.cdash.org/index.php?project=SlicerPreview) shows the first complete build for Preview on Linux, macOS and Windows.
 5. **Validate** the published Preview package with the pending items of [Validation.md](Validation.md), in particular the command-line programs and real CTs.
 6. **Release:** move `5.12` forward, tag it and update the changelog.
 
@@ -90,7 +90,7 @@ Do not create a branch called `master`. Old links to `master` work because GitHu
 
 | Pull request | Recommendation |
 |---|---|
-| [SlicerCIP 46](https://github.com/acil-bwh/SlicerCIP/pull/46), Qt 6 compatibility | Included in the work branch with its original author. It closes when `develop` is updated. |
+| [SlicerCIP 46](https://github.com/acil-bwh/SlicerCIP/pull/46), Qt 6 compatibility | Merged into `develop` on 2026-12-28 (`21adabf`). The work branch has the same commit, so it does not need a rebase. This did not publish anything: `develop` still does not build, because the correction of the build is in the work branch. |
 | [SlicerCIP 24](https://github.com/acil-bwh/SlicerCIP/pull/24), Agatston score per slice (2018) | Do not merge as it is: it changes the scores and is written for Python 2. Useful for the decision in [KnownIssues.md](KnownIssues.md). |
 | [SlicerCIP 36](https://github.com/acil-bwh/SlicerCIP/pull/36), disable CIP_LesionModel (2022) | Close. The module works again. |
 | [SlicerCIP 23](https://github.com/acil-bwh/SlicerCIP/pull/23), NRRD writer (2018) | Close. Obsolete. |
