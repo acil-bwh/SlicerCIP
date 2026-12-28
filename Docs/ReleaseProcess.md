@@ -28,10 +28,10 @@ Let `5.12` diverge only if `develop` has to drop something that Slicer 5.12 need
 Pushing `develop` is what publishes, so the order matters. State on 2026-12-28: steps 1 and 2 are done, and step 3 waits for the Slicer maintainers.
 
 1. **Done. Push the work branch** `slicer-5.12-migration`. Slicer does not build it, so nothing is published. Review it there.
-2. **Done. Create `5.12` at `47c90af`**, which was `develop` at that moment. It does not build, so stable users keep what they have now.
+2. **Done. Create `5.12` at the same commit as `develop`.** Both have the Qt 6 corrections of pull request 46 and the CMake project name that the index asks for (`a2b64d5`), so there is no difference between them. They do not build yet: the configuration stops at the second `find_package(Slicer)` of `CIP_CalciumScoring`, which the work branch removes. So stable users keep what they have now.
 3. **Open, not merged. A pull request in `Slicer/ExtensionsIndex` against its branch `5.12`** ([number 2483](https://github.com/Slicer/ExtensionsIndex/pull/2483)) that changes `"scm_revision": "develop"` to `"5.12"`. Its automatic checks need two things:
    - The GitHub topic `3d-slicer-extension` in this repository. Added. Only the account that owns the repository, `acil-bwh`, can edit the topics.
-   - A CMake project called `Chest_Imaging_Platform`. The new code has it and the old one does not, so this check fails until step 6. The pull request says so.
+   - A CMake project called `Chest_Imaging_Platform`. Done in `develop`, in `5.12` and in the work branch.
 4. **When the index pull request is merged, and not before, merge the work branch into `develop`** with a merge commit, not with a squash or a rebase. The next day, [CDash](https://slicer.cdash.org/index.php?project=SlicerPreview) shows the first complete build for Preview on Linux, macOS and Windows.
 5. **Validate** the published Preview package with the pending items of [Validation.md](Validation.md), in particular the command-line programs and real CTs.
 6. **Release:** move `5.12` forward, tag it and update the changelog.
