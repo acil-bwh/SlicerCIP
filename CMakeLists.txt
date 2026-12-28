@@ -14,7 +14,7 @@ set(CMAKE_CXX_EXTENSIONS OFF CACHE STRING "C++ extensions")
 message(STATUS "${_msg} - C++${CMAKE_CXX_STANDARD}")
 
 #-----------------------------------------------------------------------------
-project(SlicerCIP)
+project(Chest_Imaging_Platform)
 
 #-----------------------------------------------------------------------------
 # Extension meta-information
