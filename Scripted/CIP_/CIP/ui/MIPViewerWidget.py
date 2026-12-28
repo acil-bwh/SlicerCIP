@@ -347,7 +347,7 @@ class MIPViewerWidget(object):
         # Connections
         self.contextComboBox.connect("currentIndexChanged (int)", self.__onContextIndexChanged__)
         self.operationComboBox.connect("currentIndexChanged (int)", self.__onOperationIndexChanged__)
-        self.planesButtonGroup.connect("buttonClicked(int)", self.__onPlaneButtonClicked__)
+        self.planesButtonGroup.connect("idClicked(int)", self.__onPlaneButtonClicked__)
         self.singleSlideViewButton.connect("clicked()", self.__onSingleSlideButtonClicked__)
         self.sideBySideViewButton.connect("clicked()", self.__onSideBySideButtonClicked__)
         self.threeOverThreeViewButton.connect("clicked()", self.__onThreeOverThreeViewButtonClicked__)
